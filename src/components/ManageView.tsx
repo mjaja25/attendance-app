@@ -1,0 +1,277 @@
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import { useLiveQuery } from "dexie-react-hooks";
+import { Upload, X } from "lucide-react";
+import { db } from "@/lib/db";
+import type {
+  ClassRecord,
+  PeriodRecord,
+  SemesterRecord,
+  StudentRecord,
+  SubjectRecord,
+} from "@/lib/types";
+import { AppShell } from "./AppShell";
+import { useInstitutionSettings } from "./FacultyModal";
+import { BulkCsvModal } from "./manage/BulkCsvModal";
+import { ManageArchivedTab } from "./manage/ManageArchivedTab";
+import { ManageCollegeTab } from "./manage/ManageCollegeTab";
+import { ManageListsTab } from "./manage/ManageListsTab";
+import { ManageStudentsTab } from "./manage/ManageStudentsTab";
+import { useAppBootstrap } from "./useAppBootstrap";
+
+type ManageSubTab = "students" | "lists" | "archived" | "college";
+
+const EMPTY_SEMESTERS: SemesterRecord[] = [];
+const EMPTY_CLASSES: ClassRecord[] = [];
+const EMPTY_SUBJECTS: SubjectRecord[] = [];
+const EMPTY_PERIODS: PeriodRecord[] = [];
+const EMPTY_STUDENTS: StudentRecord[] = [];
+
+const SUB_TABS: Array<{ id: ManageSubTab; label: string }> = [
+  { id: "students", label: "Students" },
+  { id: "lists", label: "Lists" },
+  { id: "archived", label: "Archived" },
+  { id: "college", label: "College" },
+];
+
+export function ManageView() {
+  const { ready } = useAppBootstrap();
+  const settings = useInstitutionSettings();
+
+  const [activeSubTab, setActiveSubTab] = useState<ManageSubTab>("students");
+  const [selectedSemId, setSelectedSemId] = useState<string>("");
+  const [selectedClassId, setSelectedClassId] = useState<string>("");
+  const [bulkModalOpen, setBulkModalOpen] = useState(false);
+  const [addStudentModalOpen, setAddStudentModalOpen] = useState(false);
+  const [feedback, setFeedback] = useState<{
+    text: string;
+    isError?: boolean;
+    undoAction?: () => Promise<void>;
+  } | null>(null);
+
+  // Sync optional ?tab=lists|college|archived query param on client mount
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const tab = params.get("tab");
+    if (tab === "lists" || tab === "archived" || tab === "college" || tab === "students") {
+      setActiveSubTab(tab);
+    }
+  }, []);
+
+  const allSemesters = useLiveQuery(
+    () =>
+      db.semesters
+        .toArray()
+        .then((rows) => rows.sort((a, b) => a.sort_order - b.sort_order)),
+    [],
+    EMPTY_SEMESTERS
+  );
+
+  const allClasses = useLiveQuery(
+    () =>
+      db.classes
+        .toArray()
+        .then((rows) => rows.sort((a, b) => a.sort_order - b.sort_order)),
+    [],
+    EMPTY_CLASSES
+  );
+
+  const allSubjects = useLiveQuery(
+    () =>
+      db.subjects
+        .toArray()
+        .then((rows) => rows.sort((a, b) => a.sort_order - b.sort_order)),
+    [],
+    EMPTY_SUBJECTS
+  );
+
+  const allPeriods = useLiveQuery(
+    () =>
+      db.periods
+        .toArray()
+        .then((rows) => rows.sort((a, b) => a.sort_order - b.sort_order)),
+    [],
+    EMPTY_PERIODS
+  );
+
+  const allStudents = useLiveQuery(
+    () => db.students.toArray(),
+    [],
+    EMPTY_STUDENTS
+  );
+
+  const activeSemesters = useMemo(
+    () => allSemesters.filter((s) => !s.is_archived),
+    [allSemesters]
+  );
+  const activeClasses = useMemo(
+    () => allClasses.filter((c) => !c.is_archived),
+    [allClasses]
+  );
+  const activeSubjects = useMemo(
+    () => allSubjects.filter((s) => !s.is_archived),
+    [allSubjects]
+  );
+  const activePeriods = useMemo(
+    () => allPeriods.filter((p) => !p.is_archived),
+    [allPeriods]
+  );
+
+  const effectiveSemId = useMemo(() => {
+    if (activeSemesters.some((s) => s.id === selectedSemId)) return selectedSemId;
+    return activeSemesters[0]?.id ?? "";
+  }, [activeSemesters, selectedSemId]);
+
+  const classesForSem = useMemo(
+    () => activeClasses.filter((c) => c.semester_id === effectiveSemId),
+    [activeClasses, effectiveSemId]
+  );
+
+  const effectiveClassId = useMemo(() => {
+    if (classesForSem.some((c) => c.id === selectedClassId)) {
+      return selectedClassId;
+    }
+    return classesForSem[0]?.id ?? "";
+  }, [classesForSem, selectedClassId]);
+
+  const showFeedback = (
+    text: string,
+    isError = false,
+    undoAction?: () => Promise<void>
+  ) => {
+    setFeedback({ text, isError, undoAction });
+  };
+
+  return (
+    <AppShell
+      activeRoute="manage"
+      rightUtilityChip={
+        <button
+          type="button"
+          onClick={() => setBulkModalOpen(true)}
+          disabled={activeClasses.length === 0}
+          className="utility-chip disabled:opacity-50"
+        >
+          <Upload className="w-3.5 h-3.5 text-[#475569]" />
+          <span>Bulk CSV</span>
+        </button>
+      }
+      subTabsOverride={SUB_TABS.map((tab) => {
+        const isActive = tab.id === activeSubTab;
+        return (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setActiveSubTab(tab.id)}
+            className={`relative py-2.5 text-[14px] font-semibold whitespace-nowrap cursor-pointer transition-colors duration-100 ${
+              isActive
+                ? "text-[#103778]"
+                : "text-[#64748B] hover:text-[#1A2233]"
+            }`}
+          >
+            {tab.label}
+            {isActive && (
+              <span
+                aria-hidden="true"
+                className="absolute left-0 right-0 bottom-0 h-[2px] bg-[#103778]"
+              />
+            )}
+          </button>
+        );
+      })}
+    >
+      {feedback && (
+        <div
+          role="status"
+          className={`px-4 py-2 hairline-b flex items-center justify-between gap-2 text-[12.5px] font-medium ${
+            feedback.isError
+              ? "bg-[#FDECEC] text-[#E14C4C]"
+              : "bg-[#ECF8F2] text-[#1A2233]"
+          }`}
+        >
+          <span>{feedback.text}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            {feedback.undoAction && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const fn = feedback.undoAction;
+                  setFeedback(null);
+                  if (fn) await fn();
+                }}
+                className="font-bold text-[#103778] underline cursor-pointer"
+              >
+                Undo
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setFeedback(null)}
+              aria-label="Dismiss notification"
+              className="text-[#64748B] cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!ready ? (
+        <div className="px-4 py-10 text-center text-[13px] text-[#64748B]">
+          Loading roster manager...
+        </div>
+      ) : activeSubTab === "students" ? (
+        <ManageStudentsTab
+          semesters={activeSemesters}
+          classes={activeClasses}
+          students={allStudents}
+          selectedSemId={effectiveSemId}
+          onSelectSemId={setSelectedSemId}
+          selectedClassId={effectiveClassId}
+          onSelectClassId={setSelectedClassId}
+          facultyName={settings.faculty_name}
+          addModalOpen={addStudentModalOpen}
+          onOpenAddModal={() => setAddStudentModalOpen(true)}
+          onCloseAddModal={() => setAddStudentModalOpen(false)}
+          onFeedback={showFeedback}
+        />
+      ) : activeSubTab === "lists" ? (
+        <ManageListsTab
+          semesters={activeSemesters}
+          classes={activeClasses}
+          subjects={activeSubjects}
+          periods={activePeriods}
+          students={allStudents}
+          facultyName={settings.faculty_name}
+          onFeedback={showFeedback}
+        />
+      ) : activeSubTab === "archived" ? (
+        <ManageArchivedTab
+          semesters={allSemesters}
+          classes={allClasses}
+          subjects={allSubjects}
+          periods={allPeriods}
+          students={allStudents}
+          facultyName={settings.faculty_name}
+          onFeedback={showFeedback}
+        />
+      ) : (
+        <ManageCollegeTab onFeedback={showFeedback} />
+      )}
+
+      <BulkCsvModal
+        open={bulkModalOpen}
+        onClose={() => setBulkModalOpen(false)}
+        semesters={activeSemesters}
+        classes={activeClasses}
+        students={allStudents}
+        defaultClassId={effectiveClassId}
+        facultyName={settings.faculty_name}
+        onImported={(count, className) =>
+          showFeedback(`Imported ${count} students into ${className}.`)
+        }
+      />
+    </AppShell>
+  );
+}

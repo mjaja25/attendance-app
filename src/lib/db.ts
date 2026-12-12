@@ -1,0 +1,1336 @@
+import Dexie, { type Table } from "dexie";
+import {
+  isRollNumberUnique,
+  sortStudentsByRoll,
+} from "./attendance-math";
+import {
+  DEFAULT_INSTITUTION_SETTINGS,
+  getInstitutionSettings,
+  getSeedPreference,
+  setSeedPreference,
+  updateInstitutionSettings,
+} from "./settings";
+import type {
+  AttendanceRecord,
+  AttendanceSessionRecord,
+  AttendanceStatus,
+  ClassRecord,
+  InstitutionSettings,
+  LockedMonthRecord,
+  PeriodRecord,
+  SemesterRecord,
+  StudentRecord,
+  SubjectRecord,
+  SyncQueueItem,
+  SyncableTableName,
+} from "./types";
+
+export class CollegeAttendanceDB extends Dexie {
+  semesters!: Table<SemesterRecord, string>;
+  classes!: Table<ClassRecord, string>;
+  subjects!: Table<SubjectRecord, string>;
+  periods!: Table<PeriodRecord, string>;
+  students!: Table<StudentRecord, string>;
+  attendance_sessions!: Table<AttendanceSessionRecord, string>;
+  attendance_records!: Table<AttendanceRecord, string>;
+  locked_months!: Table<LockedMonthRecord, string>;
+  sync_queue!: Table<SyncQueueItem, string>;
+
+  constructor(name = "college_attendance_register_v1") {
+    super(name);
+    this.version(1).stores({
+      semesters: "id, sort_order, is_archived, updated_at",
+      classes: "id, semester_id, sort_order, is_archived, updated_at",
+      subjects: "id, semester_id, class_id, is_elective, sort_order, is_archived, updated_at",
+      periods: "id, sort_order, is_archived, updated_at",
+      students: "id, class_id, roll_no, [class_id+is_archived], is_archived, updated_at",
+      attendance_sessions:
+        "id, date, semester_id, class_id, subject_id, period_id, [date+class_id+subject_id+period_id], [date+class_id], [date+period_id], is_archived, updated_at",
+      attendance_records:
+        "id, session_id, student_id, [session_id+student_id], status, updated_at",
+      locked_months: "id, month, class_id, [month+class_id], is_locked",
+      sync_queue: "id, table_name, record_id, status, created_at",
+    });
+  }
+}
+
+export const db = new CollegeAttendanceDB();
+
+export function createId(prefix = "id"): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function getTodayLocalDate(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+export function getCurrentYearMonth(): string {
+  return getTodayLocalDate().slice(0, 7);
+}
+
+function formatDateFromParts(year: number, monthIndex0: number, day: number): string {
+  const dt = new Date(year, monthIndex0, day);
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, "0");
+  const d = String(dt.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+async function enqueueSync(
+  database: CollegeAttendanceDB,
+  tableName: SyncableTableName,
+  recordId: string,
+  operation: "upsert" | "delete",
+  payload: Record<string, unknown>
+): Promise<void> {
+  const item: SyncQueueItem = {
+    id: createId("sync"),
+    table_name: tableName,
+    record_id: recordId,
+    operation,
+    payload,
+    status: "pending",
+    created_at: new Date().toISOString(),
+  };
+  await database.sync_queue.put(item);
+}
+
+/**
+ * Generates a realistic 5-day Indian college demo dataset:
+ * 2 Semesters, 2 Classes, 4 Subjects (1 Elective), 5 Periods, 15 Students, 5 days of P/A/L sessions.
+ */
+export function buildSampleDataset(referenceDateStr = getTodayLocalDate()): {
+  semesters: SemesterRecord[];
+  classes: ClassRecord[];
+  subjects: SubjectRecord[];
+  periods: PeriodRecord[];
+  students: StudentRecord[];
+  attendance_sessions: AttendanceSessionRecord[];
+  attendance_records: AttendanceRecord[];
+} {
+  const parts = referenceDateStr.split("-").map((n) => parseInt(n, 10));
+  const refYear = parts[0] || 2026;
+  const refMonth0 = (parts[1] || 12) - 1;
+  const refDay = parts[2] || 12;
+
+  // Keep all 5 seeded days in the active reference month so Monthly Consolidation is populated immediately
+  const sampleDays: string[] = [];
+  if (refDay >= 5) {
+    for (let offset = 4; offset >= 0; offset--) {
+      sampleDays.push(formatDateFromParts(refYear, refMonth0, refDay - offset));
+    }
+  } else {
+    for (let d = 1; d <= 5; d++) {
+      sampleDays.push(formatDateFromParts(refYear, refMonth0, d));
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const seededBy = "Prof. R. Das";
+
+  const semesters: SemesterRecord[] = [
+    {
+      id: "sem-3",
+      name: "Sem III",
+      sort_order: 1,
+      is_archived: false,
+      created_at: nowIso,
+      updated_at: nowIso,
+      updated_by: seededBy,
+    },
+    {
+      id: "sem-5",
+      name: "Sem V",
+      sort_order: 2,
+      is_archived: false,
+      created_at: nowIso,
+      updated_at: nowIso,
+      updated_by: seededBy,
+    },
+  ];
+
+  const classes: ClassRecord[] = [
+    {
+      id: "cls-bsc-cs-2",
+      semester_id: "sem-3",
+      name: "B.Sc CS II",
+      sort_order: 1,
+      is_archived: false,
+      created_at: nowIso,
+      updated_at: nowIso,
+      updated_by: seededBy,
+    },
+    {
+      id: "cls-ba-prog-3",
+      semester_id: "sem-5",
+      name: "B.A Prog III",
+      sort_order: 2,
+      is_archived: false,
+      created_at: nowIso,
+      updated_at: nowIso,
+      updated_by: seededBy,
+    },
+  ];
+
+  // 15 Students across 2 Classes (10 in B.Sc CS II, 5 in B.A Prog III)
+  const bscRoster: Array<[string, string, string]> = [
+    ["stu-112A001", "112A001", "Aarav Sharma"],
+    ["stu-112A002", "112A002", "Ananya Verma"],
+    ["stu-112A003", "112A003", "Chibenthung Lotha"],
+    ["stu-112A004", "112A004", "Divya Nair"],
+    ["stu-112A005", "112A005", "Esha Kulkarni"],
+    ["stu-112A006", "112A006", "Farhan Siddiqui"],
+    ["stu-112A007", "112A007", "Kevilhouzo Angami"],
+    ["stu-112A008", "112A008", "Meera Krishnan"],
+    ["stu-112A009", "112A009", "Rohan Chatterjee"],
+    ["stu-112A010", "112A010", "Zubenbeni Kikon"],
+  ];
+
+  const baRoster: Array<[string, string, string]> = [
+    ["stu-115B001", "115B001", "Abhishek Tiwari"],
+    ["stu-115B002", "115B002", "Bhumika Joshi"],
+    ["stu-115B003", "115B003", "Merenla Jamir"],
+    ["stu-115B004", "115B004", "Pranav Deshmukh"],
+    ["stu-115B005", "115B005", "Sneha Banerjee"],
+  ];
+
+  const students: StudentRecord[] = [
+    ...bscRoster.map(([id, roll_no, name]) => ({
+      id,
+      class_id: "cls-bsc-cs-2",
+      roll_no,
+      name,
+      is_archived: false,
+      created_at: nowIso,
+      updated_at: nowIso,
+      updated_by: seededBy,
+    })),
+    ...baRoster.map(([id, roll_no, name]) => ({
+      id,
+      class_id: "cls-ba-prog-3",
+      roll_no,
+      name,
+      is_archived: false,
+      created_at: nowIso,
+      updated_at: nowIso,
+      updated_by: seededBy,
+    })),
+  ];
+
+  const electiveSubsetIds = [
+    "stu-112A001",
+    "stu-112A002",
+    "stu-112A003",
+    "stu-112A005",
+    "stu-112A007",
+    "stu-112A009",
+  ];
+
+  const subjects: SubjectRecord[] = [
+    {
+      id: "subj-cs-301",
+      semester_id: "sem-3",
+      class_id: "cls-bsc-cs-2",
+      name: "Data Structures",
+      code: "CS-301",
+      is_elective: false,
+      elective_student_ids: [],
+      sort_order: 1,
+      is_archived: false,
+      created_at: nowIso,
+      updated_at: nowIso,
+      updated_by: seededBy,
+    },
+    {
+      id: "subj-cs-302",
+      semester_id: "sem-3",
+      class_id: "cls-bsc-cs-2",
+      name: "Database Systems",
+      code: "CS-302",
+      is_elective: false,
+      elective_student_ids: [],
+      sort_order: 2,
+      is_archived: false,
+      created_at: nowIso,
+      updated_at: nowIso,
+      updated_by: seededBy,
+    },
+    {
+      id: "subj-cs-303e",
+      semester_id: "sem-3",
+      class_id: "cls-bsc-cs-2",
+      name: "Python & AI Lab (Elec)",
+      code: "CS-303E",
+      is_elective: true,
+      elective_student_ids: electiveSubsetIds,
+      sort_order: 3,
+      is_archived: false,
+      created_at: nowIso,
+      updated_at: nowIso,
+      updated_by: seededBy,
+    },
+    {
+      id: "subj-ba-501",
+      semester_id: "sem-5",
+      class_id: "cls-ba-prog-3",
+      name: "Political Theory",
+      code: "BA-501",
+      is_elective: false,
+      elective_student_ids: [],
+      sort_order: 4,
+      is_archived: false,
+      created_at: nowIso,
+      updated_at: nowIso,
+      updated_by: seededBy,
+    },
+  ];
+
+  const periods: PeriodRecord[] = [
+    {
+      id: "per-1",
+      name: "P1",
+      time_label: "09:00–09:50",
+      sort_order: 1,
+      is_archived: false,
+      created_at: nowIso,
+      updated_at: nowIso,
+      updated_by: seededBy,
+    },
+    {
+      id: "per-2",
+      name: "P2",
+      time_label: "10:00–10:50",
+      sort_order: 2,
+      is_archived: false,
+      created_at: nowIso,
+      updated_at: nowIso,
+      updated_by: seededBy,
+    },
+    {
+      id: "per-3",
+      name: "P3",
+      time_label: "11:00–11:50",
+      sort_order: 3,
+      is_archived: false,
+      created_at: nowIso,
+      updated_at: nowIso,
+      updated_by: seededBy,
+    },
+    {
+      id: "per-4",
+      name: "P4",
+      time_label: "12:00–12:50",
+      sort_order: 4,
+      is_archived: false,
+      created_at: nowIso,
+      updated_at: nowIso,
+      updated_by: seededBy,
+    },
+    {
+      id: "per-5",
+      name: "P5",
+      time_label: "14:00–14:50",
+      sort_order: 5,
+      is_archived: false,
+      created_at: nowIso,
+      updated_at: nowIso,
+      updated_by: seededBy,
+    },
+  ];
+
+  const attendance_sessions: AttendanceSessionRecord[] = [];
+  const attendance_records: AttendanceRecord[] = [];
+
+  // Deterministic realistic status patterns across 5 days
+  // Ensures 112A004 (Divya Nair) and 112A008 (Meera Krishnan) drop below 75%,
+  // while 112A003 & 112A009 showcase Leave (L) counted as Present!
+  const bscStatusMatrix: Record<string, AttendanceStatus[]> = {
+    "stu-112A001": ["P", "P", "P", "P", "P", "P", "P", "P", "P"],
+    "stu-112A002": ["P", "P", "P", "A", "P", "P", "P", "P", "P"],
+    "stu-112A003": ["P", "L", "P", "P", "L", "P", "P", "L", "P"], // Leave = 100%
+    "stu-112A004": ["A", "A", "P", "A", "P", "A", "A", "P", "A"], // < 75%
+    "stu-112A005": ["P", "P", "P", "P", "P", "P", "P", "P", "P"],
+    "stu-112A006": ["P", "P", "A", "P", "P", "P", "P", "P", "P"],
+    "stu-112A007": ["P", "P", "P", "P", "A", "P", "P", "P", "P"],
+    "stu-112A008": ["A", "P", "A", "A", "P", "A", "A", "P", "A"], // < 75%
+    "stu-112A009": ["P", "P", "L", "P", "P", "P", "L", "P", "P"],
+    "stu-112A010": ["P", "P", "P", "P", "P", "P", "P", "A", "P"],
+  };
+
+  let bscSessionIndex = 0;
+  sampleDays.forEach((dateStr, dayIdx) => {
+    // Session 1 each day: B.Sc CS II — Data Structures — P1
+    const s1Id = `sess-bsc-ds-${dayIdx + 1}`;
+    attendance_sessions.push({
+      id: s1Id,
+      date: dateStr,
+      semester_id: "sem-3",
+      class_id: "cls-bsc-cs-2",
+      subject_id: "subj-cs-301",
+      period_id: "per-1",
+      faculty_name: "Prof. R. Das",
+      is_archived: false,
+      created_at: nowIso,
+      updated_at: nowIso,
+      updated_by: "Prof. R. Das",
+    });
+
+    for (const [stuId] of bscRoster) {
+      const pattern = bscStatusMatrix[stuId] ?? ["P"];
+      const status = pattern[bscSessionIndex % pattern.length] ?? "P";
+      attendance_records.push({
+        id: `${s1Id}__${stuId}`,
+        session_id: s1Id,
+        student_id: stuId,
+        status,
+        updated_at: nowIso,
+        updated_by: "Prof. R. Das",
+      });
+    }
+    bscSessionIndex++;
+
+    // On days 0..3 also record P2 Database Systems & P3 Elective; leave latest day P2 unsaved for demoing fresh Roll Call!
+    if (dayIdx < 4) {
+      const s2Id = `sess-bsc-db-${dayIdx + 1}`;
+      attendance_sessions.push({
+        id: s2Id,
+        date: dateStr,
+        semester_id: "sem-3",
+        class_id: "cls-bsc-cs-2",
+        subject_id: "subj-cs-302",
+        period_id: "per-2",
+        faculty_name: "Dr. M. Lotha",
+        is_archived: false,
+        created_at: nowIso,
+        updated_at: nowIso,
+        updated_by: "Dr. M. Lotha",
+      });
+      for (const [stuId] of bscRoster) {
+        const pattern = bscStatusMatrix[stuId] ?? ["P"];
+        const status = pattern[bscSessionIndex % pattern.length] ?? "P";
+        attendance_records.push({
+          id: `${s2Id}__${stuId}`,
+          session_id: s2Id,
+          student_id: stuId,
+          status,
+          updated_at: nowIso,
+          updated_by: "Dr. M. Lotha",
+        });
+      }
+      bscSessionIndex++;
+    }
+
+    // Elective session on days 1 & 4 (only enrolled 6 students)
+    if (dayIdx === 1 || dayIdx === 4) {
+      const sElecId = `sess-bsc-elec-${dayIdx + 1}`;
+      attendance_sessions.push({
+        id: sElecId,
+        date: dateStr,
+        semester_id: "sem-3",
+        class_id: "cls-bsc-cs-2",
+        subject_id: "subj-cs-303e",
+        period_id: "per-3",
+        faculty_name: "Prof. R. Das",
+        is_archived: false,
+        created_at: nowIso,
+        updated_at: nowIso,
+        updated_by: "Prof. R. Das",
+      });
+      for (const stuId of electiveSubsetIds) {
+        const status: AttendanceStatus =
+          dayIdx === 4 && stuId === "stu-112A007" ? "A" : dayIdx === 4 && stuId === "stu-112A003" ? "L" : "P";
+        attendance_records.push({
+          id: `${sElecId}__${stuId}`,
+          session_id: sElecId,
+          student_id: stuId,
+          status,
+          updated_at: nowIso,
+          updated_by: "Prof. R. Das",
+        });
+      }
+    }
+
+    // B.A Prog III session each day (P2)
+    const sBaId = `sess-ba-pol-${dayIdx + 1}`;
+    attendance_sessions.push({
+      id: sBaId,
+      date: dateStr,
+      semester_id: "sem-5",
+      class_id: "cls-ba-prog-3",
+      subject_id: "subj-ba-501",
+      period_id: "per-2",
+      faculty_name: "Prof. K. Patton",
+      is_archived: false,
+      created_at: nowIso,
+      updated_at: nowIso,
+      updated_by: "Prof. K. Patton",
+    });
+    for (const [stuId] of baRoster) {
+      const status: AttendanceStatus =
+        stuId === "stu-115B004" && dayIdx >= 2
+          ? "A"
+          : stuId === "stu-115B002" && dayIdx === 4
+            ? "L"
+            : "P";
+      attendance_records.push({
+        id: `${sBaId}__${stuId}`,
+        session_id: sBaId,
+        student_id: stuId,
+        status,
+        updated_at: nowIso,
+        updated_by: "Prof. K. Patton",
+      });
+    }
+  });
+
+  return {
+    semesters,
+    classes,
+    subjects,
+    periods,
+    students,
+    attendance_sessions,
+    attendance_records,
+  };
+}
+
+let seedPromise: Promise<void> | null = null;
+
+export async function ensureSeeded(database: CollegeAttendanceDB = db): Promise<void> {
+  if (seedPromise && database === db) {
+    return seedPromise;
+  }
+  const run = async () => {
+    const pref = getSeedPreference();
+    if (pref === "cleared") return;
+    const count = await database.semesters.count();
+    if (count > 0) {
+      setSeedPreference("seeded");
+      return;
+    }
+    await seedDatabaseWithSample(database);
+  };
+
+  if (database === db) {
+    seedPromise = run().finally(() => {
+      seedPromise = null;
+    });
+    return seedPromise;
+  }
+  return run();
+}
+
+export async function seedDatabaseWithSample(
+  database: CollegeAttendanceDB = db,
+  referenceDateStr = getTodayLocalDate()
+): Promise<void> {
+  const sample = buildSampleDataset(referenceDateStr);
+  await database.transaction(
+    "rw",
+    [
+      database.semesters,
+      database.classes,
+      database.subjects,
+      database.periods,
+      database.students,
+      database.attendance_sessions,
+      database.attendance_records,
+      database.locked_months,
+      database.sync_queue,
+    ],
+    async () => {
+      await database.semesters.clear();
+      await database.classes.clear();
+      await database.subjects.clear();
+      await database.periods.clear();
+      await database.students.clear();
+      await database.attendance_sessions.clear();
+      await database.attendance_records.clear();
+      await database.locked_months.clear();
+      await database.sync_queue.clear();
+
+      await database.semesters.bulkPut(sample.semesters);
+      await database.classes.bulkPut(sample.classes);
+      await database.subjects.bulkPut(sample.subjects);
+      await database.periods.bulkPut(sample.periods);
+      await database.students.bulkPut(sample.students);
+      await database.attendance_sessions.bulkPut(sample.attendance_sessions);
+      await database.attendance_records.bulkPut(sample.attendance_records);
+    }
+  );
+  setSeedPreference("seeded");
+}
+
+export async function clearAllDatabaseData(
+  database: CollegeAttendanceDB = db
+): Promise<void> {
+  await database.transaction(
+    "rw",
+    [
+      database.semesters,
+      database.classes,
+      database.subjects,
+      database.periods,
+      database.students,
+      database.attendance_sessions,
+      database.attendance_records,
+      database.locked_months,
+      database.sync_queue,
+    ],
+    async () => {
+      await database.semesters.clear();
+      await database.classes.clear();
+      await database.subjects.clear();
+      await database.periods.clear();
+      await database.students.clear();
+      await database.attendance_sessions.clear();
+      await database.attendance_records.clear();
+      await database.locked_months.clear();
+      await database.sync_queue.clear();
+    }
+  );
+  setSeedPreference("cleared");
+}
+
+export async function isMonthLocked(
+  dateOrMonth: string,
+  classId: string,
+  database: CollegeAttendanceDB = db
+): Promise<LockedMonthRecord | null> {
+  const month = dateOrMonth.slice(0, 7);
+  const specific = await database.locked_months.get(`${month}__${classId}`);
+  if (specific?.is_locked) return specific;
+  const globalLock = await database.locked_months.get(`${month}__ALL`);
+  if (globalLock?.is_locked) return globalLock;
+  return null;
+}
+
+export async function toggleMonthLock(
+  month: string,
+  classId: string,
+  facultyName: string,
+  database: CollegeAttendanceDB = db
+): Promise<LockedMonthRecord> {
+  const normalizedMonth = month.slice(0, 7);
+  const id = `${normalizedMonth}__${classId}`;
+  const nowIso = new Date().toISOString();
+
+  return database.transaction(
+    "rw",
+    [database.locked_months, database.sync_queue],
+    async () => {
+      const existing = await database.locked_months.get(id);
+      const next: LockedMonthRecord = {
+        id,
+        month: normalizedMonth,
+        class_id: classId,
+        is_locked: !(existing?.is_locked ?? false),
+        locked_by: facultyName,
+        locked_at: nowIso,
+        updated_at: nowIso,
+      };
+      await database.locked_months.put(next);
+      await enqueueSync(
+        database,
+        "locked_months",
+        next.id,
+        "upsert",
+        next as unknown as Record<string, unknown>
+      );
+      return next;
+    }
+  );
+}
+
+/**
+ * Idempotent upsert of an attendance register session keyed by (date, class_id, subject_id, period_id).
+ * Rejects writes if the target month is locked.
+ */
+export async function saveAttendanceRegister(
+  params: {
+    date: string;
+    semester_id: string;
+    class_id: string;
+    subject_id: string;
+    period_id: string;
+    faculty_name: string;
+    entries: Array<{ student_id: string; status: AttendanceStatus; note?: string }>;
+  },
+  database: CollegeAttendanceDB = db
+): Promise<{ session: AttendanceSessionRecord; isUpdate: boolean }> {
+  const {
+    date,
+    semester_id,
+    class_id,
+    subject_id,
+    period_id,
+    faculty_name,
+    entries,
+  } = params;
+
+  const locked = await isMonthLocked(date, class_id, database);
+  if (locked) {
+    throw new Error(
+      `Month ${locked.month} is locked by ${locked.locked_by}. Unlock the month in Monthly view before editing.`
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+
+  return database.transaction(
+    "rw",
+    [database.attendance_sessions, database.attendance_records, database.sync_queue],
+    async () => {
+      const matchingSessions = await database.attendance_sessions
+        .where("[date+class_id+subject_id+period_id]")
+        .equals([date, class_id, subject_id, period_id])
+        .toArray();
+      const existing = matchingSessions.find((s) => !s.is_archived);
+
+      const sessionId = existing?.id ?? createId("sess");
+      const session: AttendanceSessionRecord = {
+        id: sessionId,
+        date,
+        semester_id,
+        class_id,
+        subject_id,
+        period_id,
+        faculty_name,
+        is_archived: false,
+        created_at: existing?.created_at ?? nowIso,
+        updated_at: nowIso,
+        updated_by: faculty_name,
+      };
+
+      await database.attendance_sessions.put(session);
+      await enqueueSync(
+        database,
+        "attendance_sessions",
+        session.id,
+        "upsert",
+        session as unknown as Record<string, unknown>
+      );
+
+      const recordsToPut: AttendanceRecord[] = entries.map((entry) => ({
+        id: `${sessionId}__${entry.student_id}`,
+        session_id: sessionId,
+        student_id: entry.student_id,
+        status: entry.status,
+        note: entry.note,
+        updated_at: nowIso,
+        updated_by: faculty_name,
+      }));
+
+      await database.attendance_records.bulkPut(recordsToPut);
+      for (const rec of recordsToPut) {
+        await enqueueSync(
+          database,
+          "attendance_records",
+          rec.id,
+          "upsert",
+          rec as unknown as Record<string, unknown>
+        );
+      }
+
+      return { session, isUpdate: Boolean(existing) };
+    }
+  );
+}
+
+export async function addStudent(
+  params: {
+    class_id: string;
+    roll_no: string;
+    name: string;
+    faculty_name: string;
+  },
+  database: CollegeAttendanceDB = db
+): Promise<StudentRecord> {
+  const rollNo = params.roll_no.trim();
+  const name = params.name.trim();
+  if (!rollNo || !name) {
+    throw new Error("Both Roll Number and Student Name are required.");
+  }
+
+  return database.transaction(
+    "rw",
+    [database.students, database.sync_queue],
+    async () => {
+      const classStudents = await database.students
+        .where("class_id")
+        .equals(params.class_id)
+        .toArray();
+
+      if (!isRollNumberUnique(classStudents, params.class_id, rollNo)) {
+        throw new Error(
+          `Roll number "${rollNo}" is already assigned to an active student in this class.`
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+      const student: StudentRecord = {
+        id: createId("stu"),
+        class_id: params.class_id,
+        roll_no: rollNo,
+        name,
+        is_archived: false,
+        created_at: nowIso,
+        updated_at: nowIso,
+        updated_by: params.faculty_name,
+      };
+
+      await database.students.put(student);
+      await enqueueSync(
+        database,
+        "students",
+        student.id,
+        "upsert",
+        student as unknown as Record<string, unknown>
+      );
+      return student;
+    }
+  );
+}
+
+export async function updateStudent(
+  params: {
+    id: string;
+    roll_no: string;
+    name: string;
+    class_id?: string;
+    faculty_name: string;
+  },
+  database: CollegeAttendanceDB = db
+): Promise<StudentRecord> {
+  const rollNo = params.roll_no.trim();
+  const name = params.name.trim();
+  if (!rollNo || !name) {
+    throw new Error("Both Roll Number and Student Name are required.");
+  }
+
+  return database.transaction(
+    "rw",
+    [database.students, database.sync_queue],
+    async () => {
+      const existing = await database.students.get(params.id);
+      if (!existing) {
+        throw new Error("Student record not found.");
+      }
+      const targetClassId = params.class_id ?? existing.class_id;
+      const classStudents = await database.students
+        .where("class_id")
+        .equals(targetClassId)
+        .toArray();
+
+      if (!isRollNumberUnique(classStudents, targetClassId, rollNo, existing.id)) {
+        throw new Error(
+          `Roll number "${rollNo}" is already used by another active student in this class.`
+        );
+      }
+
+      const updated: StudentRecord = {
+        ...existing,
+        class_id: targetClassId,
+        roll_no: rollNo,
+        name,
+        updated_at: new Date().toISOString(),
+        updated_by: params.faculty_name,
+      };
+      await database.students.put(updated);
+      await enqueueSync(
+        database,
+        "students",
+        updated.id,
+        "upsert",
+        updated as unknown as Record<string, unknown>
+      );
+      return updated;
+    }
+  );
+}
+
+export async function setStudentArchived(
+  studentId: string,
+  isArchived: boolean,
+  facultyName: string,
+  database: CollegeAttendanceDB = db
+): Promise<StudentRecord> {
+  return database.transaction(
+    "rw",
+    [database.students, database.sync_queue],
+    async () => {
+      const existing = await database.students.get(studentId);
+      if (!existing) throw new Error("Student not found.");
+
+      if (!isArchived) {
+        const classStudents = await database.students
+          .where("class_id")
+          .equals(existing.class_id)
+          .toArray();
+        if (
+          !isRollNumberUnique(
+            classStudents,
+            existing.class_id,
+            existing.roll_no,
+            existing.id
+          )
+        ) {
+          throw new Error(
+            `Cannot restore: active student with roll "${existing.roll_no}" already exists in this class.`
+          );
+        }
+      }
+
+      const updated: StudentRecord = {
+        ...existing,
+        is_archived: isArchived,
+        updated_at: new Date().toISOString(),
+        updated_by: facultyName,
+      };
+      await database.students.put(updated);
+      await enqueueSync(
+        database,
+        "students",
+        updated.id,
+        "upsert",
+        updated as unknown as Record<string, unknown>
+      );
+      return updated;
+    }
+  );
+}
+
+export async function bulkImportStudents(
+  params: {
+    class_id: string;
+    rows: Array<{ roll_no: string; name: string }>;
+    faculty_name: string;
+  },
+  database: CollegeAttendanceDB = db
+): Promise<StudentRecord[]> {
+  return database.transaction(
+    "rw",
+    [database.students, database.sync_queue],
+    async () => {
+      const existing = await database.students
+        .where("class_id")
+        .equals(params.class_id)
+        .toArray();
+      const activeSet = new Set(
+        existing
+          .filter((s) => !s.is_archived)
+          .map((s) => s.roll_no.trim().toUpperCase())
+      );
+
+      const nowIso = new Date().toISOString();
+      const created: StudentRecord[] = [];
+
+      for (const row of params.rows) {
+        const rollNo = row.roll_no.trim();
+        const name = row.name.trim();
+        const norm = rollNo.toUpperCase();
+        if (!rollNo || !name || activeSet.has(norm)) continue;
+        activeSet.add(norm);
+        created.push({
+          id: createId("stu"),
+          class_id: params.class_id,
+          roll_no: rollNo,
+          name,
+          is_archived: false,
+          created_at: nowIso,
+          updated_at: nowIso,
+          updated_by: params.faculty_name,
+        });
+      }
+
+      if (created.length > 0) {
+        await database.students.bulkPut(created);
+        for (const stu of created) {
+          await enqueueSync(
+            database,
+            "students",
+            stu.id,
+            "upsert",
+            stu as unknown as Record<string, unknown>
+          );
+        }
+      }
+      return sortStudentsByRoll(created);
+    }
+  );
+}
+
+export async function upsertSemester(
+  params: { id?: string; name: string; faculty_name: string },
+  database: CollegeAttendanceDB = db
+): Promise<SemesterRecord> {
+  const name = params.name.trim();
+  if (!name) throw new Error("Semester name is required.");
+
+  return database.transaction(
+    "rw",
+    [database.semesters, database.sync_queue],
+    async () => {
+      const existing = params.id ? await database.semesters.get(params.id) : undefined;
+      const all = await database.semesters.toArray();
+      const nowIso = new Date().toISOString();
+      const record: SemesterRecord = {
+        id: existing?.id ?? createId("sem"),
+        name,
+        sort_order: existing?.sort_order ?? all.length + 1,
+        is_archived: existing?.is_archived ?? false,
+        created_at: existing?.created_at ?? nowIso,
+        updated_at: nowIso,
+        updated_by: params.faculty_name,
+      };
+      await database.semesters.put(record);
+      await enqueueSync(
+        database,
+        "semesters",
+        record.id,
+        "upsert",
+        record as unknown as Record<string, unknown>
+      );
+      return record;
+    }
+  );
+}
+
+export async function upsertClass(
+  params: { id?: string; semester_id: string; name: string; faculty_name: string },
+  database: CollegeAttendanceDB = db
+): Promise<ClassRecord> {
+  const name = params.name.trim();
+  if (!name) throw new Error("Class name is required.");
+
+  return database.transaction(
+    "rw",
+    [database.classes, database.sync_queue],
+    async () => {
+      const existing = params.id ? await database.classes.get(params.id) : undefined;
+      const all = await database.classes.toArray();
+      const nowIso = new Date().toISOString();
+      const record: ClassRecord = {
+        id: existing?.id ?? createId("cls"),
+        semester_id: params.semester_id,
+        name,
+        sort_order: existing?.sort_order ?? all.length + 1,
+        is_archived: existing?.is_archived ?? false,
+        created_at: existing?.created_at ?? nowIso,
+        updated_at: nowIso,
+        updated_by: params.faculty_name,
+      };
+      await database.classes.put(record);
+      await enqueueSync(
+        database,
+        "classes",
+        record.id,
+        "upsert",
+        record as unknown as Record<string, unknown>
+      );
+      return record;
+    }
+  );
+}
+
+export async function upsertSubject(
+  params: {
+    id?: string;
+    semester_id: string;
+    class_id: string;
+    name: string;
+    code?: string;
+    is_elective: boolean;
+    elective_student_ids: string[];
+    faculty_name: string;
+  },
+  database: CollegeAttendanceDB = db
+): Promise<SubjectRecord> {
+  const name = params.name.trim();
+  if (!name) throw new Error("Subject name is required.");
+
+  return database.transaction(
+    "rw",
+    [database.subjects, database.sync_queue],
+    async () => {
+      const existing = params.id ? await database.subjects.get(params.id) : undefined;
+      const all = await database.subjects.toArray();
+      const nowIso = new Date().toISOString();
+      const record: SubjectRecord = {
+        id: existing?.id ?? createId("subj"),
+        semester_id: params.semester_id,
+        class_id: params.class_id,
+        name,
+        code: (params.code ?? existing?.code ?? "").trim(),
+        is_elective: params.is_elective,
+        elective_student_ids: params.is_elective ? params.elective_student_ids : [],
+        sort_order: existing?.sort_order ?? all.length + 1,
+        is_archived: existing?.is_archived ?? false,
+        created_at: existing?.created_at ?? nowIso,
+        updated_at: nowIso,
+        updated_by: params.faculty_name,
+      };
+      await database.subjects.put(record);
+      await enqueueSync(
+        database,
+        "subjects",
+        record.id,
+        "upsert",
+        record as unknown as Record<string, unknown>
+      );
+      return record;
+    }
+  );
+}
+
+export async function upsertPeriod(
+  params: {
+    id?: string;
+    name: string;
+    time_label?: string;
+    faculty_name: string;
+  },
+  database: CollegeAttendanceDB = db
+): Promise<PeriodRecord> {
+  const name = params.name.trim();
+  if (!name) throw new Error("Period name is required.");
+
+  return database.transaction(
+    "rw",
+    [database.periods, database.sync_queue],
+    async () => {
+      const existing = params.id ? await database.periods.get(params.id) : undefined;
+      const all = await database.periods.toArray();
+      const nowIso = new Date().toISOString();
+      const record: PeriodRecord = {
+        id: existing?.id ?? createId("per"),
+        name,
+        time_label: (params.time_label ?? existing?.time_label ?? "").trim(),
+        sort_order: existing?.sort_order ?? all.length + 1,
+        is_archived: existing?.is_archived ?? false,
+        created_at: existing?.created_at ?? nowIso,
+        updated_at: nowIso,
+        updated_by: params.faculty_name,
+      };
+      await database.periods.put(record);
+      await enqueueSync(
+        database,
+        "periods",
+        record.id,
+        "upsert",
+        record as unknown as Record<string, unknown>
+      );
+      return record;
+    }
+  );
+}
+
+export async function setMasterItemArchived(
+  table: "semesters" | "classes" | "subjects" | "periods",
+  id: string,
+  isArchived: boolean,
+  facultyName: string,
+  database: CollegeAttendanceDB = db
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  await database.transaction(
+    "rw",
+    [database.semesters, database.classes, database.subjects, database.periods, database.sync_queue],
+    async () => {
+      const tbl = database.table(table);
+      const item = (await tbl.get(id)) as
+        | SemesterRecord
+        | ClassRecord
+        | SubjectRecord
+        | PeriodRecord
+        | undefined;
+      if (!item) return;
+      const updated = {
+        ...item,
+        is_archived: isArchived,
+        updated_at: nowIso,
+        updated_by: facultyName,
+      };
+      await tbl.put(updated);
+      await enqueueSync(
+        database,
+        table,
+        id,
+        "upsert",
+        updated as unknown as Record<string, unknown>
+      );
+    }
+  );
+}
+
+export async function reorderMasterItems(
+  table: "semesters" | "classes" | "subjects" | "periods",
+  orderedIds: string[],
+  facultyName: string,
+  database: CollegeAttendanceDB = db
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  await database.transaction(
+    "rw",
+    [database.semesters, database.classes, database.subjects, database.periods, database.sync_queue],
+    async () => {
+      const tbl = database.table(table);
+      for (let i = 0; i < orderedIds.length; i++) {
+        const id = orderedIds[i];
+        if (!id) continue;
+        const item = (await tbl.get(id)) as
+          | SemesterRecord
+          | ClassRecord
+          | SubjectRecord
+          | PeriodRecord
+          | undefined;
+        if (!item) continue;
+        const updated = {
+          ...item,
+          sort_order: i + 1,
+          updated_at: nowIso,
+          updated_by: facultyName,
+        };
+        await tbl.put(updated);
+        await enqueueSync(
+          database,
+          table,
+          id,
+          "upsert",
+          updated as unknown as Record<string, unknown>
+        );
+      }
+    }
+  );
+}
+
+export interface FullBackupPayload {
+  schema_version: 1;
+  exported_at: string;
+  settings: InstitutionSettings;
+  data: {
+    semesters: SemesterRecord[];
+    classes: ClassRecord[];
+    subjects: SubjectRecord[];
+    periods: PeriodRecord[];
+    students: StudentRecord[];
+    attendance_sessions: AttendanceSessionRecord[];
+    attendance_records: AttendanceRecord[];
+    locked_months: LockedMonthRecord[];
+  };
+}
+
+export async function exportFullBackupJson(
+  database: CollegeAttendanceDB = db
+): Promise<FullBackupPayload> {
+  const [
+    semesters,
+    classes,
+    subjects,
+    periods,
+    students,
+    attendance_sessions,
+    attendance_records,
+    locked_months,
+  ] = await Promise.all([
+    database.semesters.toArray(),
+    database.classes.toArray(),
+    database.subjects.toArray(),
+    database.periods.toArray(),
+    database.students.toArray(),
+    database.attendance_sessions.toArray(),
+    database.attendance_records.toArray(),
+    database.locked_months.toArray(),
+  ]);
+
+  return {
+    schema_version: 1,
+    exported_at: new Date().toISOString(),
+    settings: getInstitutionSettings(),
+    data: {
+      semesters,
+      classes,
+      subjects,
+      periods,
+      students,
+      attendance_sessions,
+      attendance_records,
+      locked_months,
+    },
+  };
+}
+
+export async function importFullBackupJson(
+  rawJson: string,
+  database: CollegeAttendanceDB = db
+): Promise<void> {
+  const parsed = JSON.parse(rawJson) as Partial<FullBackupPayload>;
+  if (!parsed || parsed.schema_version !== 1 || !parsed.data) {
+    throw new Error("Invalid backup file format. Expected College Attendance Register JSON v1.");
+  }
+
+  const data = parsed.data;
+  const requiredArrays = [
+    data.semesters,
+    data.classes,
+    data.subjects,
+    data.periods,
+    data.students,
+    data.attendance_sessions,
+    data.attendance_records,
+    data.locked_months,
+  ];
+  if (requiredArrays.some((arr) => !Array.isArray(arr))) {
+    throw new Error("Backup JSON is missing required table collections.");
+  }
+
+  await database.transaction(
+    "rw",
+    [
+      database.semesters,
+      database.classes,
+      database.subjects,
+      database.periods,
+      database.students,
+      database.attendance_sessions,
+      database.attendance_records,
+      database.locked_months,
+      database.sync_queue,
+    ],
+    async () => {
+      await database.semesters.clear();
+      await database.classes.clear();
+      await database.subjects.clear();
+      await database.periods.clear();
+      await database.students.clear();
+      await database.attendance_sessions.clear();
+      await database.attendance_records.clear();
+      await database.locked_months.clear();
+      await database.sync_queue.clear();
+
+      await database.semesters.bulkPut(data.semesters);
+      await database.classes.bulkPut(data.classes);
+      await database.subjects.bulkPut(data.subjects);
+      await database.periods.bulkPut(data.periods);
+      await database.students.bulkPut(data.students);
+      await database.attendance_sessions.bulkPut(data.attendance_sessions);
+      await database.attendance_records.bulkPut(data.attendance_records);
+      await database.locked_months.bulkPut(data.locked_months);
+    }
+  );
+
+  if (parsed.settings) {
+    updateInstitutionSettings({
+      ...DEFAULT_INSTITUTION_SETTINGS,
+      ...parsed.settings,
+    });
+  }
+  setSeedPreference("seeded");
+}
