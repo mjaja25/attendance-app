@@ -1,8 +1,15 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
-import { Download, RefreshCw, RotateCcw, Trash2, Upload } from "lucide-react";
+import {
+  Download,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  Trash2,
+  Upload,
+} from "lucide-react";
 import {
   clearAllDatabaseData,
   db,
@@ -12,14 +19,23 @@ import {
   seedDatabaseWithSample,
 } from "@/lib/db";
 import { updateInstitutionSettings } from "@/lib/settings";
-import { isSupabaseConfigured, syncPendingQueue } from "@/lib/sync";
+import {
+  getCloudAuthState,
+  isSupabaseConfigured,
+  syncBidirectional,
+  type CloudAuthState,
+} from "@/lib/sync";
 import { useInstitutionSettings } from "../FacultyModal";
 
 interface ManageCollegeTabProps {
   onFeedback: (msg: string, isError?: boolean) => void;
+  onOpenAuthModal?: () => void;
 }
 
-export function ManageCollegeTab({ onFeedback }: ManageCollegeTabProps) {
+export function ManageCollegeTab({
+  onFeedback,
+  onOpenAuthModal,
+}: ManageCollegeTabProps) {
   const settings = useInstitutionSettings();
 
   const [collegeName, setCollegeName] = useState(settings.college_name);
@@ -31,6 +47,14 @@ export function ManageCollegeTab({ onFeedback }: ManageCollegeTabProps) {
   );
   const [syncing, setSyncing] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [authState, setAuthState] = useState<CloudAuthState>({
+    configured: false,
+    user: null,
+  });
+
+  useEffect(() => {
+    void getCloudAuthState().then(setAuthState);
+  }, [settings.auth_email, settings.supabase_url, settings.supabase_anon_key]);
 
   const pendingCount =
     useLiveQuery(
@@ -53,7 +77,9 @@ export function ManageCollegeTab({ onFeedback }: ManageCollegeTabProps) {
   const handleRunSync = async () => {
     setSyncing(true);
     try {
-      const res = await syncPendingQueue();
+      const res = await syncBidirectional();
+      const nextAuth = await getCloudAuthState();
+      setAuthState(nextAuth);
       onFeedback(res.message, res.failedCount > 0);
     } finally {
       setSyncing(false);
@@ -153,15 +179,44 @@ export function ManageCollegeTab({ onFeedback }: ManageCollegeTabProps) {
         <div className="pt-2 hairline-t">
           <div className="flex items-center justify-between mb-2">
             <span className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#475569]">
-              Optional Cloud Sync (Supabase)
+              Multi-Teacher Cloud Sync & Auth (Supabase)
             </span>
             <span className="text-[11.5px] tabular-mono text-[#64748B]">
               {cloudConfigured ? `${pendingCount} queued` : "Local Offline Only"}
             </span>
           </div>
 
+          {cloudConfigured && (
+            <div className="mb-2.5 px-3 py-2 rounded-[4px] bg-[#F6F8FB] border border-[#E5E9F0] flex items-center justify-between gap-2 text-[12px]">
+              {authState.user ? (
+                <span className="inline-flex items-center gap-1.5 text-[#1A2233] font-medium truncate">
+                  <ShieldCheck className="w-4 h-4 text-[#3CB381] shrink-0" />
+                  <span className="truncate">
+                    Signed in as <strong>{authState.user.email}</strong> (
+                    {authState.user.role})
+                  </span>
+                </span>
+              ) : (
+                <span className="text-[#E89830] font-semibold">
+                  Not signed in — sign in to enable cloud sync
+                </span>
+              )}
+              {onOpenAuthModal && (
+                <button
+                  type="button"
+                  onClick={onOpenAuthModal}
+                  className="font-bold text-[#103778] hover:underline shrink-0 cursor-pointer"
+                >
+                  {authState.user ? "Account" : "Sign In"}
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <input
+              id="supabase-url-input"
+              name="supabase_url"
               type="url"
               value={supabaseUrl}
               onChange={(e) => setSupabaseUrl(e.target.value)}
@@ -169,6 +224,8 @@ export function ManageCollegeTab({ onFeedback }: ManageCollegeTabProps) {
               className="w-full h-9 px-2.5 text-[12.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
             />
             <input
+              id="supabase-anon-key-input"
+              name="supabase_anon_key"
               type="password"
               value={supabaseAnonKey}
               onChange={(e) => setSupabaseAnonKey(e.target.value)}
@@ -178,7 +235,7 @@ export function ManageCollegeTab({ onFeedback }: ManageCollegeTabProps) {
           </div>
         </div>
 
-        <div className="flex items-center gap-2 pt-1">
+        <div className="flex flex-wrap items-center gap-2 pt-1">
           <button
             type="submit"
             className="h-10 px-4 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[13px] font-bold cursor-pointer"
@@ -192,7 +249,7 @@ export function ManageCollegeTab({ onFeedback }: ManageCollegeTabProps) {
             className="h-10 px-3 rounded-[4px] border border-[#CBD5E1] bg-[#F6F8FB] text-[12.5px] font-semibold text-[#1A2233] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${syncing ? "animate-spin" : ""}`} />
-            <span>Sync Queue Now</span>
+            <span>Sync Cloud Now</span>
           </button>
         </div>
       </form>
@@ -228,13 +285,13 @@ export function ManageCollegeTab({ onFeedback }: ManageCollegeTabProps) {
         </div>
       </div>
 
-      {/* Sample Dataset Reset / Clear */}
+      {/* Sample Dataset Controls */}
       <div className="p-4 space-y-2.5">
         <div className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#475569]">
-          Sample Data Controls
+          Demo Data & Device Reset
         </div>
         <p className="text-[12.5px] text-[#64748B]">
-          Reset to the pre-seeded Indian college demo dataset (15 students, 5 days) or clear all tables to start with a blank register.
+          Load the pre-seeded Indian college demo dataset (15 students, 5 days) to test reports, or clear local tables to start with a blank register.
         </p>
         <div className="flex flex-wrap gap-2 pt-1">
           <button
@@ -243,7 +300,7 @@ export function ManageCollegeTab({ onFeedback }: ManageCollegeTabProps) {
             className="h-9 px-3 rounded-[4px] border border-[#CBD5E1] bg-[#F6F8FB] hover:bg-[#F8FAFC] text-[12.5px] font-semibold text-[#103778] inline-flex items-center gap-1.5 cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            <span>Reset Sample Data</span>
+            <span>Load Demo Data</span>
           </button>
 
           {!confirmClear ? (
@@ -253,7 +310,7 @@ export function ManageCollegeTab({ onFeedback }: ManageCollegeTabProps) {
               className="h-9 px-3 rounded-[4px] border border-[#F5C2C2] bg-[#FDECEC] text-[12.5px] font-semibold text-[#E14C4C] inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
-              <span>Clear Sample Data</span>
+              <span>Clear All Local Data</span>
             </button>
           ) : (
             <div className="flex items-center gap-2">

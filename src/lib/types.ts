@@ -125,6 +125,20 @@ export interface InstitutionSettings {
   supabase_url: string;
   supabase_anon_key: string;
   last_synced_at?: string;
+  last_pulled_at?: string;
+  auth_email?: string;
+  auth_role?: string;
+}
+
+export interface RemoteSyncSnapshot {
+  semesters?: SemesterRecord[];
+  classes?: ClassRecord[];
+  subjects?: SubjectRecord[];
+  periods?: PeriodRecord[];
+  students?: StudentRecord[];
+  attendance_sessions?: AttendanceSessionRecord[];
+  attendance_records?: AttendanceRecord[];
+  locked_months?: LockedMonthRecord[];
 }
 
 export interface AttendanceSummary {

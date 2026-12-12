@@ -18,6 +18,7 @@ import type {
   InstitutionSettings,
   LockedMonthRecord,
   PeriodRecord,
+  RemoteSyncSnapshot,
   SemesterRecord,
   StudentRecord,
   SubjectRecord,
@@ -81,6 +82,29 @@ function formatDateFromParts(year: number, monthIndex0: number, day: number): st
   const m = String(dt.getMonth() + 1).padStart(2, "0");
   const d = String(dt.getDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
+}
+
+export function makeDeterministicSessionId(
+  date: string,
+  classId: string,
+  subjectId: string,
+  periodId: string
+): string {
+  return `sess__${date}__${classId}__${subjectId}__${periodId}`;
+}
+
+const mutationListeners = new Set<() => void>();
+
+export function subscribeLocalMutations(listener: () => void): () => void {
+  mutationListeners.add(listener);
+  return () => {
+    mutationListeners.delete(listener);
+  };
+}
+
+function notifyLocalMutation(database: CollegeAttendanceDB): void {
+  if (database !== db) return;
+  mutationListeners.forEach((fn) => fn());
 }
 
 async function enqueueSync(
@@ -501,30 +525,13 @@ export function buildSampleDataset(referenceDateStr = getTodayLocalDate()): {
   };
 }
 
-let seedPromise: Promise<void> | null = null;
-
+/**
+ * Production clean-start initializer: opens IndexedDB cleanly without auto-seeding demo students.
+ * Users can optionally load demo data via Manage -> College or the Roll Call empty state.
+ */
 export async function ensureSeeded(database: CollegeAttendanceDB = db): Promise<void> {
-  if (seedPromise && database === db) {
-    return seedPromise;
-  }
-  const run = async () => {
-    const pref = getSeedPreference();
-    if (pref === "cleared") return;
-    const count = await database.semesters.count();
-    if (count > 0) {
-      setSeedPreference("seeded");
-      return;
-    }
-    await seedDatabaseWithSample(database);
-  };
-
-  if (database === db) {
-    seedPromise = run().finally(() => {
-      seedPromise = null;
-    });
-    return seedPromise;
-  }
-  return run();
+  void getSeedPreference();
+  await database.open();
 }
 
 export async function seedDatabaseWithSample(
@@ -597,6 +604,12 @@ export async function clearAllDatabaseData(
     }
   );
   setSeedPreference("cleared");
+  if (database === db) {
+    updateInstitutionSettings({
+      last_pulled_at: undefined,
+      last_synced_at: undefined,
+    });
+  }
 }
 
 export async function isMonthLocked(
@@ -622,12 +635,12 @@ export async function toggleMonthLock(
   const id = `${normalizedMonth}__${classId}`;
   const nowIso = new Date().toISOString();
 
-  return database.transaction(
+  const next = await database.transaction(
     "rw",
     [database.locked_months, database.sync_queue],
     async () => {
       const existing = await database.locked_months.get(id);
-      const next: LockedMonthRecord = {
+      const record: LockedMonthRecord = {
         id,
         month: normalizedMonth,
         class_id: classId,
@@ -636,17 +649,19 @@ export async function toggleMonthLock(
         locked_at: nowIso,
         updated_at: nowIso,
       };
-      await database.locked_months.put(next);
+      await database.locked_months.put(record);
       await enqueueSync(
         database,
         "locked_months",
-        next.id,
+        record.id,
         "upsert",
-        next as unknown as Record<string, unknown>
+        record as unknown as Record<string, unknown>
       );
-      return next;
+      return record;
     }
   );
+  notifyLocalMutation(database);
+  return next;
 }
 
 /**
@@ -684,7 +699,7 @@ export async function saveAttendanceRegister(
 
   const nowIso = new Date().toISOString();
 
-  return database.transaction(
+  const result = await database.transaction(
     "rw",
     [database.attendance_sessions, database.attendance_records, database.sync_queue],
     async () => {
@@ -694,7 +709,9 @@ export async function saveAttendanceRegister(
         .toArray();
       const existing = matchingSessions.find((s) => !s.is_archived);
 
-      const sessionId = existing?.id ?? createId("sess");
+      const sessionId =
+        existing?.id ??
+        makeDeterministicSessionId(date, class_id, subject_id, period_id);
       const session: AttendanceSessionRecord = {
         id: sessionId,
         date,
@@ -742,6 +759,8 @@ export async function saveAttendanceRegister(
       return { session, isUpdate: Boolean(existing) };
     }
   );
+  notifyLocalMutation(database);
+  return result;
 }
 
 export async function addStudent(
@@ -759,7 +778,7 @@ export async function addStudent(
     throw new Error("Both Roll Number and Student Name are required.");
   }
 
-  return database.transaction(
+  const student = await database.transaction(
     "rw",
     [database.students, database.sync_queue],
     async () => {
@@ -775,7 +794,7 @@ export async function addStudent(
       }
 
       const nowIso = new Date().toISOString();
-      const student: StudentRecord = {
+      const created: StudentRecord = {
         id: createId("stu"),
         class_id: params.class_id,
         roll_no: rollNo,
@@ -786,17 +805,19 @@ export async function addStudent(
         updated_by: params.faculty_name,
       };
 
-      await database.students.put(student);
+      await database.students.put(created);
       await enqueueSync(
         database,
         "students",
-        student.id,
+        created.id,
         "upsert",
-        student as unknown as Record<string, unknown>
+        created as unknown as Record<string, unknown>
       );
-      return student;
+      return created;
     }
   );
+  notifyLocalMutation(database);
+  return student;
 }
 
 export async function updateStudent(
@@ -815,7 +836,7 @@ export async function updateStudent(
     throw new Error("Both Roll Number and Student Name are required.");
   }
 
-  return database.transaction(
+  const updated = await database.transaction(
     "rw",
     [database.students, database.sync_queue],
     async () => {
@@ -835,7 +856,7 @@ export async function updateStudent(
         );
       }
 
-      const updated: StudentRecord = {
+      const next: StudentRecord = {
         ...existing,
         class_id: targetClassId,
         roll_no: rollNo,
@@ -843,17 +864,19 @@ export async function updateStudent(
         updated_at: new Date().toISOString(),
         updated_by: params.faculty_name,
       };
-      await database.students.put(updated);
+      await database.students.put(next);
       await enqueueSync(
         database,
         "students",
-        updated.id,
+        next.id,
         "upsert",
-        updated as unknown as Record<string, unknown>
+        next as unknown as Record<string, unknown>
       );
-      return updated;
+      return next;
     }
   );
+  notifyLocalMutation(database);
+  return updated;
 }
 
 export async function setStudentArchived(
@@ -862,7 +885,7 @@ export async function setStudentArchived(
   facultyName: string,
   database: CollegeAttendanceDB = db
 ): Promise<StudentRecord> {
-  return database.transaction(
+  const updated = await database.transaction(
     "rw",
     [database.students, database.sync_queue],
     async () => {
@@ -888,23 +911,25 @@ export async function setStudentArchived(
         }
       }
 
-      const updated: StudentRecord = {
+      const next: StudentRecord = {
         ...existing,
         is_archived: isArchived,
         updated_at: new Date().toISOString(),
         updated_by: facultyName,
       };
-      await database.students.put(updated);
+      await database.students.put(next);
       await enqueueSync(
         database,
         "students",
-        updated.id,
+        next.id,
         "upsert",
-        updated as unknown as Record<string, unknown>
+        next as unknown as Record<string, unknown>
       );
-      return updated;
+      return next;
     }
   );
+  notifyLocalMutation(database);
+  return updated;
 }
 
 export async function bulkImportStudents(
@@ -915,7 +940,7 @@ export async function bulkImportStudents(
   },
   database: CollegeAttendanceDB = db
 ): Promise<StudentRecord[]> {
-  return database.transaction(
+  const imported = await database.transaction(
     "rw",
     [database.students, database.sync_queue],
     async () => {
@@ -965,6 +990,10 @@ export async function bulkImportStudents(
       return sortStudentsByRoll(created);
     }
   );
+  if (imported.length > 0) {
+    notifyLocalMutation(database);
+  }
+  return imported;
 }
 
 export async function upsertSemester(
@@ -974,14 +1003,14 @@ export async function upsertSemester(
   const name = params.name.trim();
   if (!name) throw new Error("Semester name is required.");
 
-  return database.transaction(
+  const record = await database.transaction(
     "rw",
     [database.semesters, database.sync_queue],
     async () => {
       const existing = params.id ? await database.semesters.get(params.id) : undefined;
       const all = await database.semesters.toArray();
       const nowIso = new Date().toISOString();
-      const record: SemesterRecord = {
+      const next: SemesterRecord = {
         id: existing?.id ?? createId("sem"),
         name,
         sort_order: existing?.sort_order ?? all.length + 1,
@@ -990,17 +1019,19 @@ export async function upsertSemester(
         updated_at: nowIso,
         updated_by: params.faculty_name,
       };
-      await database.semesters.put(record);
+      await database.semesters.put(next);
       await enqueueSync(
         database,
         "semesters",
-        record.id,
+        next.id,
         "upsert",
-        record as unknown as Record<string, unknown>
+        next as unknown as Record<string, unknown>
       );
-      return record;
+      return next;
     }
   );
+  notifyLocalMutation(database);
+  return record;
 }
 
 export async function upsertClass(
@@ -1010,14 +1041,14 @@ export async function upsertClass(
   const name = params.name.trim();
   if (!name) throw new Error("Class name is required.");
 
-  return database.transaction(
+  const record = await database.transaction(
     "rw",
     [database.classes, database.sync_queue],
     async () => {
       const existing = params.id ? await database.classes.get(params.id) : undefined;
       const all = await database.classes.toArray();
       const nowIso = new Date().toISOString();
-      const record: ClassRecord = {
+      const next: ClassRecord = {
         id: existing?.id ?? createId("cls"),
         semester_id: params.semester_id,
         name,
@@ -1027,17 +1058,19 @@ export async function upsertClass(
         updated_at: nowIso,
         updated_by: params.faculty_name,
       };
-      await database.classes.put(record);
+      await database.classes.put(next);
       await enqueueSync(
         database,
         "classes",
-        record.id,
+        next.id,
         "upsert",
-        record as unknown as Record<string, unknown>
+        next as unknown as Record<string, unknown>
       );
-      return record;
+      return next;
     }
   );
+  notifyLocalMutation(database);
+  return record;
 }
 
 export async function upsertSubject(
@@ -1056,14 +1089,14 @@ export async function upsertSubject(
   const name = params.name.trim();
   if (!name) throw new Error("Subject name is required.");
 
-  return database.transaction(
+  const record = await database.transaction(
     "rw",
     [database.subjects, database.sync_queue],
     async () => {
       const existing = params.id ? await database.subjects.get(params.id) : undefined;
       const all = await database.subjects.toArray();
       const nowIso = new Date().toISOString();
-      const record: SubjectRecord = {
+      const next: SubjectRecord = {
         id: existing?.id ?? createId("subj"),
         semester_id: params.semester_id,
         class_id: params.class_id,
@@ -1077,17 +1110,19 @@ export async function upsertSubject(
         updated_at: nowIso,
         updated_by: params.faculty_name,
       };
-      await database.subjects.put(record);
+      await database.subjects.put(next);
       await enqueueSync(
         database,
         "subjects",
-        record.id,
+        next.id,
         "upsert",
-        record as unknown as Record<string, unknown>
+        next as unknown as Record<string, unknown>
       );
-      return record;
+      return next;
     }
   );
+  notifyLocalMutation(database);
+  return record;
 }
 
 export async function upsertPeriod(
@@ -1102,14 +1137,14 @@ export async function upsertPeriod(
   const name = params.name.trim();
   if (!name) throw new Error("Period name is required.");
 
-  return database.transaction(
+  const record = await database.transaction(
     "rw",
     [database.periods, database.sync_queue],
     async () => {
       const existing = params.id ? await database.periods.get(params.id) : undefined;
       const all = await database.periods.toArray();
       const nowIso = new Date().toISOString();
-      const record: PeriodRecord = {
+      const next: PeriodRecord = {
         id: existing?.id ?? createId("per"),
         name,
         time_label: (params.time_label ?? existing?.time_label ?? "").trim(),
@@ -1119,17 +1154,19 @@ export async function upsertPeriod(
         updated_at: nowIso,
         updated_by: params.faculty_name,
       };
-      await database.periods.put(record);
+      await database.periods.put(next);
       await enqueueSync(
         database,
         "periods",
-        record.id,
+        next.id,
         "upsert",
-        record as unknown as Record<string, unknown>
+        next as unknown as Record<string, unknown>
       );
-      return record;
+      return next;
     }
   );
+  notifyLocalMutation(database);
+  return record;
 }
 
 export async function setMasterItemArchived(
@@ -1168,6 +1205,7 @@ export async function setMasterItemArchived(
       );
     }
   );
+  notifyLocalMutation(database);
 }
 
 export async function reorderMasterItems(
@@ -1209,6 +1247,7 @@ export async function reorderMasterItems(
       }
     }
   );
+  notifyLocalMutation(database);
 }
 
 export interface FullBackupPayload {
@@ -1333,4 +1372,108 @@ export async function importFullBackupJson(
     });
   }
   setSeedPreference("seeded");
+}
+
+function toTimestampMs(iso: string | undefined): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+/**
+ * Last-Write-Wins conflict resolution predicate:
+ * Preserves local records that have an unsynced local mutation newer than the incoming remote row.
+ */
+export function shouldAcceptRemoteRecord(
+  localUpdatedAt: string | undefined,
+  remoteUpdatedAt: string | undefined,
+  pendingLocalCreatedAt?: string
+): boolean {
+  const remoteMs = toTimestampMs(remoteUpdatedAt);
+  const pendingMs = toTimestampMs(pendingLocalCreatedAt);
+  if (pendingMs > 0 && pendingMs > remoteMs) {
+    return false;
+  }
+  const localMs = toTimestampMs(localUpdatedAt);
+  if (localMs === 0) return true;
+  return remoteMs >= localMs;
+}
+
+/**
+ * Transactionally merges remote cloud rows into Dexie IndexedDB across all 8 synced tables.
+ * Respects unsynced local changes in sync_queue so offline faculty edits are never lost.
+ */
+export async function applyRemoteSyncSnapshot(
+  snapshot: RemoteSyncSnapshot,
+  database: CollegeAttendanceDB = db
+): Promise<number> {
+  let appliedCount = 0;
+
+  await database.transaction(
+    "rw",
+    [
+      database.semesters,
+      database.classes,
+      database.subjects,
+      database.periods,
+      database.students,
+      database.attendance_sessions,
+      database.attendance_records,
+      database.locked_months,
+      database.sync_queue,
+    ],
+    async () => {
+      const pendingItems = await database.sync_queue
+        .where("status")
+        .anyOf(["pending", "error"])
+        .toArray();
+      const pendingMap = new Map<string, string>();
+      for (const item of pendingItems) {
+        const key = `${item.table_name}__${item.record_id}`;
+        const existingTs = pendingMap.get(key);
+        if (!existingTs || item.created_at > existingTs) {
+          pendingMap.set(key, item.created_at);
+        }
+      }
+
+      const mergeTable = async <T extends { id: string; updated_at?: string }>(
+        tableName: SyncableTableName,
+        rows: T[] | undefined
+      ) => {
+        if (!rows || rows.length === 0) return;
+        const tbl = database.table<T, string>(tableName);
+        const toPut: T[] = [];
+
+        for (const remote of rows) {
+          const local = await tbl.get(remote.id);
+          const pendingTs = pendingMap.get(`${tableName}__${remote.id}`);
+          if (
+            shouldAcceptRemoteRecord(
+              local?.updated_at,
+              remote.updated_at,
+              pendingTs
+            )
+          ) {
+            toPut.push(remote);
+          }
+        }
+
+        if (toPut.length > 0) {
+          await tbl.bulkPut(toPut);
+          appliedCount += toPut.length;
+        }
+      };
+
+      await mergeTable("semesters", snapshot.semesters);
+      await mergeTable("classes", snapshot.classes);
+      await mergeTable("subjects", snapshot.subjects);
+      await mergeTable("periods", snapshot.periods);
+      await mergeTable("students", snapshot.students);
+      await mergeTable("attendance_sessions", snapshot.attendance_sessions);
+      await mergeTable("attendance_records", snapshot.attendance_records);
+      await mergeTable("locked_months", snapshot.locked_months);
+    }
+  );
+
+  return appliedCount;
 }

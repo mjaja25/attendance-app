@@ -6,6 +6,7 @@ import Link from "next/link";
 import {
   BarChart3,
   ClipboardCheck,
+  RefreshCw,
   Settings,
   SlidersHorizontal,
   UserX,
@@ -18,6 +19,11 @@ interface AppShellProps {
   activeRoute: PrimaryRoute;
   rightUtilityChip?: ReactNode;
   subTabsOverride?: ReactNode;
+  swUpdateReady?: boolean;
+  onApplySwUpdate?: () => void;
+  facultyModalOpen?: boolean;
+  onFacultyModalOpenChange?: (open: boolean) => void;
+  onAuthChanged?: () => void;
   children: ReactNode;
 }
 
@@ -47,21 +53,49 @@ export function AppShell({
   activeRoute,
   rightUtilityChip,
   subTabsOverride,
+  swUpdateReady = false,
+  onApplySwUpdate,
+  facultyModalOpen: controlledOpen,
+  onFacultyModalOpenChange,
+  onAuthChanged,
   children,
 }: AppShellProps) {
   const settings = useInstitutionSettings();
-  const [facultyModalOpen, setFacultyModalOpen] = useState(false);
+  const [internalOpen, setInternalOpen] = useState(false);
+
+  const isModalOpen = controlledOpen ?? internalOpen;
+  const setModalOpen = (next: boolean) => {
+    setInternalOpen(next);
+    onFacultyModalOpenChange?.(next);
+  };
 
   return (
     <div className="register-shell">
+      {/* Service Worker Update Strip */}
+      {swUpdateReady && (
+        <div className="px-4 py-2 bg-[#103778] text-white flex items-center justify-between gap-2 text-[12px]">
+          <span className="font-medium">
+            A newer version of College Attendance Register is ready.
+          </span>
+          <button
+            type="button"
+            onClick={onApplySwUpdate}
+            className="h-7 px-2.5 rounded-[4px] bg-white text-[#103778] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+          >
+            <RefreshCw className="w-3 h-3" />
+            <span>Reload</span>
+          </button>
+        </div>
+      )}
+
       {/* Global Top Utility Bar — 52px pure white */}
       <header className="h-[52px] px-4 bg-white hairline-b flex items-center justify-between gap-3 sticky top-0 z-30">
         <button
           type="button"
-          onClick={() => setFacultyModalOpen(true)}
+          onClick={() => setModalOpen(true)}
           className="inline-flex items-center gap-2 min-w-0 py-1.5 pr-2 text-left text-[#475569] hover:text-[#1A2233] cursor-pointer"
-          aria-label="Open faculty profile and institution settings"
-          title="Switch faculty profile for audit stamps"
+          aria-label="Open faculty profile and cloud sign-in"
+          title="Faculty account, cloud sync & audit stamps"
         >
           <Settings className="w-[20px] h-[20px] shrink-0 text-[#475569]" strokeWidth={1.75} />
           <span className="text-[12.5px] font-semibold text-[#1A2233] truncate">
@@ -83,7 +117,6 @@ export function AppShell({
           <div className="flex items-center gap-5 overflow-x-auto scrollbar-none flex-1">
             {subTabsOverride}
           </div>
-          {/* Desktop quick return to primary views */}
           <div className="hidden md:flex items-center gap-4 pl-4 border-l border-[#E5E9F0] shrink-0">
             {DESKTOP_TABS.map((tab) => (
               <Link
@@ -174,8 +207,9 @@ export function AppShell({
       </nav>
 
       <FacultyModal
-        open={facultyModalOpen}
-        onClose={() => setFacultyModalOpen(false)}
+        open={isModalOpen}
+        onClose={() => setModalOpen(false)}
+        onAuthChanged={onAuthChanged}
       />
     </div>
   );

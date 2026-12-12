@@ -14,15 +14,20 @@ import {
 import {
   CollegeAttendanceDB,
   addStudent,
+  applyRemoteSyncSnapshot,
   buildSampleDataset,
+  ensureSeeded,
   exportFullBackupJson,
   importFullBackupJson,
+  makeDeterministicSessionId,
   saveAttendanceRegister,
   seedDatabaseWithSample,
   setStudentArchived,
+  shouldAcceptRemoteRecord,
   toggleMonthLock,
   updateStudent,
 } from "@/lib/db";
+import { sortAndDedupeSyncQueue } from "@/lib/sync";
 import {
   buildDailyAbsenteesDocDef,
   buildDailyAttendanceDocDef,
@@ -663,5 +668,144 @@ describe("Offline A4 PDF Definition Builders & pdfmake Compilation", () => {
       });
     });
     expect(buffer.subarray(0, 5).toString("ascii")).toBe("%PDF-");
+  });
+});
+
+describe("Production Clean Start, Bidirectional Sync & Conflict Resolution", () => {
+  it("starts completely blank when ensureSeeded runs on a fresh database", async () => {
+    const freshDb = new CollegeAttendanceDB(`clean_${Math.random().toString(36).slice(2)}`);
+    await ensureSeeded(freshDb);
+    expect(await freshDb.semesters.count()).toBe(0);
+    expect(await freshDb.students.count()).toBe(0);
+  });
+
+  it("uses deterministic session IDs for multi-teacher offline conflict avoidance", async () => {
+    const freshDb = new CollegeAttendanceDB(`det_${Math.random().toString(36).slice(2)}`);
+    const expectedId = makeDeterministicSessionId(
+      "2026-12-12",
+      "cls-1",
+      "subj-1",
+      "per-1"
+    );
+    const saved = await saveAttendanceRegister(
+      {
+        date: "2026-12-12",
+        semester_id: "sem-1",
+        class_id: "cls-1",
+        subject_id: "subj-1",
+        period_id: "per-1",
+        faculty_name: "Prof. A",
+        entries: [{ student_id: "stu-1", status: "P" }],
+      },
+      freshDb
+    );
+    expect(saved.session.id).toBe(expectedId);
+  });
+
+  it("orders and deduplicates sync_queue items respecting foreign-key dependencies", () => {
+    const { toPush, supersededIds } = sortAndDedupeSyncQueue([
+      {
+        id: "q4",
+        table_name: "attendance_records",
+        record_id: "r1",
+        operation: "upsert",
+        payload: {},
+        status: "pending",
+        created_at: "2026-12-12T10:00:04Z",
+      },
+      {
+        id: "q1",
+        table_name: "students",
+        record_id: "s1",
+        operation: "upsert",
+        payload: { name: "First" },
+        status: "pending",
+        created_at: "2026-12-12T10:00:01Z",
+      },
+      {
+        id: "q2",
+        table_name: "semesters",
+        record_id: "sem1",
+        operation: "upsert",
+        payload: {},
+        status: "pending",
+        created_at: "2026-12-12T10:00:02Z",
+      },
+      {
+        id: "q3",
+        table_name: "students",
+        record_id: "s1",
+        operation: "upsert",
+        payload: { name: "Second" },
+        status: "pending",
+        created_at: "2026-12-12T10:00:03Z",
+      },
+    ]);
+
+    expect(supersededIds).toEqual(["q1"]);
+    expect(toPush.map((i) => i.id)).toEqual(["q2", "q3", "q4"]);
+  });
+
+  it("merges newer remote rows while preserving newer unsynced local mutations", async () => {
+    expect(
+      shouldAcceptRemoteRecord(
+        "2026-12-12T10:00:00Z",
+        "2026-12-12T09:55:00Z",
+        "2026-12-12T10:00:01Z"
+      )
+    ).toBe(false);
+    expect(
+      shouldAcceptRemoteRecord("2026-12-12T10:00:00Z", "2026-12-12T10:05:00Z")
+    ).toBe(true);
+
+    const syncDb = new CollegeAttendanceDB(`merge_${Math.random().toString(36).slice(2)}`);
+    await syncDb.semesters.put({
+      id: "sem-1",
+      name: "Local Newer Sem",
+      sort_order: 1,
+      is_archived: false,
+      created_at: "2026-12-12T10:00:00Z",
+      updated_at: "2026-12-12T10:10:00Z",
+      updated_by: "Local Faculty",
+    });
+    await syncDb.sync_queue.put({
+      id: "pending-1",
+      table_name: "semesters",
+      record_id: "sem-1",
+      operation: "upsert",
+      payload: {},
+      status: "pending",
+      created_at: "2026-12-12T10:10:00Z",
+    });
+
+    const applied = await applyRemoteSyncSnapshot(
+      {
+        semesters: [
+          {
+            id: "sem-1",
+            name: "Stale Cloud Sem",
+            sort_order: 1,
+            is_archived: false,
+            created_at: "2026-12-12T10:00:00Z",
+            updated_at: "2026-12-12T10:02:00Z",
+            updated_by: "Remote Faculty",
+          },
+          {
+            id: "sem-2",
+            name: "New Cloud Sem",
+            sort_order: 2,
+            is_archived: false,
+            created_at: "2026-12-12T10:05:00Z",
+            updated_at: "2026-12-12T10:05:00Z",
+            updated_by: "Remote Faculty",
+          },
+        ],
+      },
+      syncDb
+    );
+
+    expect(applied).toBe(1);
+    expect((await syncDb.semesters.get("sem-1"))?.name).toBe("Local Newer Sem");
+    expect((await syncDb.semesters.get("sem-2"))?.name).toBe("New Cloud Sem");
   });
 });

@@ -38,7 +38,8 @@ const EMPTY_SESSIONS: AttendanceSessionRecord[] = [];
 const EMPTY_RECORDS: AttendanceRecord[] = [];
 
 export function MonthlyView() {
-  const { ready } = useAppBootstrap();
+  const { ready, swUpdateReady, applySwUpdate, refreshAuthState } =
+    useAppBootstrap();
   const settings = useInstitutionSettings();
 
   const currentMonth = useMemo(() => getCurrentYearMonth(), []);
@@ -263,6 +264,9 @@ export function MonthlyView() {
   return (
     <AppShell
       activeRoute="monthly"
+      swUpdateReady={swUpdateReady}
+      onApplySwUpdate={applySwUpdate}
+      onAuthChanged={() => void refreshAuthState()}
       rightUtilityChip={
         <button
           type="button"

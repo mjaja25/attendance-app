@@ -34,7 +34,8 @@ const EMPTY_SESSIONS: AttendanceSessionRecord[] = [];
 const EMPTY_RECORDS: AttendanceRecord[] = [];
 
 export function AbsenteesView() {
-  const { ready } = useAppBootstrap();
+  const { ready, swUpdateReady, applySwUpdate, refreshAuthState } =
+    useAppBootstrap();
   const settings = useInstitutionSettings();
 
   const [selectedDate, setSelectedDate] = useState<string>(() =>
@@ -253,6 +254,9 @@ export function AbsenteesView() {
   return (
     <AppShell
       activeRoute="absentees"
+      swUpdateReady={swUpdateReady}
+      onApplySwUpdate={applySwUpdate}
+      onAuthChanged={() => void refreshAuthState()}
       rightUtilityChip={
         <button
           type="button"

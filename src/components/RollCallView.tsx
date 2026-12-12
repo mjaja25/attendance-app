@@ -27,6 +27,7 @@ import {
   getTodayLocalDate,
   isMonthLocked,
   saveAttendanceRegister,
+  seedDatabaseWithSample,
 } from "@/lib/db";
 import { generateDailyAttendancePdf } from "@/lib/pdf-generator";
 import type {
@@ -55,8 +56,16 @@ const EMPTY_RECORDS: AttendanceRecord[] = [];
 const EMPTY_SESSIONS: AttendanceSessionRecord[] = [];
 
 export function RollCallView() {
-  const { ready, isOnline } = useAppBootstrap();
+  const {
+    ready,
+    isOnline,
+    authState,
+    swUpdateReady,
+    applySwUpdate,
+    refreshAuthState,
+  } = useAppBootstrap();
   const settings = useInstitutionSettings();
+  const [facultyModalOpen, setFacultyModalOpen] = useState(false);
 
   const [selectedDate, setSelectedDate] = useState<string>(() =>
     getTodayLocalDate()
@@ -527,7 +536,18 @@ export function RollCallView() {
   return (
     <AppShell
       activeRoute="roll-call"
-      rightUtilityChip={<SyncStatusChip isOnline={isOnline} />}
+      swUpdateReady={swUpdateReady}
+      onApplySwUpdate={applySwUpdate}
+      facultyModalOpen={facultyModalOpen}
+      onFacultyModalOpenChange={setFacultyModalOpen}
+      onAuthChanged={() => void refreshAuthState()}
+      rightUtilityChip={
+        <SyncStatusChip
+          isOnline={isOnline}
+          authState={authState}
+          onOpenAuthModal={() => setFacultyModalOpen(true)}
+        />
+      }
     >
       {/* Borderless Inline Filter Strip: Sem | Class | Subj | Period */}
       <InlineFilterStrip>
@@ -769,31 +789,68 @@ export function RollCallView() {
             Loading offline register...
           </div>
         ) : visibleStudents.length === 0 ? (
-          <div className="px-4 py-12 text-center">
-            <p className="text-[14px] font-semibold text-[#1A2233]">
-              {effectiveStudents.length === 0
-                ? "No students enrolled for this class/subject."
-                : "No students match your search."}
+          <div className="px-4 py-12 text-center max-w-[440px] mx-auto">
+            <p className="text-[14.5px] font-bold text-[#1A2233]">
+              {semesters.length === 0
+                ? "Ready for Your College Roster"
+                : effectiveStudents.length === 0
+                  ? "No students enrolled for this class/subject."
+                  : "No students match your search."}
             </p>
-            <p className="text-[12.5px] text-[#64748B] mt-1">
-              {effectiveStudents.length === 0
-                ? "Add students or configure lists in Manage."
-                : "Try clearing the roll number or name filter."}
+            <p className="text-[12.5px] text-[#64748B] mt-1.5 leading-[1.5]">
+              {semesters.length === 0
+                ? "Add semesters, classes, subjects, and students in Manage, sign in to sync your department cloud register, or load sample demo data to explore."
+                : effectiveStudents.length === 0
+                  ? "Add students or configure lists in Manage."
+                  : "Try clearing the roll number or name filter."}
             </p>
-            {effectiveStudents.length === 0 && (
-              <div className="mt-4 flex items-center justify-center gap-2">
+            {semesters.length === 0 ? (
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                <Link
+                  href="/manage?tab=lists"
+                  className="h-9 px-3 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold inline-flex items-center"
+                >
+                  Set Up Lists & Students
+                </Link>
+                {authState.configured && !authState.user && (
+                  <button
+                    type="button"
+                    onClick={() => setFacultyModalOpen(true)}
+                    className="utility-chip h-9 px-3"
+                  >
+                    Sign In to Cloud
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => setAddModalOpen(true)}
-                  disabled={!activeClassId}
-                  className="utility-chip"
+                  onClick={async () => {
+                    await seedDatabaseWithSample(db);
+                    setBannerFeedback({
+                      kind: "success",
+                      text: "Sample demo data loaded (2 Semesters, 2 Classes, 15 Students, 5 Days).",
+                    });
+                  }}
+                  className="utility-chip h-9 px-3"
                 >
-                  <Plus className="w-3.5 h-3.5" /> Add Student
+                  Load Demo Data
                 </button>
-                <Link href="/manage" className="utility-chip">
-                  Open Manage
-                </Link>
               </div>
+            ) : (
+              effectiveStudents.length === 0 && (
+                <div className="mt-4 flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAddModalOpen(true)}
+                    disabled={!activeClassId}
+                    className="utility-chip"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Add Student
+                  </button>
+                  <Link href="/manage" className="utility-chip">
+                    Open Manage
+                  </Link>
+                </div>
+              )
             )}
           </div>
         ) : (

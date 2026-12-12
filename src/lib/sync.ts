@@ -1,6 +1,68 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
-import { db } from "./db";
+import { applyRemoteSyncSnapshot, db } from "./db";
 import { getInstitutionSettings, updateInstitutionSettings } from "./settings";
+import type {
+  AttendanceRecord,
+  AttendanceSessionRecord,
+  ClassRecord,
+  LockedMonthRecord,
+  PeriodRecord,
+  RemoteSyncSnapshot,
+  SemesterRecord,
+  StudentRecord,
+  SubjectRecord,
+  SyncQueueItem,
+  SyncableTableName,
+} from "./types";
+
+const TABLE_DEPENDENCY_ORDER: Record<SyncableTableName, number> = {
+  semesters: 1,
+  classes: 2,
+  subjects: 3,
+  periods: 4,
+  students: 5,
+  attendance_sessions: 6,
+  attendance_records: 7,
+  locked_months: 8,
+};
+
+const SYNC_TABLES: SyncableTableName[] = [
+  "semesters",
+  "classes",
+  "subjects",
+  "periods",
+  "students",
+  "attendance_sessions",
+  "attendance_records",
+  "locked_months",
+];
+
+let cachedClientKey = "";
+let cachedClient: SupabaseClient | null = null;
+let activeSyncPromise: Promise<SyncRunResult> | null = null;
+
+export interface CloudAuthUser {
+  id: string;
+  email: string;
+  displayName: string;
+  role: "faculty" | "hod" | "admin";
+}
+
+export interface CloudAuthState {
+  configured: boolean;
+  user: CloudAuthUser | null;
+}
+
+export interface SyncRunResult {
+  configured: boolean;
+  authenticated: boolean;
+  online: boolean;
+  pushedCount: number;
+  pulledCount: number;
+  failedCount: number;
+  remainingPending: number;
+  message: string;
+}
 
 function resolveSupabaseCredentials(): { url: string; anonKey: string } {
   const settings = getInstitutionSettings();
@@ -20,57 +82,273 @@ export function isSupabaseConfigured(): boolean {
   return Boolean(url && anonKey);
 }
 
-function getSupabaseClient(): SupabaseClient | null {
+export function getSupabaseClient(): SupabaseClient | null {
   const { url, anonKey } = resolveSupabaseCredentials();
   if (!url || !anonKey) return null;
-  return createClient(url, anonKey, {
-    auth: { persistSession: false },
+  const key = `${url}::${anonKey}`;
+  if (cachedClient && cachedClientKey === key) {
+    return cachedClient;
+  }
+  cachedClientKey = key;
+  cachedClient = createClient(url, anonKey, {
+    auth: {
+      persistSession: true,
+      autoRefreshToken: true,
+      detectSessionInUrl: true,
+    },
+  });
+  return cachedClient;
+}
+
+export async function getCloudAuthState(): Promise<CloudAuthState> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { configured: false, user: null };
+  }
+
+  const { data } = await client.auth.getSession();
+  const sessionUser = data.session?.user;
+  if (!sessionUser) {
+    return { configured: true, user: null };
+  }
+
+  const settings = getInstitutionSettings();
+  const fallbackName =
+    (sessionUser.user_metadata?.display_name as string | undefined)?.trim() ||
+    settings.faculty_name ||
+    sessionUser.email?.split("@")[0] ||
+    "Faculty";
+  const role =
+    settings.auth_role === "hod" || settings.auth_role === "admin"
+      ? settings.auth_role
+      : "faculty";
+
+  return {
+    configured: true,
+    user: {
+      id: sessionUser.id,
+      email: sessionUser.email ?? settings.auth_email ?? "",
+      displayName: fallbackName,
+      role,
+    },
+  };
+}
+
+async function ensureAndLoadFacultyProfile(
+  client: SupabaseClient,
+  userId: string,
+  email: string,
+  fallbackDisplayName: string
+): Promise<{ displayName: string; role: "faculty" | "hod" | "admin"; departmentName?: string }> {
+  const { data: profile } = await client
+    .from("faculty_profiles")
+    .select("display_name, role, department_name, is_active")
+    .eq("id", userId)
+    .maybeSingle();
+
+  if (profile) {
+    if (profile.is_active === false) {
+      await client.auth.signOut();
+      throw new Error("This faculty account is deactivated. Contact your HOD or admin.");
+    }
+    const role =
+      profile.role === "hod" || profile.role === "admin"
+        ? profile.role
+        : "faculty";
+    return {
+      displayName: profile.display_name || fallbackDisplayName,
+      role,
+      departmentName: profile.department_name || undefined,
+    };
+  }
+
+  // Ensure profile exists for newly invited/created user
+  await client.from("faculty_profiles").upsert(
+    {
+      id: userId,
+      email,
+      display_name: fallbackDisplayName,
+    },
+    { onConflict: "id" }
+  );
+  return { displayName: fallbackDisplayName, role: "faculty" };
+}
+
+export async function signInFaculty(
+  email: string,
+  password: string
+): Promise<CloudAuthUser> {
+  const client = getSupabaseClient();
+  if (!client) {
+    throw new Error("Supabase URL and Anon Key are not configured.");
+  }
+
+  const { data, error } = await client.auth.signInWithPassword({
+    email: email.trim(),
+    password,
+  });
+  if (error || !data.user) {
+    throw new Error(error?.message ?? "Sign in failed.");
+  }
+
+  const settings = getInstitutionSettings();
+  const fallbackName =
+    (data.user.user_metadata?.display_name as string | undefined)?.trim() ||
+    data.user.email?.split("@")[0] ||
+    settings.faculty_name;
+
+  const profile = await ensureAndLoadFacultyProfile(
+    client,
+    data.user.id,
+    data.user.email ?? email.trim(),
+    fallbackName
+  );
+
+  updateInstitutionSettings({
+    faculty_name: profile.displayName,
+    department_name: profile.departmentName ?? settings.department_name,
+    auth_email: data.user.email ?? email.trim(),
+    auth_role: profile.role,
+  });
+
+  // Trigger bidirectional sync right after signing in
+  await syncBidirectional().catch(() => undefined);
+
+  return {
+    id: data.user.id,
+    email: data.user.email ?? email.trim(),
+    displayName: profile.displayName,
+    role: profile.role,
+  };
+}
+
+export async function signUpFaculty(
+  email: string,
+  password: string,
+  displayName: string
+): Promise<{ needsEmailConfirmation: boolean; user: CloudAuthUser | null }> {
+  const client = getSupabaseClient();
+  if (!client) {
+    throw new Error("Supabase URL and Anon Key are not configured.");
+  }
+
+  const cleanName = displayName.trim();
+  const cleanEmail = email.trim();
+  if (!cleanName || !cleanEmail || password.length < 6) {
+    throw new Error("Provide Display Name, Email, and a password (6+ characters).");
+  }
+
+  const { data, error } = await client.auth.signUp({
+    email: cleanEmail,
+    password,
+    options: {
+      data: { display_name: cleanName },
+    },
+  });
+  if (error) {
+    throw new Error(error.message);
+  }
+
+  if (!data.session || !data.user) {
+    return { needsEmailConfirmation: true, user: null };
+  }
+
+  const profile = await ensureAndLoadFacultyProfile(
+    client,
+    data.user.id,
+    cleanEmail,
+    cleanName
+  );
+  updateInstitutionSettings({
+    faculty_name: profile.displayName,
+    auth_email: cleanEmail,
+    auth_role: profile.role,
+  });
+  await syncBidirectional().catch(() => undefined);
+
+  return {
+    needsEmailConfirmation: false,
+    user: {
+      id: data.user.id,
+      email: cleanEmail,
+      displayName: profile.displayName,
+      role: profile.role,
+    },
+  };
+}
+
+export async function signOutFaculty(): Promise<void> {
+  const client = getSupabaseClient();
+  if (client) {
+    await client.auth.signOut();
+  }
+  updateInstitutionSettings({
+    auth_email: undefined,
+    auth_role: undefined,
   });
 }
 
-export interface SyncRunResult {
-  configured: boolean;
-  online: boolean;
-  syncedCount: number;
-  failedCount: number;
-  remainingPending: number;
-  message: string;
+export function sortAndDedupeSyncQueue(items: SyncQueueItem[]): {
+  toPush: SyncQueueItem[];
+  supersededIds: string[];
+} {
+  const sorted = [...items].sort((a, b) => {
+    const depDiff =
+      TABLE_DEPENDENCY_ORDER[a.table_name] - TABLE_DEPENDENCY_ORDER[b.table_name];
+    if (depDiff !== 0) return depDiff;
+    return a.created_at.localeCompare(b.created_at);
+  });
+
+  const latestByKey = new Map<string, SyncQueueItem>();
+  const supersededIds: string[] = [];
+
+  for (const item of sorted) {
+    const key = `${item.table_name}__${item.record_id}`;
+    const prev = latestByKey.get(key);
+    if (prev) {
+      supersededIds.push(prev.id);
+    }
+    latestByKey.set(key, item);
+  }
+
+  return {
+    toPush: Array.from(latestByKey.values()),
+    supersededIds,
+  };
 }
 
-export async function syncPendingQueue(): Promise<SyncRunResult> {
-  const online = typeof navigator !== "undefined" ? navigator.onLine : true;
+async function pushPendingQueue(client: SupabaseClient): Promise<{
+  pushedCount: number;
+  failedCount: number;
+}> {
   const pendingItems = await db.sync_queue
     .where("status")
     .anyOf(["pending", "error"])
-    .sortBy("created_at");
+    .toArray();
 
-  const client = getSupabaseClient();
-  if (!client) {
-    return {
-      configured: false,
-      online,
-      syncedCount: 0,
-      failedCount: 0,
-      remainingPending: pendingItems.length,
-      message: "Local-only offline mode (optional Supabase credentials not set).",
-    };
+  if (pendingItems.length === 0) {
+    return { pushedCount: 0, failedCount: 0 };
   }
 
-  if (!online) {
-    return {
-      configured: true,
-      online: false,
-      syncedCount: 0,
-      failedCount: 0,
-      remainingPending: pendingItems.length,
-      message: "Device is offline. Changes remain safely queued in IndexedDB.",
-    };
+  const { toPush, supersededIds } = sortAndDedupeSyncQueue(pendingItems);
+  const nowIso = new Date().toISOString();
+
+  if (supersededIds.length > 0) {
+    await Promise.all(
+      supersededIds.map((id) =>
+        db.sync_queue.update(id, {
+          status: "synced",
+          synced_at: nowIso,
+          error_message: undefined,
+        })
+      )
+    );
   }
 
-  let syncedCount = 0;
+  let pushedCount = 0;
   let failedCount = 0;
 
-  for (const item of pendingItems) {
+  for (const item of toPush) {
     try {
       if (item.operation === "delete") {
         const { error } = await client
@@ -90,7 +368,7 @@ export async function syncPendingQueue(): Promise<SyncRunResult> {
         synced_at: new Date().toISOString(),
         error_message: undefined,
       });
-      syncedCount++;
+      pushedCount++;
     } catch (err) {
       failedCount++;
       await db.sync_queue.update(item.id, {
@@ -100,26 +378,161 @@ export async function syncPendingQueue(): Promise<SyncRunResult> {
     }
   }
 
-  const remainingPending = await db.sync_queue
-    .where("status")
-    .anyOf(["pending", "error"])
-    .count();
+  return { pushedCount, failedCount };
+}
 
-  if (syncedCount > 0 || remainingPending === 0) {
-    updateInstitutionSettings({ last_synced_at: new Date().toISOString() });
+function buildSkewSafeSinceIso(lastPulledAt: string | undefined): string | null {
+  if (!lastPulledAt) return null;
+  const ms = Date.parse(lastPulledAt);
+  if (Number.isNaN(ms)) return null;
+  return new Date(Math.max(0, ms - 5000)).toISOString();
+}
+
+async function pullFromSupabase(client: SupabaseClient): Promise<number> {
+  const settings = getInstitutionSettings();
+  const sinceIso = buildSkewSafeSinceIso(settings.last_pulled_at);
+  const pullStartedAt = new Date().toISOString();
+
+  const snapshot: RemoteSyncSnapshot = {};
+
+  for (const tableName of SYNC_TABLES) {
+    let query = client.from(tableName).select("*");
+    if (sinceIso) {
+      query = query.gt("updated_at", sinceIso);
+    }
+    const { data, error } = await query;
+    if (error) {
+      throw new Error(`Failed pulling ${tableName}: ${error.message}`);
+    }
+    if (!data || data.length === 0) continue;
+
+    if (tableName === "semesters") snapshot.semesters = data as SemesterRecord[];
+    else if (tableName === "classes") snapshot.classes = data as ClassRecord[];
+    else if (tableName === "subjects") snapshot.subjects = data as SubjectRecord[];
+    else if (tableName === "periods") snapshot.periods = data as PeriodRecord[];
+    else if (tableName === "students") snapshot.students = data as StudentRecord[];
+    else if (tableName === "attendance_sessions")
+      snapshot.attendance_sessions = data as AttendanceSessionRecord[];
+    else if (tableName === "attendance_records")
+      snapshot.attendance_records = data as AttendanceRecord[];
+    else if (tableName === "locked_months")
+      snapshot.locked_months = data as LockedMonthRecord[];
   }
 
-  return {
-    configured: true,
-    online: true,
-    syncedCount,
-    failedCount,
-    remainingPending,
-    message:
-      failedCount > 0
-        ? `Synced ${syncedCount} items; ${failedCount} failed and remain queued.`
-        : syncedCount > 0
-          ? `Synced ${syncedCount} changes to Supabase.`
-          : "All records synced.",
-  };
+  const applied = await applyRemoteSyncSnapshot(snapshot, db);
+  updateInstitutionSettings({
+    last_pulled_at: pullStartedAt,
+    last_synced_at: pullStartedAt,
+  });
+  return applied;
 }
+
+export async function syncBidirectional(): Promise<SyncRunResult> {
+  if (activeSyncPromise) {
+    return activeSyncPromise;
+  }
+
+  const run = async (): Promise<SyncRunResult> => {
+    const online = typeof navigator !== "undefined" ? navigator.onLine : true;
+    const pendingCount = await db.sync_queue
+      .where("status")
+      .anyOf(["pending", "error"])
+      .count();
+
+    const client = getSupabaseClient();
+    if (!client) {
+      return {
+        configured: false,
+        authenticated: false,
+        online,
+        pushedCount: 0,
+        pulledCount: 0,
+        failedCount: 0,
+        remainingPending: pendingCount,
+        message: "Local offline mode (Supabase cloud sync not configured).",
+      };
+    }
+
+    if (!online) {
+      return {
+        configured: true,
+        authenticated: false,
+        online: false,
+        pushedCount: 0,
+        pulledCount: 0,
+        failedCount: 0,
+        remainingPending: pendingCount,
+        message: "Offline — changes saved to IndexedDB and queued for cloud sync.",
+      };
+    }
+
+    const { data: sessionData } = await client.auth.getSession();
+    if (!sessionData.session?.user) {
+      return {
+        configured: true,
+        authenticated: false,
+        online: true,
+        pushedCount: 0,
+        pulledCount: 0,
+        failedCount: 0,
+        remainingPending: pendingCount,
+        message: "Sign in with your faculty account to sync with college cloud.",
+      };
+    }
+
+    const { pushedCount, failedCount } = await pushPendingQueue(client);
+    let pulledCount = 0;
+    let pullError: string | null = null;
+
+    try {
+      pulledCount = await pullFromSupabase(client);
+    } catch (err) {
+      pullError = err instanceof Error ? err.message : "Cloud pull failed.";
+    }
+
+    const remainingPending = await db.sync_queue
+      .where("status")
+      .anyOf(["pending", "error"])
+      .count();
+
+    if (pullError) {
+      return {
+        configured: true,
+        authenticated: true,
+        online: true,
+        pushedCount,
+        pulledCount: 0,
+        failedCount: failedCount + 1,
+        remainingPending,
+        message: pullError,
+      };
+    }
+
+    const summaryParts: string[] = [];
+    if (pushedCount > 0) summaryParts.push(`pushed ${pushedCount}`);
+    if (pulledCount > 0) summaryParts.push(`pulled ${pulledCount}`);
+
+    return {
+      configured: true,
+      authenticated: true,
+      online: true,
+      pushedCount,
+      pulledCount,
+      failedCount,
+      remainingPending,
+      message:
+        failedCount > 0
+          ? `Synced with ${failedCount} failed item(s) still queued.`
+          : summaryParts.length > 0
+            ? `Cloud sync complete (${summaryParts.join(", ")}).`
+            : "Cloud and device are up to date.",
+    };
+  };
+
+  activeSyncPromise = run().finally(() => {
+    activeSyncPromise = null;
+  });
+  return activeSyncPromise;
+}
+
+export const syncPendingQueue = syncBidirectional;

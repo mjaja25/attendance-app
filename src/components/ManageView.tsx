@@ -36,7 +36,8 @@ const SUB_TABS: Array<{ id: ManageSubTab; label: string }> = [
 ];
 
 export function ManageView() {
-  const { ready } = useAppBootstrap();
+  const { ready, swUpdateReady, applySwUpdate, refreshAuthState } =
+    useAppBootstrap();
   const settings = useInstitutionSettings();
 
   const [activeSubTab, setActiveSubTab] = useState<ManageSubTab>("students");
@@ -44,6 +45,7 @@ export function ManageView() {
   const [selectedClassId, setSelectedClassId] = useState<string>("");
   const [bulkModalOpen, setBulkModalOpen] = useState(false);
   const [addStudentModalOpen, setAddStudentModalOpen] = useState(false);
+  const [facultyModalOpen, setFacultyModalOpen] = useState(false);
   const [feedback, setFeedback] = useState<{
     text: string;
     isError?: boolean;
@@ -146,6 +148,11 @@ export function ManageView() {
   return (
     <AppShell
       activeRoute="manage"
+      swUpdateReady={swUpdateReady}
+      onApplySwUpdate={applySwUpdate}
+      facultyModalOpen={facultyModalOpen}
+      onFacultyModalOpenChange={setFacultyModalOpen}
+      onAuthChanged={() => void refreshAuthState()}
       rightUtilityChip={
         <button
           type="button"
@@ -257,7 +264,10 @@ export function ManageView() {
           onFeedback={showFeedback}
         />
       ) : (
-        <ManageCollegeTab onFeedback={showFeedback} />
+        <ManageCollegeTab
+          onFeedback={showFeedback}
+          onOpenAuthModal={() => setFacultyModalOpen(true)}
+        />
       )}
 
       <BulkCsvModal

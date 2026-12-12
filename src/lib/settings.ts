@@ -52,6 +52,9 @@ export function getInstitutionSettings(): InstitutionSettings {
       supabase_url: typeof parsed.supabase_url === "string" ? parsed.supabase_url.trim() : "",
       supabase_anon_key: typeof parsed.supabase_anon_key === "string" ? parsed.supabase_anon_key.trim() : "",
       last_synced_at: typeof parsed.last_synced_at === "string" ? parsed.last_synced_at : undefined,
+      last_pulled_at: typeof parsed.last_pulled_at === "string" ? parsed.last_pulled_at : undefined,
+      auth_email: typeof parsed.auth_email === "string" ? parsed.auth_email : undefined,
+      auth_role: typeof parsed.auth_role === "string" ? parsed.auth_role : undefined,
     };
     return cachedParsedSettings;
   } catch {

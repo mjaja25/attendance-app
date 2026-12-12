@@ -1,4 +1,4 @@
-const CACHE_NAME = "mtc-attendance-v1";
+const CACHE_NAME = "mtc-attendance-v2";
 const PRECACHE_URLS = [
   "/",
   "/absentees",
@@ -27,7 +27,12 @@ self.addEventListener("install", (event) => {
       );
     })
   );
-  self.skipWaiting();
+});
+
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "SKIP_WAITING") {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener("activate", (event) => {
@@ -50,10 +55,8 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Never intercept Next.js HMR or dev webpack endpoints
   if (url.pathname.startsWith("/_next/webpack-hmr")) return;
 
-  // Cache-first for static immutable build assets, icons, and manifest
   if (
     url.pathname.startsWith("/_next/static/") ||
     url.pathname.startsWith("/icons/") ||
@@ -74,7 +77,6 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Network-first with cache fallback for HTML navigations & RSC data
   event.respondWith(
     fetch(request)
       .then((response) => {
