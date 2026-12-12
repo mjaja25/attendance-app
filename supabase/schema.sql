@@ -1,5 +1,8 @@
 -- College Attendance Register — Production Supabase Postgres Schema & Auth RLS
--- Run this script in the Supabase SQL Editor before enabling multi-teacher sync.
+-- Follows Supabase RLS security & performance best practices (private schema helper + initPlan caching).
+
+create schema if not exists private;
+revoke all on schema private from public, anon, authenticated;
 
 -- 1. Faculty Profiles (linked to Supabase Auth users)
 create table if not exists public.faculty_profiles (
@@ -14,49 +17,54 @@ create table if not exists public.faculty_profiles (
 );
 
 alter table public.faculty_profiles enable row level security;
+revoke all on public.faculty_profiles from public, anon;
+grant select, insert, update on public.faculty_profiles to authenticated;
 
-create or replace function public.is_active_faculty()
+create or replace function private.is_active_faculty()
 returns boolean
 language sql
 stable
 security definer
-set search_path = public
+set search_path = ''
 as $$
   select exists (
     select 1
     from public.faculty_profiles fp
-    where fp.id = auth.uid()
+    where fp.id = (select auth.uid())
       and fp.is_active = true
   );
 $$;
+
+revoke execute on function private.is_active_faculty() from public, anon;
+grant execute on function private.is_active_faculty() to authenticated;
 
 drop policy if exists "faculty_profiles_select" on public.faculty_profiles;
 create policy "faculty_profiles_select"
   on public.faculty_profiles
   for select
   to authenticated
-  using (auth.uid() = id or public.is_active_faculty());
+  using ((select auth.uid()) = id or (select private.is_active_faculty()));
 
 drop policy if exists "faculty_profiles_insert_self" on public.faculty_profiles;
 create policy "faculty_profiles_insert_self"
   on public.faculty_profiles
   for insert
   to authenticated
-  with check (auth.uid() = id);
+  with check ((select auth.uid()) = id);
 
 drop policy if exists "faculty_profiles_update_self" on public.faculty_profiles;
 create policy "faculty_profiles_update_self"
   on public.faculty_profiles
   for update
   to authenticated
-  using (auth.uid() = id)
-  with check (auth.uid() = id);
+  using ((select auth.uid()) = id)
+  with check ((select auth.uid()) = id);
 
-create or replace function public.handle_new_faculty_user()
+create or replace function private.handle_new_faculty_user()
 returns trigger
 language plpgsql
 security definer
-set search_path = public
+set search_path = ''
 as $$
 begin
   insert into public.faculty_profiles (id, email, display_name)
@@ -76,7 +84,7 @@ $$;
 drop trigger if exists on_auth_user_created_faculty on auth.users;
 create trigger on_auth_user_created_faculty
   after insert on auth.users
-  for each row execute function public.handle_new_faculty_user();
+  for each row execute function private.handle_new_faculty_user();
 
 -- Backfill any pre-existing auth users
 insert into public.faculty_profiles (id, email, display_name)
@@ -192,8 +200,14 @@ create table if not exists public.locked_months (
   updated_at timestamptz not null default now()
 );
 
--- Performance & incremental delta-sync indexes
+-- Foreign key, query & incremental delta-sync indexes
+create index if not exists idx_classes_semester on public.classes (semester_id);
+create index if not exists idx_subjects_semester on public.subjects (semester_id);
+create index if not exists idx_subjects_class on public.subjects (class_id);
 create index if not exists idx_sessions_date_class on public.attendance_sessions (date, class_id);
+create index if not exists idx_sessions_semester on public.attendance_sessions (semester_id);
+create index if not exists idx_sessions_subject on public.attendance_sessions (subject_id);
+create index if not exists idx_sessions_period on public.attendance_sessions (period_id);
 create index if not exists idx_records_session on public.attendance_records (session_id);
 create index if not exists idx_records_student on public.attendance_records (student_id);
 create index if not exists idx_students_class on public.students (class_id);
@@ -217,8 +231,10 @@ begin
     'students', 'attendance_sessions', 'attendance_records', 'locked_months'
   ] loop
     execute format('alter table public.%I enable row level security;', tbl);
+    execute format('revoke all on public.%I from public, anon;', tbl);
+    execute format('grant select, insert, update, delete on public.%I to authenticated;', tbl);
     execute format(
-      'drop policy if exists "faculty_rw_%I" on public.%I; create policy "faculty_rw_%I" on public.%I for all to authenticated using (public.is_active_faculty()) with check (public.is_active_faculty());',
+      'drop policy if exists "faculty_rw_%I" on public.%I; create policy "faculty_rw_%I" on public.%I for all to authenticated using ((select private.is_active_faculty())) with check ((select private.is_active_faculty()));',
       tbl, tbl, tbl, tbl
     );
   end loop;
