@@ -205,6 +205,7 @@ create index if not exists idx_classes_semester on public.classes (semester_id);
 create index if not exists idx_subjects_semester on public.subjects (semester_id);
 create index if not exists idx_subjects_class on public.subjects (class_id);
 create index if not exists idx_sessions_date_class on public.attendance_sessions (date, class_id);
+create index if not exists idx_sessions_class on public.attendance_sessions (class_id);
 create index if not exists idx_sessions_semester on public.attendance_sessions (semester_id);
 create index if not exists idx_sessions_subject on public.attendance_sessions (subject_id);
 create index if not exists idx_sessions_period on public.attendance_sessions (period_id);
