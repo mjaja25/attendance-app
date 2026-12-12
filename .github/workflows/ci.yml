@@ -20,3 +20,12 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run build
+      - name: Verify Cloudflare Pages static export output
+        run: |
+          test -f out/index.html
+          test -f out/absentees.html
+          test -f out/monthly.html
+          test -f out/manage.html
+          test -f out/_headers
+          test -f out/sw.js
+          test -f out/manifest.webmanifest

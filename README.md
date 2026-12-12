@@ -1,6 +1,6 @@
 # College Attendance Register PWA
 
-Offline-first College Attendance Management Register built with Next.js App Router, TypeScript, Tailwind CSS, Dexie.js (IndexedDB), `pdfmake`, and optional Supabase multi-teacher sync.
+Offline-first College Attendance Management Register built with Next.js App Router (`output: "export"`), TypeScript, Tailwind CSS, Dexie.js (IndexedDB), `pdfmake`, and optional Supabase multi-teacher sync.
 
 ## Features
 - **Offline-First Storage:** All semesters, classes, subjects (with Elective student subsets), periods, students, registers, and month locks live locally in IndexedDB and work offline.
@@ -18,19 +18,32 @@ npm install
 npm run test       # Vitest unit tests
 npm run typecheck  # Strict TypeScript check
 npm run lint       # ESLint check
-npm run build      # Production static/app build
-npm run start      # Run production server locally on http://localhost:3000
+npm run build      # Generates static Cloudflare Pages bundle in out/
+npm run start      # Serves out/ locally on http://localhost:3000
 ```
 
-## Production Deployment (Vercel + Optional Supabase Sync)
+## Free Hands-Free Deployment on Cloudflare Pages
 
-1. **Deploy App over HTTPS (Required for PWA & Service Worker):**
-   - Import `mjaja25/attendance-app` into Vercel (or any Node/Next.js HTTPS host).
-2. **Optional Multi-Teacher Supabase Sync & Auth:**
-   - Create a Supabase project and run [`supabase/schema.sql`](./supabase/schema.sql) in the SQL Editor.
-   - In Supabase Authentication, add faculty accounts (or enable email signup) — each user automatically receives an active row in `public.faculty_profiles`.
-   - Set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` in your Vercel project environment variables (see `.env.example`), or enter them per-device in **Manage → College**.
-   - Faculty sign in via the top-left profile button to enable bidirectional push/pull sync across devices.
-3. **Install on Faculty Phones:**
-   - **Android Chrome:** Open the HTTPS URL → tap **Install app** (or **⋮ → Add to Home screen**).
-   - **iPhone / iPad Safari:** Open the HTTPS URL → tap **Share → Add to Home Screen**.
+This repository exports a static PWA bundle (`out/`) with native security and Service Worker headers in [`public/_headers`](./public/_headers) and [`wrangler.toml`](./wrangler.toml):
+
+1. **Recommended — Cloudflare Pages Git Integration (Zero Tokens to Manage):**
+   - In Cloudflare Dashboard → **Workers & Pages → Create → Pages → Connect to Git**, select `mjaja25/attendance-app`.
+   - **Framework preset:** `Next.js (Static HTML Export)` (or `None`).
+   - **Build command:** `npm run build`
+   - **Build output directory:** `out`
+   - Optional environment variables: `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY`.
+   - Every push to `main` builds and deploys automatically over HTTPS.
+
+2. **Optional — GitHub Actions Wrangler Deploy:**
+   - Set GitHub repository variable `ENABLE_CF_ACTIONS_DEPLOY=true` and secrets `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` (plus optional Supabase secrets).
+
+## Optional Multi-Teacher Supabase Sync & Auth
+
+1. Create a free Supabase project and run [`supabase/schema.sql`](./supabase/schema.sql) in the SQL Editor.
+2. Add faculty users in Supabase Authentication (each user automatically receives an active row in `public.faculty_profiles`).
+3. Either set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` in Cloudflare Pages environment variables, or paste them per device in **Manage → College**.
+4. Faculty sign in via the top-left profile button to enable bidirectional push/pull sync across devices.
+
+## Install on Faculty Phones
+- **Android Chrome:** Open the HTTPS `*.pages.dev` URL → tap **Install app** (or **⋮ → Add to Home screen**).
+- **iPhone / iPad Safari:** Open the HTTPS `*.pages.dev` URL → tap **Share → Add to Home Screen**.
