@@ -2,6 +2,10 @@
   "name": "mt-tiyi-college",
   "version": "1.0.0",
   "private": true,
+  "packageManager": "npm@10.9.3",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "description": "Offline-first College Attendance Register PWA",
   "scripts": {
     "dev": "next dev --turbopack",

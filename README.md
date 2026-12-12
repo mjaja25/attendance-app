@@ -24,11 +24,11 @@ npm run start      # Serves out/ locally on http://localhost:3000
 
 ## Free Hands-Free Deployment on Cloudflare Pages
 
-This repository exports a static PWA bundle (`out/`) with native security and Service Worker headers in [`public/_headers`](./public/_headers) and [`wrangler.toml`](./wrangler.toml):
+This repository exports a static PWA bundle (`out/`) with native security and Service Worker headers in [`public/_headers`](./public/_headers):
 
 1. **Recommended — Cloudflare Pages Git Integration (Zero Tokens to Manage):**
-   - In Cloudflare Dashboard → **Workers & Pages → Create → Pages → Connect to Git**, select `mjaja25/attendance-app`.
-   - **Framework preset:** `Next.js (Static HTML Export)` (or `None`).
+   - In Cloudflare Dashboard → **Workers & Pages → Create**, scroll to **Looking to deploy Pages? → Get started → Import an existing Git repository**, and select `mjaja25/attendance-app` (do not use the Workers *Import a repository* flow).
+   - **Framework preset:** `None` (or `Next.js (Static HTML Export)` — do not pick standard `Next.js` SSR).
    - **Build command:** `npm run build`
    - **Build output directory:** `out`
    - Optional environment variables: `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY`.
