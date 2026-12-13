@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useLiveQuery } from "dexie-react-hooks";
 import {
@@ -15,12 +15,19 @@ import {
   X,
 } from "lucide-react";
 import {
+  buildBaselineStatusMap,
   buildMonthlyConsolidation,
   calculateSummaryFromStatuses,
   getEffectiveStudentsForSession,
   getMonogramInitial,
+  hasUnsavedRegisterChanges,
+  mergeNewStudentsIntoStatusMap,
 } from "@/lib/attendance-math";
-import { formatShortDate, formatTimeStampShort } from "@/lib/date-utils";
+import {
+  formatShortDate,
+  formatTimeStampShort,
+  getShortMonthName,
+} from "@/lib/date-utils";
 import {
   addStudent,
   db,
@@ -55,6 +62,108 @@ const EMPTY_STUDENTS: StudentRecord[] = [];
 const EMPTY_RECORDS: AttendanceRecord[] = [];
 const EMPTY_SESSIONS: AttendanceSessionRecord[] = [];
 
+interface StudentRollRowProps {
+  student: StudentRecord;
+  status: AttendanceStatus;
+  monthPct: number | null;
+  monthLabel: string;
+  isLocked: boolean;
+  onToggleStatus: (studentId: string, nextStatus: AttendanceStatus) => void;
+}
+
+const StudentRollRow = memo(function StudentRollRow({
+  student,
+  status,
+  monthPct,
+  monthLabel,
+  isLocked,
+  onToggleStatus,
+}: StudentRollRowProps) {
+  const avatarBg =
+    status === "A"
+      ? "#C93636"
+      : status === "L"
+        ? "#C27803"
+        : "#103778";
+
+  return (
+    <div className="register-row px-3 sm:px-4 py-3 hairline-b flex items-center justify-between gap-2 sm:gap-3">
+      {/* Left: 4px square monogram + Name + Roll/Monthly % */}
+      <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
+        <div
+          className="monogram-avatar"
+          style={{ backgroundColor: avatarBg }}
+          aria-hidden="true"
+        >
+          {getMonogramInitial(student.name)}
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span className="text-[14px] sm:text-[14.5px] font-semibold text-[#1A2233] leading-[1.3] truncate">
+              {student.name}
+            </span>
+            {student.is_archived && (
+              <span className="px-1.5 py-0.5 rounded-[4px] bg-[#F6F8FB] border border-[#E5E9F0] text-[10px] font-semibold text-[#64748B] shrink-0">
+                Archived
+              </span>
+            )}
+          </div>
+          <div className="text-[11.5px] sm:text-[12px] text-[#64748B] tabular-mono mt-0.5 flex items-center gap-1 whitespace-nowrap overflow-hidden">
+            <span>{student.roll_no}</span>
+            {monthPct !== null && (
+              <>
+                <span className="text-[#CBD5E1]">•</span>
+                <span
+                  className="truncate"
+                  style={{
+                    color: monthPct < 75 ? "#C93636" : "#64748B",
+                    fontWeight: monthPct < 75 ? 600 : 500,
+                  }}
+                >
+                  {monthPct.toFixed(1)}% ({monthLabel})
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Right: Three 36x36 P / A / L toggles inside 44x44 tap wrappers */}
+      <div
+        className="flex items-center gap-0 shrink-0"
+        role="group"
+        aria-label={`Attendance status for ${student.name}`}
+      >
+        {STATUS_BUTTONS.map((btnStatus) => {
+          const active = status === btnStatus;
+          return (
+            <button
+              key={btnStatus}
+              type="button"
+              disabled={isLocked}
+              data-status={btnStatus}
+              data-active={active ? "true" : "false"}
+              aria-pressed={active}
+              aria-label={`Mark ${student.name} as ${
+                btnStatus === "P"
+                  ? "Present"
+                  : btnStatus === "A"
+                    ? "Absent"
+                    : "Leave"
+              }`}
+              onClick={() => onToggleStatus(student.id, btnStatus)}
+              className="pal-btn-wrap disabled:opacity-60 disabled:cursor-not-allowed"
+            >
+              <span className="pal-btn-box">{btnStatus}</span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+});
+
 export function RollCallView() {
   const {
     ready,
@@ -88,68 +197,93 @@ export function RollCallView() {
   const [saveSheetOpen, setSaveSheetOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [pdfGenerating, setPdfGenerating] = useState(false);
-  const [bannerFeedback, setBannerFeedback] = useState<{
+  const [pendingSwitchPrompt, setPendingSwitchPrompt] = useState<{
+    description: string;
+    apply: () => void;
+  } | null>(null);
+  const [toastFeedback, setToastFeedback] = useState<{
     kind: "success" | "error";
     text: string;
   } | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const semesters =
-    useLiveQuery(
-      () =>
-        db.semesters
-          .toArray()
-          .then((rows) =>
-            rows
-              .filter((r) => !r.is_archived)
-              .sort((a, b) => a.sort_order - b.sort_order)
-          ),
-      [],
-      EMPTY_SEMESTERS
-    );
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
-  const allClasses =
-    useLiveQuery(
-      () =>
-        db.classes
-          .toArray()
-          .then((rows) =>
-            rows
-              .filter((r) => !r.is_archived)
-              .sort((a, b) => a.sort_order - b.sort_order)
-          ),
-      [],
-      EMPTY_CLASSES
-    );
+  const showToast = useCallback((kind: "success" | "error", text: string) => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    if (kind === "error") {
+      setErrorBanner(text);
+      setToastFeedback(null);
+      return;
+    }
+    setErrorBanner(null);
+    setToastFeedback({ kind, text });
+    toastTimerRef.current = setTimeout(() => {
+      setToastFeedback(null);
+    }, 2800);
+  }, []);
 
-  const allSubjects =
-    useLiveQuery(
-      () =>
-        db.subjects
-          .toArray()
-          .then((rows) =>
-            rows
-              .filter((r) => !r.is_archived)
-              .sort((a, b) => a.sort_order - b.sort_order)
-          ),
-      [],
-      EMPTY_SUBJECTS
-    );
+  const semesters = useLiveQuery(
+    () =>
+      db.semesters
+        .toArray()
+        .then((rows) =>
+          rows
+            .filter((r) => !r.is_archived)
+            .sort((a, b) => a.sort_order - b.sort_order)
+        ),
+    [],
+    EMPTY_SEMESTERS
+  );
 
-  const periods =
-    useLiveQuery(
-      () =>
-        db.periods
-          .toArray()
-          .then((rows) =>
-            rows
-              .filter((r) => !r.is_archived)
-              .sort((a, b) => a.sort_order - b.sort_order)
-          ),
-      [],
-      EMPTY_PERIODS
-    );
+  const allClasses = useLiveQuery(
+    () =>
+      db.classes
+        .toArray()
+        .then((rows) =>
+          rows
+            .filter((r) => !r.is_archived)
+            .sort((a, b) => a.sort_order - b.sort_order)
+        ),
+    [],
+    EMPTY_CLASSES
+  );
 
-  // Derive valid cascading selections
+  const allSubjects = useLiveQuery(
+    () =>
+      db.subjects
+        .toArray()
+        .then((rows) =>
+          rows
+            .filter((r) => !r.is_archived)
+            .sort((a, b) => a.sort_order - b.sort_order)
+        ),
+    [],
+    EMPTY_SUBJECTS
+  );
+
+  const periods = useLiveQuery(
+    () =>
+      db.periods
+        .toArray()
+        .then((rows) =>
+          rows
+            .filter((r) => !r.is_archived)
+            .sort((a, b) => a.sort_order - b.sort_order)
+        ),
+    [],
+    EMPTY_PERIODS
+  );
+
   const activeSemId = useMemo(() => {
     if (semesters.some((s) => s.id === selectedSemId)) return selectedSemId;
     return semesters[0]?.id ?? "";
@@ -204,15 +338,6 @@ export function RollCallView() {
     [periods, activePeriodId]
   );
 
-  const classStudents = useLiveQuery(
-    async (): Promise<StudentRecord[]> =>
-      activeClassId
-        ? db.students.where("class_id").equals(activeClassId).toArray()
-        : EMPTY_STUDENTS,
-    [activeClassId],
-    EMPTY_STUDENTS
-  );
-
   const existingSession = useLiveQuery(async () => {
     if (!selectedDate || !activeClassId || !activeSubjectId || !activePeriodId) {
       return null;
@@ -236,6 +361,27 @@ export function RollCallView() {
     EMPTY_RECORDS
   );
 
+  const classStudents = useLiveQuery(
+    async (): Promise<StudentRecord[]> => {
+      if (!activeClassId) return EMPTY_STUDENTS;
+      const inClass = await db.students
+        .where("class_id")
+        .equals(activeClassId)
+        .toArray();
+      const inClassIds = new Set(inClass.map((s) => s.id));
+      const missingIds = existingRecords
+        .map((r) => r.student_id)
+        .filter((id) => !inClassIds.has(id));
+      if (missingIds.length === 0) return inClass;
+      const extras = (await db.students.bulkGet(missingIds)).filter(
+        (s): s is StudentRecord => Boolean(s)
+      );
+      return [...inClass, ...extras];
+    },
+    [activeClassId, existingRecords],
+    EMPTY_STUDENTS
+  );
+
   const monthLockRecord = useLiveQuery(
     () =>
       activeClassId
@@ -246,6 +392,11 @@ export function RollCallView() {
 
   // Live monthly percentage indicator for each student in the selected date's month
   const selectedYearMonth = selectedDate.slice(0, 7);
+  const selectedMonthShort = useMemo(
+    () => getShortMonthName(selectedDate),
+    [selectedDate]
+  );
+
   const monthSessionsForClass = useLiveQuery(
     async () => {
       if (!activeClassId || !selectedYearMonth) return EMPTY_SESSIONS;
@@ -271,9 +422,16 @@ export function RollCallView() {
     EMPTY_RECORDS
   );
 
+  const scopedClassStudents = useMemo(() => {
+    const existingIds = new Set(existingRecords.map((r) => r.student_id));
+    return classStudents.filter(
+      (s) => s.class_id === activeClassId || existingIds.has(s.id)
+    );
+  }, [classStudents, activeClassId, existingRecords]);
+
   const monthlyPercentByStudentId = useMemo(() => {
     const consolidated = buildMonthlyConsolidation({
-      students: classStudents,
+      students: scopedClassStudents,
       classId: activeClassId,
       sessions: monthSessionsForClass,
       records: monthRecordsForClass,
@@ -283,31 +441,54 @@ export function RollCallView() {
       map.set(row.student.id, { held: row.held, percentage: row.percentage });
     }
     return map;
-  }, [classStudents, activeClassId, monthSessionsForClass, monthRecordsForClass]);
+  }, [scopedClassStudents, activeClassId, monthSessionsForClass, monthRecordsForClass]);
 
   const effectiveStudents = useMemo(
     () =>
       getEffectiveStudentsForSession({
-        allClassStudents: classStudents,
+        allClassStudents: scopedClassStudents,
         subject: activeSubject,
         existingRecords,
       }),
-    [classStudents, activeSubject, existingRecords]
+    [scopedClassStudents, activeSubject, existingRecords]
   );
 
-  // Sync statusMap cleanly when session context or saved records load
-  const sessionKey = `${selectedDate}__${activeClassId}__${activeSubjectId}__${activePeriodId}__${existingSession?.id ?? "new"}__${existingRecords.length}`;
+  const sessionContextKey = `${selectedDate}__${activeClassId}__${activeSubjectId}__${activePeriodId}`;
+  const loadedRecordsSignature = useMemo(
+    () =>
+      existingRecords
+        .map((r) => `${r.student_id}:${r.status}`)
+        .sort()
+        .join("|"),
+    [existingRecords]
+  );
+  const sessionSnapshotKey = `${sessionContextKey}__${existingSession?.id ?? "new"}__${loadedRecordsSignature}`;
+
+  // Effect 1: Reset statusMap only when switching session context or saved session records reload.
   useEffect(() => {
-    const recordMap = new Map(
-      existingRecords.map((rec) => [rec.student_id, rec.status])
-    );
-    const next: Record<string, AttendanceStatus> = {};
-    for (const student of effectiveStudents) {
-      next[student.id] = recordMap.get(student.id) ?? "P";
-    }
-    setStatusMap(next);
+    setStatusMap(buildBaselineStatusMap(effectiveStudents, existingRecords));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionKey, effectiveStudents.length]);
+  }, [sessionSnapshotKey]);
+
+  // Effect 2: Merge newly added students (e.g. Quick Add) without overwriting unsaved A/L marks.
+  useEffect(() => {
+    setStatusMap((prev) =>
+      mergeNewStudentsIntoStatusMap(prev, effectiveStudents, existingRecords)
+    );
+  }, [effectiveStudents, existingRecords]);
+
+  const isLocked = Boolean(monthLockRecord?.is_locked);
+
+  const hasUnsavedChanges = useMemo(
+    () =>
+      !isLocked &&
+      hasUnsavedRegisterChanges({
+        students: effectiveStudents,
+        statusMap,
+        existingRecords,
+      }),
+    [isLocked, effectiveStudents, statusMap, existingRecords]
+  );
 
   const visibleStudents = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -324,12 +505,13 @@ export function RollCallView() {
     return calculateSummaryFromStatuses(statuses);
   }, [effectiveStudents, statusMap]);
 
-  const isLocked = Boolean(monthLockRecord?.is_locked);
-
-  const handleToggleStatus = (studentId: string, nextStatus: AttendanceStatus) => {
-    if (isLocked) return;
-    setStatusMap((prev) => ({ ...prev, [studentId]: nextStatus }));
-  };
+  const handleToggleStatus = useCallback(
+    (studentId: string, nextStatus: AttendanceStatus) => {
+      if (isLocked) return;
+      setStatusMap((prev) => ({ ...prev, [studentId]: nextStatus }));
+    },
+    [isLocked]
+  );
 
   const handleMarkAllPresent = () => {
     if (isLocked) return;
@@ -340,6 +522,14 @@ export function RollCallView() {
       }
       return next;
     });
+  };
+
+  const guardSwitch = (description: string, apply: () => void) => {
+    if (hasUnsavedChanges) {
+      setPendingSwitchPrompt({ description, apply });
+      return;
+    }
+    apply();
   };
 
   const handleQuickAddStudent = async (e: React.FormEvent) => {
@@ -357,11 +547,10 @@ export function RollCallView() {
       setNewRollNo("");
       setNewStudentName("");
       setAddModalOpen(false);
-      setBannerFeedback({
-        kind: "success",
-        text: `Added ${created.roll_no} — ${created.name} to ${activeClass?.name ?? "class"}.`,
-      });
-      setTimeout(() => setBannerFeedback(null), 3000);
+      showToast(
+        "success",
+        `Added ${created.roll_no} — ${created.name} to ${activeClass?.name ?? "class"}.`
+      );
     } catch (err) {
       setAddError(err instanceof Error ? err.message : "Could not add student.");
     }
@@ -369,17 +558,14 @@ export function RollCallView() {
 
   const persistCurrentRegister = async (): Promise<boolean> => {
     if (!activeSemId || !activeClassId || !activeSubjectId || !activePeriodId) {
-      setBannerFeedback({
-        kind: "error",
-        text: "Select Semester, Class, Subject, and Period before saving.",
-      });
+      showToast(
+        "error",
+        "Select Semester, Class, Subject, and Period before saving."
+      );
       return false;
     }
     if (effectiveStudents.length === 0) {
-      setBannerFeedback({
-        kind: "error",
-        text: "No active students enrolled for this selection.",
-      });
+      showToast("error", "No active students enrolled for this selection.");
       return false;
     }
 
@@ -397,31 +583,33 @@ export function RollCallView() {
           status: statusMap[s.id] ?? "P",
         })),
       });
-      setBannerFeedback({
-        kind: "success",
-        text: `Saved offline • ${activeClass?.name ?? ""} • ${activePeriod?.name ?? ""} (${formatShortDate(selectedDate)})`,
-      });
+      showToast(
+        "success",
+        `Saved offline • ${activeClass?.name ?? ""} • ${activePeriod?.name ?? ""} (${formatShortDate(selectedDate)})`
+      );
       return true;
     } catch (err) {
-      setBannerFeedback({
-        kind: "error",
-        text: err instanceof Error ? err.message : "Failed to save register.",
-      });
+      showToast(
+        "error",
+        err instanceof Error ? err.message : "Failed to save register."
+      );
       return false;
     } finally {
       setSaving(false);
     }
   };
 
-  const handlePrimaryCta = async () => {
-    if (isLocked) {
-      setSaveSheetOpen(true);
-      return;
+  const handleSaveRegisterClick = async () => {
+    if (isLocked) return;
+    await persistCurrentRegister();
+  };
+
+  const handleOpenPdfSheet = async () => {
+    if (!isLocked && (hasUnsavedChanges || !existingSession)) {
+      const ok = await persistCurrentRegister();
+      if (!ok) return;
     }
-    const ok = await persistCurrentRegister();
-    if (ok) {
-      setSaveSheetOpen(true);
-    }
+    setSaveSheetOpen(true);
   };
 
   const handleExportDailyPdf = async (
@@ -486,8 +674,10 @@ export function RollCallView() {
             .equals(sess.id)
             .toArray();
           const subj = subMap.get(sess.subject_id) ?? null;
+          const per = perMap.get(sess.period_id) ?? null;
+          const recStudentIds = new Set(recs.map((r) => r.student_id));
           const clsStudents = allStudents.filter(
-            (st) => st.class_id === sess.class_id
+            (st) => st.class_id === sess.class_id || recStudentIds.has(st.id)
           );
           const orderedStudents = getEffectiveStudentsForSession({
             allClassStudents: clsStudents,
@@ -501,12 +691,12 @@ export function RollCallView() {
             semesterName: semMap.get(sess.semester_id)?.name ?? "Semester",
             subjectName: subj?.name ?? "Subject",
             subjectCode: subj?.code ?? "",
-            periodName: perMap.get(sess.period_id)?.name ?? "Period",
-            rows: orderedStudents
-              .map((student) => ({
-                student: stuMap.get(student.id) ?? student,
-                status: recStatusMap.get(student.id) ?? ("P" as AttendanceStatus),
-              })),
+            periodName: per?.name ?? "Period",
+            periodTimeLabel: per?.time_label ?? "",
+            rows: orderedStudents.map((student) => ({
+              student: stuMap.get(student.id) ?? student,
+              status: recStatusMap.get(student.id) ?? ("P" as AttendanceStatus),
+            })),
           };
         })
       );
@@ -523,10 +713,10 @@ export function RollCallView() {
       });
       setSaveSheetOpen(false);
     } catch (err) {
-      setBannerFeedback({
-        kind: "error",
-        text: err instanceof Error ? err.message : "PDF export failed.",
-      });
+      showToast(
+        "error",
+        err instanceof Error ? err.message : "PDF export failed."
+      );
       setSaveSheetOpen(false);
     } finally {
       setPdfGenerating(false);
@@ -549,89 +739,110 @@ export function RollCallView() {
         />
       }
     >
-      {/* Borderless Inline Filter Strip: Sem | Class | Subj | Period */}
-      <InlineFilterStrip>
+      {/* Borderless 2-Row Mobile / 1-Row Desktop Filter Strip */}
+      <InlineFilterStrip className="rollcall-filter-strip">
         <InlineSelectSlot
           label="Sem"
           value={activeSemId}
-          minWidthClass="flex-[0.8]"
+          minWidthClass="sm:flex-[0.8]"
+          slotClassName="sm:order-1"
           options={semesters.map((s) => ({ value: s.id, label: s.name }))}
-          onChange={(val) => {
-            setSelectedSemId(val);
-            setSelectedClassId("");
-            setSelectedSubjectId("");
-          }}
+          onChange={(val) =>
+            guardSwitch("switch Semester", () => {
+              setSelectedSemId(val);
+              setSelectedClassId("");
+              setSelectedSubjectId("");
+            })
+          }
         />
         <InlineSelectSlot
           label="Class"
           value={activeClassId}
-          minWidthClass="flex-[1.15]"
+          minWidthClass="sm:flex-[1.15]"
+          slotClassName="sm:order-2"
           options={classesForSem.map((c) => ({ value: c.id, label: c.name }))}
-          onChange={(val) => {
-            setSelectedClassId(val);
-            setSelectedSubjectId("");
-          }}
-        />
-        <InlineSelectSlot
-          label="Subj"
-          value={activeSubjectId}
-          minWidthClass="flex-[1.35]"
-          options={subjectsForClass.map((s) => ({
-            value: s.id,
-            label: s.is_elective ? `${s.name}` : s.name,
-          }))}
-          onChange={(val) => setSelectedSubjectId(val)}
+          onChange={(val) =>
+            guardSwitch("switch Class", () => {
+              setSelectedClassId(val);
+              setSelectedSubjectId("");
+            })
+          }
         />
         <InlineSelectSlot
           label="Period"
           value={activePeriodId}
-          minWidthClass="flex-[0.68]"
+          minWidthClass="sm:flex-[0.68]"
+          slotClassName="sm:order-4"
           options={periods.map((p) => ({
             value: p.id,
             label: p.time_label ? `${p.name} (${p.time_label})` : p.name,
           }))}
           displayValue={activePeriod?.name ?? "—"}
-          onChange={(val) => setSelectedPeriodId(val)}
+          onChange={(val) =>
+            guardSwitch("switch Period", () => {
+              setSelectedPeriodId(val);
+            })
+          }
+        />
+        <InlineSelectSlot
+          label="Subject"
+          value={activeSubjectId}
+          minWidthClass="sm:flex-[1.35]"
+          slotClassName="inline-filter-slot-full-mobile sm:order-3"
+          options={subjectsForClass.map((s) => ({
+            value: s.id,
+            label: s.name,
+          }))}
+          onChange={(val) =>
+            guardSwitch("switch Subject", () => {
+              setSelectedSubjectId(val);
+            })
+          }
         />
       </InlineFilterStrip>
 
       {/* Inline Live Tally & Date Strip */}
-      <div className="px-3 sm:px-4 py-2.5 bg-white hairline-b flex items-center justify-between gap-1.5">
-        <div className="flex items-center gap-1.5 text-[11px] sm:text-[12.5px] text-[#1A2233] tabular-mono whitespace-nowrap min-w-0">
-          <span className="font-semibold">Total {effectiveStudents.length}</span>
-          <span className="hidden sm:inline text-[#CBD5E1]">•</span>
-          <span className="inline-flex items-center gap-1 font-medium">
+      <div className="px-3 sm:px-4 py-2.5 bg-white hairline-b flex items-center justify-between gap-2">
+        <div className="flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[11px] sm:text-[12.5px] text-[#1A2233] tabular-mono min-w-0">
+          <span className="font-semibold whitespace-nowrap">
+            Total {effectiveStudents.length}
+          </span>
+          <span className="inline-flex items-center gap-1 font-medium whitespace-nowrap">
+            <span className="text-[#CBD5E1]">•</span>
             <span className="w-[5px] h-[5px] sm:w-[6px] sm:h-[6px] rounded-full bg-[#3CB381]" />
             P {liveTally.present}
           </span>
-          <span className="hidden sm:inline text-[#CBD5E1]">•</span>
-          <span className="inline-flex items-center gap-1 font-medium">
+          <span className="inline-flex items-center gap-1 font-medium whitespace-nowrap">
+            <span className="text-[#CBD5E1]">•</span>
             <span className="w-[5px] h-[5px] sm:w-[6px] sm:h-[6px] rounded-full bg-[#E14C4C]" />
             A {liveTally.absent}
           </span>
-          <span className="hidden sm:inline text-[#CBD5E1]">•</span>
-          <span className="inline-flex items-center gap-1 font-medium">
-            <span className="w-[5px] h-[5px] sm:w-[6px] sm:h-[6px] rounded-full bg-[#E89830]" />
+          <span className="inline-flex items-center gap-1 font-medium whitespace-nowrap">
+            <span className="text-[#CBD5E1]">•</span>
+            <span className="w-[5px] h-[5px] sm:w-[6px] sm:h-[6px] rounded-full bg-[#C27803]" />
             L {liveTally.leave}
           </span>
-          <span className="hidden sm:inline text-[#CBD5E1]">•</span>
-          <span
-            className="font-bold"
-            style={{
-              color: liveTally.isShortage ? "#E14C4C" : "#3CB381",
-            }}
-          >
-            {effectiveStudents.length > 0 ? `${liveTally.percentage.toFixed(1)}%` : "0.0%"}
+          <span className="inline-flex items-center gap-1 font-bold whitespace-nowrap">
+            <span className="text-[#CBD5E1]">•</span>
+            <span
+              style={{
+                color: liveTally.isShortage ? "#C93636" : "#1E7E57",
+              }}
+            >
+              {effectiveStudents.length > 0
+                ? `${liveTally.percentage.toFixed(1)}%`
+                : "0.0%"}
+            </span>
           </span>
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           {/* Compact Outlined Date Trigger backed by native date input */}
           <label
             htmlFor="rollcall-date-input"
-            className="relative h-[28px] sm:h-[30px] px-1.5 sm:px-2.5 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] inline-flex items-center gap-1 text-[11px] sm:text-[12px] font-semibold text-[#1A2233] tabular-mono cursor-pointer"
+            className="relative h-[30px] px-2 sm:px-2.5 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] inline-flex items-center gap-1 text-[12px] font-semibold text-[#1A2233] font-sans tabular-nums cursor-pointer"
           >
-            <Calendar className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-[#475569] shrink-0" />
+            <Calendar className="w-3.5 h-3.5 text-[#475569] shrink-0" />
             <span>{formatShortDate(selectedDate)}</span>
             <ChevronDown className="w-3 h-3 text-[#64748B] shrink-0" />
             <input
@@ -641,9 +852,13 @@ export function RollCallView() {
               aria-label="Attendance date"
               value={selectedDate}
               onChange={(e) => {
-                if (e.target.value) setSelectedDate(e.target.value);
+                const nextDate = e.target.value;
+                if (!nextDate) return;
+                guardSwitch("switch Date", () => {
+                  setSelectedDate(nextDate);
+                });
               }}
-              className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+              className="absolute inset-0 w-full h-full opacity-0 text-[16px] cursor-pointer"
             />
           </label>
 
@@ -653,7 +868,7 @@ export function RollCallView() {
             onClick={() => setToolsOpen((v) => !v)}
             aria-expanded={toolsOpen}
             aria-label="Toggle student search and quick tools"
-            className={`w-[28px] h-[28px] sm:w-[30px] sm:h-[30px] rounded-[4px] border inline-flex items-center justify-center cursor-pointer transition-colors duration-100 ${
+            className={`w-[30px] h-[30px] rounded-[4px] border inline-flex items-center justify-center cursor-pointer transition-colors duration-100 ${
               toolsOpen
                 ? "border-[#103778] bg-[#F6F8FB] text-[#103778]"
                 : "border-[#E5E9F0] bg-[#F6F8FB] text-[#475569] hover:border-[#CBD5E1]"
@@ -670,11 +885,14 @@ export function RollCallView() {
           <div className="relative flex-1 min-w-[160px]">
             <Search className="w-3.5 h-3.5 text-[#94A3B8] absolute left-2.5 top-1/2 -translate-y-1/2" />
             <input
+              id="rollcall-search-input"
+              name="rollcall_search"
               type="text"
+              aria-label="Search students by roll number or name"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search roll no or name..."
-              className="w-full h-8 pl-8 pr-7 text-[13px] bg-white border border-[#CBD5E1] rounded-[4px] text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
+              className="w-full h-9 pl-8 pr-8 text-[16px] md:text-[13px] bg-white border border-[#CBD5E1] rounded-[4px] text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
             />
             {searchQuery && (
               <button
@@ -683,7 +901,7 @@ export function RollCallView() {
                 aria-label="Clear search"
                 className="absolute right-2 top-1/2 -translate-y-1/2 text-[#64748B] hover:text-[#1A2233] cursor-pointer"
               >
-                <X className="w-3.5 h-3.5" />
+                <X className="w-4 h-4" />
               </button>
             )}
           </div>
@@ -692,9 +910,9 @@ export function RollCallView() {
             type="button"
             disabled={isLocked || effectiveStudents.length === 0}
             onClick={handleMarkAllPresent}
-            className="h-8 px-2.5 rounded-[4px] bg-white border border-[#CBD5E1] text-[12px] font-semibold text-[#1A2233] hover:bg-[#F8FAFC] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            className="h-9 px-2.5 rounded-[4px] bg-white border border-[#CBD5E1] text-[12px] font-semibold text-[#1A2233] hover:bg-[#F8FAFC] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
-            <CheckCheck className="w-3.5 h-3.5 text-[#3CB381]" />
+            <CheckCheck className="w-3.5 h-3.5 text-[#1E7E57]" />
             Mark All P
           </button>
 
@@ -705,7 +923,7 @@ export function RollCallView() {
               setAddError(null);
               setAddModalOpen(true);
             }}
-            className="h-8 px-2.5 rounded-[4px] bg-white border border-[#CBD5E1] text-[12px] font-semibold text-[#103778] hover:bg-[#F8FAFC] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            className="h-9 px-2.5 rounded-[4px] bg-white border border-[#CBD5E1] text-[12px] font-semibold text-[#103778] hover:bg-[#F8FAFC] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
           >
             <Plus className="w-3.5 h-3.5" />
             Add Student
@@ -713,16 +931,16 @@ export function RollCallView() {
 
           <Link
             href="/manage?tab=lists"
-            className="h-8 px-2 inline-flex items-center text-[12px] font-semibold text-[#64748B] hover:text-[#103778]"
+            className="h-9 px-2 inline-flex items-center text-[12px] font-semibold text-[#64748B] hover:text-[#103778]"
           >
             + Edit Lists
           </Link>
         </div>
       )}
 
-      {/* Contextual Saved / Locked / Feedback Notices */}
+      {/* Contextual Saved / Locked / Error Notices */}
       {isLocked && monthLockRecord && (
-        <div className="px-4 py-2 bg-[#FDECEC] hairline-b flex items-center justify-between gap-2 text-[12px] text-[#E14C4C] font-semibold">
+        <div className="px-4 py-2 bg-[#FDECEC] hairline-b flex items-center justify-between gap-2 text-[12px] text-[#C93636] font-semibold">
           <span className="inline-flex items-center gap-1.5">
             <Lock className="w-3.5 h-3.5 shrink-0" />
             Month {monthLockRecord.month} locked by {monthLockRecord.locked_by} — Read-only view.
@@ -737,7 +955,7 @@ export function RollCallView() {
         <div className="px-4 py-1.5 bg-[#F6F8FB] hairline-b flex items-center justify-between gap-2 text-[11.5px] text-[#475569]">
           <span>
             <strong className="text-[#103778] font-semibold">
-              Editing Saved Register
+              {hasUnsavedChanges ? "Editing Saved Register (Unsaved)" : "Editing Saved Register"}
             </strong>{" "}
             • Saved by {existingSession.updated_by}{" "}
             {formatTimeStampShort(existingSession.updated_at)}
@@ -761,21 +979,17 @@ export function RollCallView() {
         </div>
       )}
 
-      {bannerFeedback && (
+      {errorBanner && (
         <div
-          role="status"
-          className={`px-4 py-2 hairline-b flex items-center justify-between gap-2 text-[12.5px] font-medium ${
-            bannerFeedback.kind === "success"
-              ? "bg-[#ECF8F2] text-[#1A2233]"
-              : "bg-[#FDECEC] text-[#E14C4C]"
-          }`}
+          role="alert"
+          className="px-4 py-2 bg-[#FDECEC] text-[#C93636] hairline-b flex items-center justify-between gap-2 text-[12.5px] font-medium"
         >
-          <span>{bannerFeedback.text}</span>
+          <span>{errorBanner}</span>
           <button
             type="button"
-            onClick={() => setBannerFeedback(null)}
-            aria-label="Dismiss notification"
-            className="text-[#64748B] hover:text-[#1A2233] cursor-pointer"
+            onClick={() => setErrorBanner(null)}
+            aria-label="Dismiss error"
+            className="text-[#C93636] cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -825,10 +1039,10 @@ export function RollCallView() {
                   type="button"
                   onClick={async () => {
                     await seedDatabaseWithSample(db);
-                    setBannerFeedback({
-                      kind: "success",
-                      text: "Sample demo data loaded (2 Semesters, 2 Classes, 15 Students, 5 Days).",
-                    });
+                    showToast(
+                      "success",
+                      "Sample demo data loaded (2 Semesters, 2 Classes, 15 Students, 5 Days)."
+                    );
                   }}
                   className="utility-chip h-9 px-3"
                 >
@@ -857,114 +1071,140 @@ export function RollCallView() {
           <div>
             {visibleStudents.map((student) => {
               const status = statusMap[student.id] ?? "P";
-              const avatarBg =
-                status === "A"
-                  ? "#E14C4C"
-                  : status === "L"
-                    ? "#E89830"
-                    : "#103778";
               const monthStats = monthlyPercentByStudentId.get(student.id);
+              const monthPct =
+                monthStats && monthStats.held > 0 ? monthStats.percentage : null;
 
               return (
-                <div
+                <StudentRollRow
                   key={student.id}
-                  className="register-row px-4 py-3 hairline-b flex items-center justify-between gap-3"
-                >
-                  {/* Left: 38x38 4px monogram + Name + Roll/Monthly % */}
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
-                    <div
-                      className="monogram-avatar"
-                      style={{ backgroundColor: avatarBg }}
-                      aria-hidden="true"
-                    >
-                      {getMonogramInitial(student.name)}
-                    </div>
-
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-[14.5px] font-semibold text-[#1A2233] leading-[1.3] truncate">
-                          {student.name}
-                        </span>
-                        {student.is_archived && (
-                          <span className="px-1.5 py-0.5 rounded-[4px] bg-[#F6F8FB] border border-[#E5E9F0] text-[10px] font-semibold text-[#64748B] shrink-0">
-                            Archived
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[12px] text-[#64748B] tabular-mono mt-0.5 flex items-center gap-1.5">
-                        <span>{student.roll_no}</span>
-                        {monthStats && monthStats.held > 0 && (
-                          <>
-                            <span className="text-[#CBD5E1]">•</span>
-                            <span
-                              style={{
-                                color:
-                                  monthStats.percentage < 75
-                                    ? "#E14C4C"
-                                    : "#64748B",
-                              }}
-                            >
-                              {monthStats.percentage.toFixed(0)}%
-                            </span>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Right: Three 36x36 P / A / L toggles inside 40x40 tap wrappers */}
-                  <div
-                    className="flex items-center gap-0.5 shrink-0"
-                    role="group"
-                    aria-label={`Attendance status for ${student.name}`}
-                  >
-                    {STATUS_BUTTONS.map((btnStatus) => {
-                      const active = status === btnStatus;
-                      return (
-                        <button
-                          key={btnStatus}
-                          type="button"
-                          disabled={isLocked}
-                          data-status={btnStatus}
-                          data-active={active ? "true" : "false"}
-                          aria-pressed={active}
-                          aria-label={`Mark ${student.name} as ${
-                            btnStatus === "P"
-                              ? "Present"
-                              : btnStatus === "A"
-                                ? "Absent"
-                                : "Leave"
-                          }`}
-                          onClick={() => handleToggleStatus(student.id, btnStatus)}
-                          className="pal-btn-wrap disabled:opacity-60 disabled:cursor-not-allowed"
-                        >
-                          <span className="pal-btn-box">{btnStatus}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
+                  student={student}
+                  status={status}
+                  monthPct={monthPct}
+                  monthLabel={selectedMonthShort}
+                  isLocked={isLocked}
+                  onToggleStatus={handleToggleStatus}
+                />
               );
             })}
           </div>
         )}
       </div>
 
-      {/* Sticky Bottom Full-Width #103778 CTA */}
-      <div className="sticky-bottom-bar">
-        <button
-          type="button"
-          onClick={handlePrimaryCta}
-          disabled={saving || effectiveStudents.length === 0}
-          className="btn-navy-cta"
-        >
-          {saving
-            ? "Saving Offline..."
-            : isLocked
-              ? "EXPORT LOCKED DAILY PDF"
-              : "SAVE & EXPORT DAILY PDF"}
-        </button>
+      {/* Sticky Bottom Split Action Bar + Floating Auto-Dismiss Toast (Zero Layout Shift) */}
+      <div className="sticky-bottom-bar relative">
+        {toastFeedback && (
+          <div
+            role="status"
+            className="absolute bottom-full left-4 right-4 mb-2 z-30 pointer-events-none flex justify-center"
+          >
+            <div className="pointer-events-auto modal-panel px-3 py-2 bg-[#ECF8F2] border-[#CBEAD9] text-[#1A2233] text-[12.5px] font-semibold flex items-center gap-2 max-w-full">
+              <Check className="w-4 h-4 text-[#1E7E57] shrink-0" />
+              <span className="truncate">{toastFeedback.text}</span>
+              <button
+                type="button"
+                onClick={() => setToastFeedback(null)}
+                aria-label="Dismiss notification"
+                className="text-[#475569] hover:text-[#1A2233] cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleSaveRegisterClick}
+            disabled={saving || isLocked || effectiveStudents.length === 0}
+            className="btn-navy-cta basis-[68%] flex-1"
+          >
+            {saving
+              ? "SAVING..."
+              : isLocked
+                ? "MONTH LOCKED"
+                : "SAVE REGISTER"}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleOpenPdfSheet}
+            disabled={saving || effectiveStudents.length === 0}
+            className="btn-navy-outline basis-[32%] shrink-0 px-3"
+          >
+            <FileDown className="w-4 h-4 shrink-0" />
+            <span>PDF</span>
+          </button>
+        </div>
       </div>
+
+      {/* Unsaved Edits Guard Confirmation Modal */}
+      {pendingSwitchPrompt && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#1A2233]/35 p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="unsaved-guard-title"
+          onClick={() => setPendingSwitchPrompt(null)}
+        >
+          <div
+            className="modal-panel w-full sm:max-w-[400px] p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2
+              id="unsaved-guard-title"
+              className="text-[15px] font-bold text-[#1A2233]"
+            >
+              Unsaved Attendance Marks
+            </h2>
+            <p className="text-[12.5px] text-[#475569] mt-1.5 leading-[1.45]">
+              You have unsaved marks for{" "}
+              <strong className="text-[#1A2233]">
+                {activeClass?.name} • {activePeriod?.name}
+              </strong>
+              . Save before you {pendingSwitchPrompt.description}?
+            </p>
+            <div className="pt-4 flex flex-col gap-2">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={async () => {
+                  const ok = await persistCurrentRegister();
+                  if (ok) {
+                    const fn = pendingSwitchPrompt.apply;
+                    setPendingSwitchPrompt(null);
+                    fn();
+                  }
+                }}
+                className="btn-navy-cta h-10"
+              >
+                {saving ? "SAVING..." : "SAVE & SWITCH"}
+              </button>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingSwitchPrompt(null)}
+                  className="flex-1 h-10 rounded-[4px] border border-[#CBD5E1] bg-white text-[13px] font-semibold text-[#475569] cursor-pointer"
+                >
+                  Keep Editing
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const fn = pendingSwitchPrompt.apply;
+                    setPendingSwitchPrompt(null);
+                    fn();
+                  }}
+                  className="flex-1 h-10 rounded-[4px] border border-[#F5C2C2] bg-[#FDECEC] text-[13px] font-semibold text-[#C93636] cursor-pointer"
+                >
+                  Discard Marks
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Quick Add Student Modal */}
       {addModalOpen && (
@@ -976,7 +1216,7 @@ export function RollCallView() {
           onClick={() => setAddModalOpen(false)}
         >
           <div
-            className="modal-panel w-full sm:max-w-[400px] p-4"
+            className="modal-panel w-full sm:max-w-[400px] p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between pb-3 hairline-b">
@@ -995,7 +1235,7 @@ export function RollCallView() {
                 type="button"
                 onClick={() => setAddModalOpen(false)}
                 aria-label="Close modal"
-                className="w-9 h-9 inline-flex items-center justify-center text-[#475569] cursor-pointer"
+                className="w-10 h-10 inline-flex items-center justify-center text-[#475569] cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1003,35 +1243,45 @@ export function RollCallView() {
 
             <form onSubmit={handleQuickAddStudent} className="pt-3 space-y-3">
               <div>
-                <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                <label
+                  htmlFor="quick-add-roll-input"
+                  className="block text-[12px] font-semibold text-[#475569] mb-1"
+                >
                   Roll Number
                 </label>
                 <input
+                  id="quick-add-roll-input"
+                  name="quick_add_roll_no"
                   type="text"
                   required
                   value={newRollNo}
                   onChange={(e) => setNewRollNo(e.target.value)}
                   placeholder="e.g. 112A011"
-                  className="w-full h-10 px-3 text-[13.5px] tabular-mono border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+                  className="w-full h-10 px-3 text-[16px] md:text-[13.5px] tabular-mono border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
                 />
               </div>
 
               <div>
-                <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                <label
+                  htmlFor="quick-add-name-input"
+                  className="block text-[12px] font-semibold text-[#475569] mb-1"
+                >
                   Full Name
                 </label>
                 <input
+                  id="quick-add-name-input"
+                  name="quick_add_name"
                   type="text"
                   required
                   value={newStudentName}
                   onChange={(e) => setNewStudentName(e.target.value)}
                   placeholder="e.g. Priya Sharma"
-                  className="w-full h-10 px-3 text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+                  className="w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
                 />
               </div>
 
               {addError && (
-                <p className="text-[12px] font-medium text-[#E14C4C]">
+                <p className="text-[12px] font-medium text-[#C93636]">
                   {addError}
                 </p>
               )}
@@ -1056,7 +1306,7 @@ export function RollCallView() {
         </div>
       )}
 
-      {/* Post-Save Export Options Sheet */}
+      {/* Daily Register A4 PDF Export Sheet */}
       {saveSheetOpen && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#1A2233]/35 p-0 sm:p-4"
@@ -1066,12 +1316,12 @@ export function RollCallView() {
           onClick={() => setSaveSheetOpen(false)}
         >
           <div
-            className="modal-panel w-full sm:max-w-[420px] p-4"
+            className="modal-panel w-full sm:max-w-[420px] p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between pb-3 hairline-b">
               <div className="flex items-center gap-2">
-                <span className="w-6 h-6 rounded-[4px] bg-[#ECF8F2] text-[#3CB381] inline-flex items-center justify-center shrink-0">
+                <span className="w-6 h-6 rounded-[4px] bg-[#ECF8F2] text-[#1E7E57] inline-flex items-center justify-center shrink-0">
                   <Check className="w-4 h-4" />
                 </span>
                 <div>
@@ -1079,7 +1329,7 @@ export function RollCallView() {
                     id="export-daily-title"
                     className="text-[15px] font-bold text-[#1A2233]"
                   >
-                    {isLocked ? "Export Daily Register A4 PDF" : "Register Saved Offline"}
+                    Export Daily Register A4 PDF
                   </h2>
                   <p className="text-[12px] text-[#64748B] mt-0.5">
                     {activeClass?.name} • {activeSubject?.name} • {activePeriod?.name} •{" "}
@@ -1091,7 +1341,7 @@ export function RollCallView() {
                 type="button"
                 onClick={() => setSaveSheetOpen(false)}
                 aria-label="Close export options"
-                className="w-9 h-9 inline-flex items-center justify-center text-[#475569] cursor-pointer"
+                className="w-10 h-10 inline-flex items-center justify-center text-[#475569] cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1155,9 +1405,9 @@ export function RollCallView() {
             <button
               type="button"
               onClick={() => setSaveSheetOpen(false)}
-              className="btn-navy-cta"
+              className="btn-navy-outline w-full"
             >
-              {pdfGenerating ? "Generating PDF..." : "Done (Saved Only)"}
+              {pdfGenerating ? "Generating PDF..." : "Close"}
             </button>
           </div>
         </div>

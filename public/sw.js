@@ -1,4 +1,5 @@
-const CACHE_NAME = "mtc-attendance-v2";
+// __SW_BUILD_CONFIG_START__
+const CACHE_NAME = "mtc-attendance-dev";
 const PRECACHE_URLS = [
   "/",
   "/absentees",
@@ -7,23 +8,42 @@ const PRECACHE_URLS = [
   "/manifest.webmanifest",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
+  "/icons/icon-192-maskable.png",
+  "/icons/icon-512-maskable.png",
   "/icons/apple-touch-icon.png",
 ];
+// __SW_BUILD_CONFIG_END__
+
+function normalizePathname(pathname) {
+  if (pathname.length > 1 && pathname.endsWith("/")) {
+    return pathname.slice(0, -1);
+  }
+  return pathname;
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then(async (cache) => {
-      await Promise.allSettled(
-        PRECACHE_URLS.map(async (url) => {
+      const concurrency = 6;
+      let cursor = 0;
+      async function worker() {
+        while (cursor < PRECACHE_URLS.length) {
+          const url = PRECACHE_URLS[cursor++];
+          if (!url) continue;
           try {
             const response = await fetch(url, { cache: "reload" });
-            if (response.ok) {
+            if (response && response.ok && !response.redirected) {
               await cache.put(url, response);
             }
           } catch {
             // Ignore offline precache misses during install
           }
-        })
+        }
+      }
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, PRECACHE_URLS.length) }, () =>
+          worker()
+        )
       );
     })
   );
@@ -37,15 +57,19 @@ self.addEventListener("message", (event) => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(
-        keys
-          .filter((key) => key.startsWith("mtc-attendance-") && key !== CACHE_NAME)
-          .map((key) => caches.delete(key))
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter(
+              (key) => key.startsWith("mtc-attendance-") && key !== CACHE_NAME
+            )
+            .map((key) => caches.delete(key))
+        )
       )
-    )
+      .then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
 self.addEventListener("fetch", (event) => {
@@ -55,44 +79,94 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  if (url.pathname.startsWith("/_next/webpack-hmr")) return;
+  if (url.pathname.startsWith("/_next/webpack-hmr") || url.pathname === "/sw.js") {
+    return;
+  }
 
+  // Immutable static bundles (including lazy pdfmake + vfs_fonts), fonts & icons
   if (
     url.pathname.startsWith("/_next/static/") ||
     url.pathname.startsWith("/icons/") ||
     url.pathname === "/manifest.webmanifest"
   ) {
     event.respondWith(
-      caches.match(request).then((cached) => {
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(request);
         if (cached) return cached;
-        return fetch(request).then((response) => {
-          if (response && response.status === 200 && response.type === "basic") {
-            const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-          }
-          return response;
-        });
+        const response = await fetch(request);
+        if (
+          response &&
+          response.ok &&
+          !response.redirected &&
+          response.type === "basic"
+        ) {
+          await cache.put(request, response.clone());
+        }
+        return response;
       })
     );
     return;
   }
 
+  // App Router static-export RSC payloads (*.txt?_rsc=...)
+  if (url.pathname.endsWith(".txt")) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached =
+          (await cache.match(url.pathname)) ||
+          (await cache.match(request, { ignoreSearch: true }));
+        if (cached) return cached;
+        try {
+          const response = await fetch(request);
+          if (
+            response &&
+            response.ok &&
+            !response.redirected &&
+            response.type === "basic"
+          ) {
+            await cache.put(url.pathname, response.clone());
+          }
+          return response;
+        } catch {
+          return new Response("Offline", {
+            status: 503,
+            statusText: "Service Unavailable",
+            headers: { "Content-Type": "text/plain" },
+          });
+        }
+      })
+    );
+    return;
+  }
+
+  // Page navigations and other same-origin GETs
   event.respondWith(
     fetch(request)
       .then((response) => {
-        if (response && response.status === 200 && response.type === "basic") {
+        if (
+          response &&
+          response.ok &&
+          !response.redirected &&
+          response.type === "basic"
+        ) {
           const copy = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          const cacheKey =
+            request.mode === "navigate" ? normalizePathname(url.pathname) : request;
+          caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy));
         }
         return response;
       })
       .catch(async () => {
-        const cached = await caches.match(request);
+        const cache = await caches.open(CACHE_NAME);
+        const normalizedPath = normalizePathname(url.pathname);
+        const cached =
+          (await cache.match(request)) ||
+          (await cache.match(normalizedPath)) ||
+          (await cache.match(request, { ignoreSearch: true }));
         if (cached) return cached;
+
         if (request.mode === "navigate") {
-          const fallbackPage = await caches.match(url.pathname);
-          if (fallbackPage) return fallbackPage;
-          const rootFallback = await caches.match("/");
+          const rootFallback = await cache.match("/");
           if (rootFallback) return rootFallback;
         }
         return new Response("Offline", {

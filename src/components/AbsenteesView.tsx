@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
-import { Check, ChevronDown, Copy } from "lucide-react";
+import { Check, ChevronDown, Copy, X } from "lucide-react";
 import {
   buildDailyAbsenteesReport,
   formatWhatsAppAbsenteesText,
@@ -12,6 +12,7 @@ import { formatLongDate, formatShortDate } from "@/lib/date-utils";
 import { db, getTodayLocalDate } from "@/lib/db";
 import { generateDailyAbsenteesPdf } from "@/lib/pdf-generator";
 import type {
+  AbsenteesGroupItem,
   AttendanceRecord,
   AttendanceSessionRecord,
   ClassRecord,
@@ -33,6 +34,29 @@ const EMPTY_STUDENTS: StudentRecord[] = [];
 const EMPTY_SESSIONS: AttendanceSessionRecord[] = [];
 const EMPTY_RECORDS: AttendanceRecord[] = [];
 
+function groupItemsBySection(
+  items: readonly AbsenteesGroupItem[]
+): Array<{ key: string; title: string; items: AbsenteesGroupItem[] }> {
+  const sections: Array<{
+    key: string;
+    title: string;
+    items: AbsenteesGroupItem[];
+  }> = [];
+  const byKey = new Map<string, AbsenteesGroupItem[]>();
+
+  for (const item of items) {
+    const key = item.sectionKey ?? item.groupTitle;
+    let bucket = byKey.get(key);
+    if (!bucket) {
+      bucket = [];
+      byKey.set(key, bucket);
+      sections.push({ key, title: item.groupTitle, items: bucket });
+    }
+    bucket.push(item);
+  }
+  return sections;
+}
+
 export function AbsenteesView() {
   const { ready, swUpdateReady, applySwUpdate, refreshAuthState } =
     useAppBootstrap();
@@ -47,6 +71,7 @@ export function AbsenteesView() {
   const [selectedPeriodId, setSelectedPeriodId] = useState<string>("ALL");
   const [copied, setCopied] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const semesters = useLiveQuery(
     () =>
@@ -61,17 +86,26 @@ export function AbsenteesView() {
     EMPTY_SEMESTERS
   );
 
-  const classes = useLiveQuery(
+  const allClasses = useLiveQuery(
     () =>
       db.classes
         .toArray()
-        .then((rows) =>
-          rows
-            .filter((r) => !r.is_archived)
-            .sort((a, b) => a.sort_order - b.sort_order)
-        ),
+        .then((rows) => rows.sort((a, b) => a.sort_order - b.sort_order)),
     [],
     EMPTY_CLASSES
+  );
+
+  const activeSemesterIds = useMemo(
+    () => new Set(semesters.map((s) => s.id)),
+    [semesters]
+  );
+
+  const activeClasses = useMemo(
+    () =>
+      allClasses.filter(
+        (c) => !c.is_archived && activeSemesterIds.has(c.semester_id)
+      ),
+    [allClasses, activeSemesterIds]
   );
 
   const subjects = useLiveQuery(
@@ -122,9 +156,9 @@ export function AbsenteesView() {
   );
 
   const filteredClassesForSem = useMemo(() => {
-    if (selectedSemId === "ALL") return classes;
-    return classes.filter((c) => c.semester_id === selectedSemId);
-  }, [classes, selectedSemId]);
+    if (selectedSemId === "ALL") return activeClasses;
+    return activeClasses.filter((c) => c.semester_id === selectedSemId);
+  }, [activeClasses, selectedSemId]);
 
   const activeClassId = useMemo(() => {
     if (selectedClassId === "ALL") return "ALL";
@@ -136,9 +170,14 @@ export function AbsenteesView() {
 
   const filteredSessions = useMemo(() => {
     return sessionsOnDate.filter((s) => {
-      if (selectedSemId !== "ALL" && s.semester_id !== selectedSemId) {
+      if (selectedSemId === "ALL") {
+        if (semesters.length > 0 && !activeSemesterIds.has(s.semester_id)) {
+          return false;
+        }
+      } else if (s.semester_id !== selectedSemId) {
         return false;
       }
+
       if (groupMode === "class") {
         if (activeClassId !== "ALL" && s.class_id !== activeClassId) {
           return false;
@@ -153,6 +192,8 @@ export function AbsenteesView() {
   }, [
     sessionsOnDate,
     selectedSemId,
+    semesters.length,
+    activeSemesterIds,
     groupMode,
     activeClassId,
     selectedPeriodId,
@@ -165,7 +206,7 @@ export function AbsenteesView() {
         sessions: filteredSessions,
         records: recordsOnDate,
         students,
-        classes,
+        classes: allClasses,
         subjects,
         periods,
       }),
@@ -174,10 +215,19 @@ export function AbsenteesView() {
       filteredSessions,
       recordsOnDate,
       students,
-      classes,
+      allClasses,
       subjects,
       periods,
     ]
+  );
+
+  const absentSections = useMemo(
+    () => groupItemsBySection(report.absentItems),
+    [report.absentItems]
+  );
+  const leaveSections = useMemo(
+    () => groupItemsBySection(report.leaveItems),
+    [report.leaveItems]
   );
 
   const scopeLabel = useMemo(() => {
@@ -189,7 +239,7 @@ export function AbsenteesView() {
       const clsName =
         activeClassId === "ALL"
           ? "All Classes"
-          : classes.find((c) => c.id === activeClassId)?.name ?? "Class";
+          : activeClasses.find((c) => c.id === activeClassId)?.name ?? "Class";
       return `${semName} • ${clsName} (Class-wise)`;
     }
     const perName =
@@ -202,7 +252,7 @@ export function AbsenteesView() {
     semesters,
     groupMode,
     activeClassId,
-    classes,
+    activeClasses,
     selectedPeriodId,
     periods,
   ]);
@@ -221,7 +271,6 @@ export function AbsenteesView() {
       setCopied(true);
       setTimeout(() => setCopied(false), 2400);
     } catch {
-      // Fallback textarea copy if clipboard API is restricted
       const ta = document.createElement("textarea");
       ta.value = text;
       ta.style.position = "fixed";
@@ -236,6 +285,7 @@ export function AbsenteesView() {
   };
 
   const handleExportPdf = async () => {
+    setExportError(null);
     setExporting(true);
     try {
       await generateDailyAbsenteesPdf({
@@ -246,9 +296,88 @@ export function AbsenteesView() {
         absentItems: report.absentItems,
         leaveItems: report.leaveItems,
       });
+    } catch (err) {
+      setExportError(
+        err instanceof Error
+          ? err.message
+          : "Could not export Absentees PDF. Please try again."
+      );
     } finally {
       setExporting(false);
     }
+  };
+
+  const renderSectionItems = (
+    sections: Array<{ key: string; title: string; items: AbsenteesGroupItem[] }>,
+    kind: "A" | "L"
+  ) => {
+    const avatarBg = kind === "A" ? "#C93636" : "#C27803";
+    return sections.map((sec, secIdx) => {
+      const isLastSection = secIdx === sections.length - 1;
+      const showSubheader =
+        groupMode === "period" ||
+        (groupMode === "class" && activeClassId === "ALL") ||
+        sections.length > 1;
+
+      return (
+        <div key={sec.key}>
+          {showSubheader && (
+            <div className="px-4 py-1.5 bg-[#F6F8FB] hairline-b text-[11.5px] font-bold text-[#103778] uppercase tracking-[0.04em]">
+              {sec.title}
+            </div>
+          )}
+          {sec.items.map((item, idx) => {
+            const isVeryLastRow = isLastSection && idx === sec.items.length - 1;
+            const subtitle =
+              groupMode === "period"
+                ? `${item.student.roll_no} • ${item.classLabel} • ${item.subjectLabels.join(", ")}`
+                : showSubheader
+                  ? item.subjectLabels.length > 0
+                    ? `${item.student.roll_no} • ${item.subjectLabels.join(", ")}`
+                    : item.student.roll_no
+                  : `${item.student.roll_no} • ${item.classLabel}`;
+
+            return (
+              <div
+                key={item.groupKey}
+                className={`register-row px-4 py-3 flex items-center justify-between gap-3 ${
+                  isVeryLastRow ? "" : "hairline-b"
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0 flex-1">
+                  <div
+                    className="monogram-avatar"
+                    style={{ backgroundColor: avatarBg }}
+                    aria-hidden="true"
+                  >
+                    {getMonogramInitial(item.student.name)}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[14.5px] font-semibold text-[#1A2233] leading-[1.3] truncate">
+                      {item.student.name}
+                    </div>
+                    <div className="text-[12px] text-[#64748B] font-sans tabular-nums mt-0.5 truncate">
+                      {subtitle}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0 flex-wrap justify-end max-w-[110px]">
+                  {item.periodLabels.map((per) => (
+                    <span
+                      key={per}
+                      className="px-2 py-0.5 rounded-[4px] bg-[#F1F5F9] text-[11.5px] font-semibold text-[#475569] tabular-mono"
+                    >
+                      {per}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      );
+    });
   };
 
   return (
@@ -265,8 +394,8 @@ export function AbsenteesView() {
         >
           {copied ? (
             <>
-              <Check className="w-3.5 h-3.5 text-[#3CB381]" />
-              <span className="text-[#3CB381]">Copied!</span>
+              <Check className="w-3.5 h-3.5 text-[#1E7E57]" />
+              <span className="text-[#1E7E57]">Copied!</span>
             </>
           ) : (
             <>
@@ -277,14 +406,14 @@ export function AbsenteesView() {
         </button>
       }
     >
-      {/* Borderless Inline Filter Strip: Date | Group | Sem | Class (or Period) */}
+      {/* Borderless Inline Filter Strip: Date | Sem | Class (or Period) */}
       <InlineFilterStrip>
-        <div className="inline-filter-slot flex-[0.85]">
+        <div className="inline-filter-slot flex-[0.9]">
           <label htmlFor="absentees-date-input" className="inline-filter-label">
             Date
           </label>
           <div className="relative flex items-center min-w-0 cursor-pointer">
-            <span className="text-[13px] sm:text-[13.5px] font-bold text-[#1A2233] leading-[1.3] truncate pr-3.5 tabular-mono pointer-events-none">
+            <span className="text-[13px] sm:text-[13.5px] font-bold text-[#1A2233] leading-[1.3] truncate pr-3.5 font-sans tabular-nums pointer-events-none">
               {formatShortDate(selectedDate)}
             </span>
             <ChevronDown
@@ -300,26 +429,15 @@ export function AbsenteesView() {
               onChange={(e) => {
                 if (e.target.value) setSelectedDate(e.target.value);
               }}
-              className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+              className="absolute inset-0 w-full h-full opacity-0 text-[16px] cursor-pointer"
             />
           </div>
         </div>
 
         <InlineSelectSlot
-          label="Group"
-          value={groupMode}
-          minWidthClass="flex-[1.15]"
-          options={[
-            { value: "class", label: "Class-wise" },
-            { value: "period", label: "Period-wise" },
-          ]}
-          onChange={(val) => setGroupMode(val === "period" ? "period" : "class")}
-        />
-
-        <InlineSelectSlot
           label="Sem"
           value={selectedSemId}
-          minWidthClass="flex-[0.85]"
+          minWidthClass="flex-[0.9]"
           options={[
             { value: "ALL", label: "All Sem" },
             ...semesters.map((s) => ({ value: s.id, label: s.name })),
@@ -334,7 +452,7 @@ export function AbsenteesView() {
           <InlineSelectSlot
             label="Class"
             value={activeClassId}
-            minWidthClass="flex-[1.15]"
+            minWidthClass="flex-[1.2]"
             options={[
               { value: "ALL", label: "All Classes" },
               ...filteredClassesForSem.map((c) => ({
@@ -348,15 +466,72 @@ export function AbsenteesView() {
           <InlineSelectSlot
             label="Period"
             value={selectedPeriodId}
-            minWidthClass="flex-[1.15]"
+            minWidthClass="flex-[1.2]"
             options={[
               { value: "ALL", label: "All Periods" },
-              ...periods.map((p) => ({ value: p.id, label: p.name })),
+              ...periods.map((p) => ({
+                value: p.id,
+                label: p.time_label ? `${p.name} (${p.time_label})` : p.name,
+              })),
             ]}
             onChange={(val) => setSelectedPeriodId(val)}
           />
         )}
       </InlineFilterStrip>
+
+      {/* Sub-bar: Session count + Inline Segmented Control (Class-wise | Period-wise) */}
+      <div className="px-4 py-2 bg-white hairline-b flex items-center justify-between gap-2 text-[12px] text-[#64748B]">
+        <span className="tabular-mono">
+          {filteredSessions.length}{" "}
+          {filteredSessions.length === 1 ? "session" : "sessions"}
+        </span>
+
+        <div
+          role="group"
+          aria-label="Absentees grouping mode"
+          className="inline-flex border border-[#E5E9F0] rounded-[4px] overflow-hidden"
+        >
+          <button
+            type="button"
+            onClick={() => setGroupMode("class")}
+            className={`px-2.5 py-1 text-[11.5px] font-semibold cursor-pointer ${
+              groupMode === "class"
+                ? "bg-[#103778] text-white"
+                : "bg-[#F6F8FB] text-[#475569]"
+            }`}
+          >
+            Class-wise
+          </button>
+          <button
+            type="button"
+            onClick={() => setGroupMode("period")}
+            className={`px-2.5 py-1 text-[11.5px] font-semibold cursor-pointer ${
+              groupMode === "period"
+                ? "bg-[#103778] text-white"
+                : "bg-[#F6F8FB] text-[#475569]"
+            }`}
+          >
+            Period-wise
+          </button>
+        </div>
+      </div>
+
+      {exportError && (
+        <div
+          role="alert"
+          className="px-4 py-2 bg-[#FDECEC] text-[#C93636] hairline-b flex items-center justify-between gap-2 text-[12.5px] font-medium"
+        >
+          <span>{exportError}</span>
+          <button
+            type="button"
+            onClick={() => setExportError(null)}
+            aria-label="Dismiss error"
+            className="text-[#C93636] cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Main Absentees & On-Leave Content */}
       <div className="flex-1 bg-white">
@@ -380,70 +555,35 @@ export function AbsenteesView() {
               <div className="px-4 pt-4 pb-2 hairline-b flex items-center justify-between">
                 <h2
                   id="absent-section-heading"
-                  className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#E14C4C]"
+                  className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#C93636]"
                 >
-                  ABSENT (A) — {report.absentItems.length}{" "}
-                  {report.absentItems.length === 1 ? "STUDENT" : "STUDENTS"}
+                  ABSENT (A) — {report.absentItems.length}
                 </h2>
-                <span className="text-[11.5px] text-[#64748B] tabular-mono">
-                  {filteredSessions.length}{" "}
-                  {filteredSessions.length === 1 ? "session" : "sessions"}
-                </span>
               </div>
 
               {report.absentItems.length === 0 ? (
-                <div className="px-4 py-6 hairline-b text-[13px] text-[#64748B]">
+                <div className="px-4 py-6 text-[13px] text-[#64748B]">
                   100% attended — zero absentees recorded for this filter.
                 </div>
               ) : (
-                <div>
-                  {report.absentItems.map((item) => (
-                    <div
-                      key={item.groupKey}
-                      className="register-row px-4 py-3 hairline-b flex items-center justify-between gap-3"
-                    >
-                      <div className="flex items-center gap-3 min-w-0 flex-1">
-                        <div
-                          className="monogram-avatar"
-                          style={{ backgroundColor: "#E14C4C" }}
-                          aria-hidden="true"
-                        >
-                          {getMonogramInitial(item.student.name)}
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="text-[14.5px] font-semibold text-[#1A2233] leading-[1.3] truncate">
-                            {item.student.name}
-                          </div>
-                          <div className="text-[12px] text-[#64748B] tabular-mono mt-0.5 truncate">
-                            {item.student.roll_no}
-                            <span className="text-[#CBD5E1]"> • </span>
-                            <span className="font-sans">{item.classLabel}</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-1 shrink-0 flex-wrap justify-end">
-                        <span className="px-2 py-1 rounded-[4px] bg-[#F1F5F9] text-[12px] font-semibold text-[#475569] tabular-mono">
-                          {item.periodLabels.join(", ")}
-                        </span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+                <div>{renderSectionItems(absentSections, "A")}</div>
               )}
             </section>
 
+            {/* Clean 8px Section Divider (Zero Double Hairlines) */}
+            <div
+              className="h-2 bg-[#F6F8FB] border-t border-b border-[#E5E9F0]"
+              aria-hidden="true"
+            />
+
             {/* Section 2 — On Leave (L) — Counted as Present */}
-            <section
-              aria-labelledby="leave-section-heading"
-              className="mt-3 hairline-t"
-            >
+            <section aria-labelledby="leave-section-heading">
               <div className="px-4 pt-4 pb-2 hairline-b flex items-center justify-between">
                 <h2
                   id="leave-section-heading"
-                  className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#E89830]"
+                  className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#B45309]"
                 >
-                  ON LEAVE (L) — COUNTED AS PRESENT ({report.leaveItems.length})
+                  ON LEAVE (L, COUNTED PRESENT) — {report.leaveItems.length}
                 </h2>
               </div>
 
@@ -452,39 +592,8 @@ export function AbsenteesView() {
                   No students marked on Leave (L) for this filter.
                 </div>
               ) : (
-                <div>
-                  {report.leaveItems.map((item) => (
-                    <div
-                      key={item.groupKey}
-                      className="register-row px-4 py-3 hairline-b flex items-center justify-between gap-3"
-                    >
-                      <div className="flex items-center gap-3 min-w-0 flex-1">
-                        <div
-                          className="monogram-avatar"
-                          style={{ backgroundColor: "#E89830" }}
-                          aria-hidden="true"
-                        >
-                          {getMonogramInitial(item.student.name)}
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="text-[14.5px] font-semibold text-[#1A2233] leading-[1.3] truncate">
-                            {item.student.name}
-                          </div>
-                          <div className="text-[12px] text-[#64748B] tabular-mono mt-0.5 truncate">
-                            {item.student.roll_no}
-                            <span className="text-[#CBD5E1]"> • </span>
-                            <span className="font-sans">{item.classLabel}</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-1 shrink-0 flex-wrap justify-end">
-                        <span className="px-2 py-1 rounded-[4px] bg-[#F1F5F9] text-[12px] font-semibold text-[#475569] tabular-mono">
-                          {item.periodLabels.join(", ")}
-                        </span>
-                      </div>
-                    </div>
-                  ))}
+                <div className="hairline-b">
+                  {renderSectionItems(leaveSections, "L")}
                 </div>
               )}
             </section>

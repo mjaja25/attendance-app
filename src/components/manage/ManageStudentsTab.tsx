@@ -3,7 +3,7 @@
 import { useMemo, useState } from "react";
 import { Archive, Pencil, Search, X } from "lucide-react";
 import { getMonogramInitial, sortStudentsByRoll } from "@/lib/attendance-math";
-import { formatTimeStampShort } from "@/lib/date-utils";
+import { formatAuditStampCompact } from "@/lib/date-utils";
 import { addStudent, setStudentArchived, updateStudent } from "@/lib/db";
 import type { ClassRecord, SemesterRecord, StudentRecord } from "@/lib/types";
 import { InlineFilterStrip, InlineSelectSlot } from "../InlineFilterStrip";
@@ -119,7 +119,7 @@ export function ManageStudentsTab({
 
   return (
     <div className="flex-1 flex flex-col">
-      {/* Borderless Inline Filter Strip: Sem | Class (count) | Search... */}
+      {/* Borderless Inline Filter Strip: Sem | Class (count) */}
       <InlineFilterStrip>
         <InlineSelectSlot
           label="Sem"
@@ -134,7 +134,7 @@ export function ManageStudentsTab({
         <InlineSelectSlot
           label="Class"
           value={selectedClassId}
-          minWidthClass="flex-[1.35]"
+          minWidthClass="flex-[1.2]"
           options={classesForSem.map((c) => {
             const count = students.filter(
               (s) => !s.is_archived && s.class_id === c.id
@@ -143,35 +143,34 @@ export function ManageStudentsTab({
           })}
           onChange={(val) => onSelectClassId(val)}
         />
-        <div className="inline-filter-slot flex-[1.05] min-w-[105px]">
-          <label htmlFor="manage-students-search" className="inline-filter-label">
-            Filter
-          </label>
-          <div className="relative flex items-center">
-            <Search className="w-3.5 h-3.5 text-[#94A3B8] mr-1.5 shrink-0" />
-            <input
-              id="manage-students-search"
-              name="manage_students_search"
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search..."
-              aria-label="Search students by roll or name"
-              className="w-full bg-transparent border-none text-[13px] sm:text-[13.5px] font-semibold text-[#1A2233] placeholder:text-[#94A3B8] placeholder:font-medium focus:outline-none pr-4"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                onClick={() => setSearchQuery("")}
-                aria-label="Clear search"
-                className="absolute right-0 text-[#64748B] cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
-        </div>
       </InlineFilterStrip>
+
+      {/* Dedicated Full-Width Search Bar (16px mobile input prevents iOS zoom) */}
+      <div className="px-4 py-2 bg-white hairline-b">
+        <div className="relative flex items-center">
+          <Search className="w-4 h-4 text-[#94A3B8] absolute left-0 pointer-events-none" />
+          <input
+            id="manage-students-search"
+            name="manage_students_search"
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search roll no or student name..."
+            aria-label="Search students by roll or name"
+            className="w-full h-9 pl-6 pr-9 bg-transparent border-none text-[16px] md:text-[13.5px] font-medium text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery("")}
+              aria-label="Clear search"
+              className="w-9 h-9 inline-flex items-center justify-center absolute right-0 text-[#64748B] hover:text-[#1A2233] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+      </div>
 
       {/* Editable Student Rows */}
       <div className="flex-1 bg-white">
@@ -191,9 +190,9 @@ export function ManageStudentsTab({
             {filteredStudents.map((student) => (
               <div
                 key={student.id}
-                className="register-row px-4 py-3 hairline-b flex items-center justify-between gap-3"
+                className="register-row px-3 sm:px-4 py-3 hairline-b flex items-center justify-between gap-2"
               >
-                <div className="flex items-center gap-3 min-w-0 flex-1">
+                <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
                   <div
                     className="monogram-avatar"
                     style={{ backgroundColor: "#103778" }}
@@ -202,27 +201,29 @@ export function ManageStudentsTab({
                     {getMonogramInitial(student.name)}
                   </div>
                   <div className="min-w-0 flex-1">
-                    <div className="text-[14.5px] font-semibold text-[#1A2233] leading-[1.3] truncate">
+                    <div className="text-[14px] sm:text-[14.5px] font-semibold text-[#1A2233] leading-[1.3] truncate">
                       {student.name}
                     </div>
-                    <div className="text-[12px] text-[#64748B] tabular-mono mt-0.5 truncate">
+                    <div className="text-[12px] text-[#64748B] tabular-mono mt-0.5 flex flex-wrap items-center gap-x-1.5">
                       <span>{student.roll_no}</span>
-                      <span className="text-[#CBD5E1] mx-1.5">•</span>
+                      <span className="text-[#CBD5E1]">•</span>
                       <span className="font-sans">
-                        Edited by {student.updated_by}{" "}
-                        {formatTimeStampShort(student.updated_at)}
+                        {formatAuditStampCompact(
+                          student.updated_by,
+                          student.updated_at
+                        )}
                       </span>
                     </div>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-0.5 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
                     onClick={() => openEditModal(student)}
                     aria-label={`Edit ${student.name}`}
                     title="Edit name, roll number, or class"
-                    className="w-10 h-10 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#103778] hover:bg-[#F6F8FB] cursor-pointer"
+                    className="w-11 h-11 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#103778] hover:bg-[#F6F8FB] cursor-pointer"
                   >
                     <Pencil className="w-4 h-4" />
                   </button>
@@ -231,7 +232,7 @@ export function ManageStudentsTab({
                     onClick={() => handleArchive(student)}
                     aria-label={`Archive ${student.name}`}
                     title="Soft-archive student (recoverable in Archived tab)"
-                    className="w-10 h-10 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#E14C4C] hover:bg-[#FDECEC] cursor-pointer"
+                    className="w-11 h-11 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#C93636] hover:bg-[#FDECEC] cursor-pointer"
                   >
                     <Archive className="w-4 h-4" />
                   </button>
@@ -274,7 +275,7 @@ export function ManageStudentsTab({
           }}
         >
           <div
-            className="modal-panel w-full sm:max-w-[400px] p-4"
+            className="modal-panel w-full sm:max-w-[400px] p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between pb-3 hairline-b">
@@ -298,7 +299,7 @@ export function ManageStudentsTab({
                   onCloseAddModal();
                 }}
                 aria-label="Close modal"
-                className="w-9 h-9 inline-flex items-center justify-center text-[#475569] cursor-pointer"
+                className="w-10 h-10 inline-flex items-center justify-center text-[#475569] cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -313,7 +314,7 @@ export function ManageStudentsTab({
                   <select
                     value={formClassId}
                     onChange={(e) => setFormClassId(e.target.value)}
-                    className="w-full h-10 px-2.5 text-[13.5px] font-medium border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+                    className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] font-medium border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
                   >
                     {classes.map((cls) => (
                       <option key={cls.id} value={cls.id}>
@@ -334,7 +335,7 @@ export function ManageStudentsTab({
                   value={formRoll}
                   onChange={(e) => setFormRoll(e.target.value)}
                   placeholder="e.g. 112A011"
-                  className="w-full h-10 px-3 text-[13.5px] tabular-mono border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+                  className="w-full h-10 px-3 text-[16px] md:text-[13.5px] tabular-mono border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
                 />
               </div>
 
@@ -348,12 +349,12 @@ export function ManageStudentsTab({
                   value={formName}
                   onChange={(e) => setFormName(e.target.value)}
                   placeholder="e.g. Ananya Sharma"
-                  className="w-full h-10 px-3 text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+                  className="w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
                 />
               </div>
 
               {formError && (
-                <p className="text-[12px] font-medium text-[#E14C4C]">
+                <p className="text-[12px] font-medium text-[#C93636]">
                   {formError}
                 </p>
               )}

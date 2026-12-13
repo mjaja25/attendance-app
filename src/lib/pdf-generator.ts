@@ -5,6 +5,7 @@ import type {
   TDocumentDefinitions,
 } from "pdfmake/interfaces";
 import {
+  calculateAttendanceSummary,
   calculateSummaryFromStatuses,
   formatPercentage,
 } from "./attendance-math";
@@ -37,6 +38,7 @@ export interface DailyRegisterPdfInput {
     subjectName: string;
     subjectCode: string;
     periodName: string;
+    periodTimeLabel?: string;
     rows: Array<{
       student: StudentRecord;
       status: AttendanceStatus;
@@ -73,6 +75,7 @@ export interface MonthlyStatementPdfInput {
 
 // 12mm margins in points (~34.02pt)
 const MARGIN_12MM = 34;
+const BOTTOM_MARGIN_SAFE = 56;
 const PORTRAIT_CONTENT_WIDTH = 527; // 595.28 - 68
 const LANDSCAPE_CONTENT_WIDTH = 773; // 841.89 - 68
 
@@ -80,6 +83,7 @@ const COLOR_NAVY = "#103778";
 const COLOR_HEADER_BG = "#EDF2F9";
 const COLOR_ZEBRA = "#F8FAFC";
 const COLOR_SHORTAGE_BG = "#FDECEC";
+const COLOR_ABSENT_CELL_BG = "#E2E8F0";
 const COLOR_BORDER = "#CBD5E1";
 const COLOR_INK = "#1A2233";
 const COLOR_MUTED = "#475569";
@@ -88,9 +92,9 @@ const STATUS_STYLE_MAP: Record<
   AttendanceStatus,
   { color: string; bold: boolean }
 > = {
-  P: { color: "#2B8A62", bold: false },
+  P: { color: "#1E7E57", bold: false },
   A: { color: "#C93636", bold: true },
-  L: { color: "#C27816", bold: true },
+  L: { color: "#B45309", bold: true },
 };
 
 const ACADEMIC_GRID_LAYOUT: CustomTableLayout = {
@@ -102,6 +106,17 @@ const ACADEMIC_GRID_LAYOUT: CustomTableLayout = {
   paddingRight: () => 5,
   paddingTop: () => 4,
   paddingBottom: () => 4,
+};
+
+const COMPACT_GRID_LAYOUT: CustomTableLayout = {
+  hLineWidth: () => 0.5,
+  vLineWidth: () => 0.5,
+  hLineColor: () => COLOR_BORDER,
+  vLineColor: () => COLOR_BORDER,
+  paddingLeft: () => 2,
+  paddingRight: () => 2,
+  paddingTop: () => 3,
+  paddingBottom: () => 3,
 };
 
 function buildAccentRule(width: number): Content {
@@ -173,6 +188,7 @@ function buildInstitutionHeader(params: {
     },
     {
       table: {
+        dontBreakRows: true,
         widths: ["auto", "*", "auto", "*", "auto", "*"],
         body: metaRows.map(([l1, v1, l2, v2, l3, v3]): TableCell[] => [
           { text: l1, fontSize: 8, bold: true, color: COLOR_MUTED, fillColor: COLOR_ZEBRA },
@@ -187,6 +203,87 @@ function buildInstitutionHeader(params: {
       margin: [0, 0, 0, 10],
     },
   ];
+}
+
+function buildSignatureBlock(): Content {
+  return {
+    unbreakable: true,
+    margin: [0, 22, 0, 0],
+    columns: [
+      { width: "*", text: "" },
+      {
+        width: "auto",
+        columns: [
+          {
+            width: 130,
+            stack: [
+              {
+                canvas: [
+                  {
+                    type: "line",
+                    x1: 0,
+                    y1: 18,
+                    x2: 118,
+                    y2: 18,
+                    lineWidth: 0.5,
+                    lineColor: COLOR_MUTED,
+                  },
+                ],
+              },
+              {
+                text: "Faculty Signature",
+                fontSize: 8,
+                color: COLOR_MUTED,
+                alignment: "center",
+                margin: [0, 3, 0, 0],
+              },
+            ],
+          },
+          {
+            width: 150,
+            stack: [
+              {
+                canvas: [
+                  {
+                    type: "line",
+                    x1: 0,
+                    y1: 18,
+                    x2: 140,
+                    y2: 18,
+                    lineWidth: 0.5,
+                    lineColor: COLOR_MUTED,
+                  },
+                ],
+              },
+              {
+                text: "HOD / Principal Verification",
+                fontSize: 8,
+                color: COLOR_MUTED,
+                alignment: "center",
+                margin: [0, 3, 0, 0],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+}
+
+function buildPageTimestampFooter(
+  generatedAt: string
+): TDocumentDefinitions["footer"] {
+  return (currentPage: number, pageCount: number) => ({
+    margin: [MARGIN_12MM, 8, MARGIN_12MM, 12],
+    columns: [
+      {
+        width: "*",
+        text: `Page ${currentPage} of ${pageCount}  •  Generated ${generatedAt}`,
+        fontSize: 7.5,
+        color: COLOR_MUTED,
+      },
+    ],
+  });
 }
 
 function buildOfficialFooter(
@@ -267,7 +364,11 @@ function makeGeneratedTimestamp(): string {
     day: "2-digit",
     month: "short",
     year: "numeric",
-  })} ${now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+  })} ${now.toLocaleTimeString("en-IN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true,
+  })}`;
 }
 
 export function buildDailyAttendanceDocDef(
@@ -288,6 +389,27 @@ export function buildDailyAttendanceDocDef(
         ? "Date-wise All Periods"
         : "Period-wise All Classes";
 
+  const subjectName = input.subject?.name ?? firstSession.subjectName;
+  const subjectCode = input.subject?.code ?? firstSession.subjectCode;
+  const subjectMeta =
+    input.mode === "class-wise"
+      ? subjectCode
+        ? `${subjectName} (${subjectCode})`
+        : subjectName
+      : modeLabel;
+
+  const periodName = input.period?.name ?? firstSession.periodName;
+  const periodTime =
+    input.period?.time_label || firstSession.periodTimeLabel || "";
+  const periodMeta =
+    input.mode === "date-wise"
+      ? `${input.sessions.length} Periods`
+      : periodTime
+        ? `${periodName} (${periodTime})`
+        : periodName;
+
+  const facultyMeta = firstSession.session.faculty_name;
+
   const content: Content[] = [
     ...buildInstitutionHeader({
       settings: input.settings,
@@ -306,15 +428,11 @@ export function buildDailyAttendanceDocDef(
         ],
         [
           "Subject",
-          input.mode === "class-wise"
-            ? input.subject?.name ?? firstSession.subjectName
-            : modeLabel,
+          subjectMeta,
           "Period",
-          input.mode === "date-wise"
-            ? `${input.sessions.length} Periods`
-            : input.period?.name ?? firstSession.periodName,
+          periodMeta,
           "Faculty",
-          input.settings.faculty_name,
+          facultyMeta,
         ],
       ],
     }),
@@ -322,10 +440,13 @@ export function buildDailyAttendanceDocDef(
 
   input.sessions.forEach((block, sIdx) => {
     const summary = calculateSummaryFromStatuses(block.rows.map((r) => r.status));
+    const perLabel = block.periodTimeLabel
+      ? `${block.periodName} (${block.periodTimeLabel})`
+      : block.periodName;
 
     if (input.sessions.length > 1) {
       content.push({
-        text: `${block.className}  •  ${block.subjectName}${block.subjectCode ? ` (${block.subjectCode})` : ""}  •  ${block.periodName}  •  Faculty: ${block.session.faculty_name}`,
+        text: `${block.className}  •  ${block.subjectName}${block.subjectCode ? ` (${block.subjectCode})` : ""}  •  ${perLabel}  •  Faculty: ${block.session.faculty_name}`,
         fontSize: 9,
         bold: true,
         color: COLOR_NAVY,
@@ -376,6 +497,7 @@ export function buildDailyAttendanceDocDef(
     content.push({
       table: {
         headerRows: 1,
+        dontBreakRows: true,
         widths: [30, 74, "*", 68, 95],
         body,
       },
@@ -383,20 +505,35 @@ export function buildDailyAttendanceDocDef(
     });
 
     content.push({
-      text: `Session Tally: Total ${summary.held}  |  Present (P): ${summary.present}  |  Leave (L): ${summary.leave}  |  Absent (A): ${summary.absent}  |  Attendance: ${formatPercentage(summary)}`,
-      fontSize: 8.5,
-      bold: true,
-      color: COLOR_INK,
-      margin: [0, 4, 0, 4],
+      table: {
+        dontBreakRows: true,
+        widths: ["*"],
+        body: [
+          [
+            {
+              text: `Session Tally: Total ${summary.held}  |  Present (P): ${summary.present}  |  Leave (L): ${summary.leave}  |  Absent (A): ${summary.absent}  |  Attendance: ${formatPercentage(summary)}`,
+              fontSize: 8.5,
+              bold: true,
+              color: COLOR_NAVY,
+              fillColor: COLOR_HEADER_BG,
+            },
+          ],
+        ],
+      },
+      layout: ACADEMIC_GRID_LAYOUT,
+      margin: [0, 4, 0, 6],
     });
   });
+
+  // Signatures placed cleanly once at document end
+  content.push(buildSignatureBlock());
 
   return {
     pageSize: "A4",
     pageOrientation: "portrait",
-    pageMargins: [MARGIN_12MM, MARGIN_12MM, MARGIN_12MM, 48],
+    pageMargins: [MARGIN_12MM, MARGIN_12MM, MARGIN_12MM, BOTTOM_MARGIN_SAFE],
     content,
-    footer: buildOfficialFooter(makeGeneratedTimestamp()),
+    footer: buildPageTimestampFooter(makeGeneratedTimestamp()),
     defaultStyle: {
       font: "Roboto",
       fontSize: 9,
@@ -458,7 +595,7 @@ export function buildDailyAbsenteesDocDef(
             text: item.student.name,
             fontSize: 8.5,
             bold: true,
-            color: statusCode === "A" ? "#C93636" : "#C27816",
+            color: statusCode === "A" ? "#C93636" : "#B45309",
             fillColor: zebra,
           },
           { text: item.classLabel, fontSize: 8.5, color: COLOR_INK, fillColor: zebra },
@@ -494,7 +631,7 @@ export function buildDailyAbsenteesDocDef(
       ],
     }),
     {
-      text: `ABSENT (A) — ${input.absentItems.length} ${input.absentItems.length === 1 ? "STUDENT" : "STUDENTS"}`,
+      text: `ABSENT (A) — ${input.absentItems.length}`,
       fontSize: 9.5,
       bold: true,
       color: "#C93636",
@@ -503,6 +640,7 @@ export function buildDailyAbsenteesDocDef(
     {
       table: {
         headerRows: 1,
+        dontBreakRows: true,
         widths: [28, 70, "*", 75, 65, 115],
         body: buildRows(input.absentItems, "A"),
       },
@@ -510,15 +648,16 @@ export function buildDailyAbsenteesDocDef(
       margin: [0, 0, 0, 14],
     },
     {
-      text: `ON LEAVE (L) — COUNTED AS PRESENT (${input.leaveItems.length})`,
+      text: `ON LEAVE (L, COUNTED PRESENT) — ${input.leaveItems.length}`,
       fontSize: 9.5,
       bold: true,
-      color: "#C27816",
+      color: "#B45309",
       margin: [0, 0, 0, 4],
     },
     {
       table: {
         headerRows: 1,
+        dontBreakRows: true,
         widths: [28, 70, "*", 75, 65, 115],
         body: buildRows(input.leaveItems, "L"),
       },
@@ -536,7 +675,7 @@ export function buildDailyAbsenteesDocDef(
   return {
     pageSize: "A4",
     pageOrientation: "portrait",
-    pageMargins: [MARGIN_12MM, MARGIN_12MM, MARGIN_12MM, 48],
+    pageMargins: [MARGIN_12MM, MARGIN_12MM, MARGIN_12MM, BOTTOM_MARGIN_SAFE],
     content,
     footer: buildOfficialFooter(makeGeneratedTimestamp()),
     defaultStyle: {
@@ -553,8 +692,31 @@ export function buildMonthlyStatementDocDef(
   const monthLabel = formatFullMonthLabel(input.month);
   const shortageRows = input.rows.filter((r) => r.isShortage);
   const lockText = input.isLocked
-    ? `Locked (${input.lockedBy ?? "Faculty"})`
-    : "Open / Unlocked";
+    ? `LOCKED & FINALIZED (${input.lockedBy ?? "Faculty"})`
+    : "DRAFT (UNLOCKED)";
+
+  let totalHeld = 0;
+  let totalPresent = 0;
+  let totalLeave = 0;
+  let totalAbsent = 0;
+  let minHeld = input.rows.length > 0 ? Number.POSITIVE_INFINITY : 0;
+  let maxHeld = 0;
+
+  for (const r of input.rows) {
+    totalHeld += r.held;
+    totalPresent += r.present;
+    totalLeave += r.leave;
+    totalAbsent += r.absent;
+    if (r.held < minHeld) minHeld = r.held;
+    if (r.held > maxHeld) maxHeld = r.held;
+  }
+  if (!Number.isFinite(minHeld)) minHeld = 0;
+
+  const aggregateSummary = calculateAttendanceSummary({
+    present: totalPresent,
+    absent: totalAbsent,
+    leave: totalLeave,
+  });
 
   const content: Content[] = [
     ...buildInstitutionHeader({
@@ -600,7 +762,8 @@ export function buildMonthlyStatementDocDef(
           fontSize: 8.5,
           bold: true,
           color: COLOR_NAVY,
-          margin: [0, chunkIdx === 0 ? 0 : 8, 0, 3],
+          pageBreak: chunkIdx > 0 ? "before" : undefined,
+          margin: [0, 0, 0, 4],
         });
       }
 
@@ -653,7 +816,7 @@ export function buildMonthlyStatementDocDef(
             bold: stStyle.bold,
             color: stStyle.color,
             alignment: "center",
-            fillColor: rowBg,
+            fillColor: st === "A" ? COLOR_ABSENT_CELL_BG : rowBg,
           };
         });
 
@@ -661,13 +824,13 @@ export function buildMonthlyStatementDocDef(
           ? [
               { text: String(row.held), fontSize: 8, alignment: "right", fillColor: rowBg },
               { text: String(row.present), fontSize: 8, alignment: "right", fillColor: rowBg },
-              { text: String(row.leave), fontSize: 8, color: "#C27816", alignment: "right", fillColor: rowBg },
+              { text: String(row.leave), fontSize: 8, color: "#B45309", alignment: "right", fillColor: rowBg },
               { text: String(row.absent), fontSize: 8, color: "#C93636", alignment: "right", fillColor: rowBg },
               {
                 text: formatPercentage(row),
                 fontSize: 8,
                 bold: true,
-                color: row.held === 0 ? COLOR_MUTED : row.isShortage ? "#C93636" : "#2B8A62",
+                color: row.held === 0 ? COLOR_MUTED : row.isShortage ? "#C93636" : "#1E7E57",
                 alignment: "right",
                 fillColor: rowBg,
               },
@@ -687,20 +850,43 @@ export function buildMonthlyStatementDocDef(
         ];
       });
 
+      if (isLastChunk && input.rows.length > 0) {
+        const spanLen = 2 + sessionChunk.length;
+        const closingRow: TableCell[] = [
+          {
+            text: `CLASS TOTAL / AVERAGE (${input.rows.length} Students)`,
+            colSpan: spanLen,
+            fontSize: 8,
+            bold: true,
+            color: COLOR_NAVY,
+            fillColor: COLOR_HEADER_BG,
+            alignment: "right",
+          },
+          ...Array.from({ length: spanLen - 1 }, () => ({})),
+          { text: String(totalHeld), fontSize: 8, bold: true, color: COLOR_NAVY, fillColor: COLOR_HEADER_BG, alignment: "right" },
+          { text: String(totalPresent), fontSize: 8, bold: true, color: COLOR_NAVY, fillColor: COLOR_HEADER_BG, alignment: "right" },
+          { text: String(totalLeave), fontSize: 8, bold: true, color: "#B45309", fillColor: COLOR_HEADER_BG, alignment: "right" },
+          { text: String(totalAbsent), fontSize: 8, bold: true, color: "#C93636", fillColor: COLOR_HEADER_BG, alignment: "right" },
+          { text: formatPercentage(aggregateSummary), fontSize: 8, bold: true, color: COLOR_NAVY, fillColor: COLOR_HEADER_BG, alignment: "right" },
+        ];
+        bodyRows.push(closingRow);
+      }
+
       const widths: Array<number | string> = [
         58,
         "*",
         ...sessionChunk.map(() => 24),
-        ...(isLastChunk ? [28, 22, 22, 22, 38] : []),
+        ...(isLastChunk ? [30, 26, 26, 26, 42] : []),
       ];
 
       content.push({
         table: {
           headerRows: 1,
+          dontBreakRows: true,
           widths,
           body: [headerRow, ...bodyRows],
         },
-        layout: ACADEMIC_GRID_LAYOUT,
+        layout: COMPACT_GRID_LAYOUT,
       });
     });
   } else {
@@ -724,7 +910,7 @@ export function buildMonthlyStatementDocDef(
             ? COLOR_ZEBRA
             : undefined;
         const pctColor =
-          row.held === 0 ? COLOR_MUTED : row.isShortage ? "#C93636" : "#2B8A62";
+          row.held === 0 ? COLOR_MUTED : row.isShortage ? "#C93636" : "#1E7E57";
 
         return [
           { text: String(idx + 1), fontSize: 8.5, color: COLOR_MUTED, alignment: "center", fillColor: rowBg },
@@ -738,7 +924,7 @@ export function buildMonthlyStatementDocDef(
           },
           { text: String(row.held), fontSize: 8.5, alignment: "right", fillColor: rowBg },
           { text: String(row.present), fontSize: 8.5, alignment: "right", fillColor: rowBg },
-          { text: String(row.leave), fontSize: 8.5, color: "#C27816", alignment: "right", fillColor: rowBg },
+          { text: String(row.leave), fontSize: 8.5, color: "#B45309", alignment: "right", fillColor: rowBg },
           { text: String(row.absent), fontSize: 8.5, color: "#C93636", alignment: "right", fillColor: rowBg },
           {
             text: formatPercentage(row),
@@ -759,9 +945,43 @@ export function buildMonthlyStatementDocDef(
       }),
     ];
 
+    if (input.rows.length > 0) {
+      body.push([
+        { text: "", fillColor: COLOR_HEADER_BG },
+        { text: "", fillColor: COLOR_HEADER_BG },
+        {
+          text: `CLASS TOTAL / AVERAGE (${input.rows.length} Students)`,
+          fontSize: 8.5,
+          bold: true,
+          color: COLOR_NAVY,
+          fillColor: COLOR_HEADER_BG,
+        },
+        { text: String(totalHeld), fontSize: 8.5, bold: true, color: COLOR_NAVY, alignment: "right", fillColor: COLOR_HEADER_BG },
+        { text: String(totalPresent), fontSize: 8.5, bold: true, color: COLOR_NAVY, alignment: "right", fillColor: COLOR_HEADER_BG },
+        { text: String(totalLeave), fontSize: 8.5, bold: true, color: "#B45309", alignment: "right", fillColor: COLOR_HEADER_BG },
+        { text: String(totalAbsent), fontSize: 8.5, bold: true, color: "#C93636", alignment: "right", fillColor: COLOR_HEADER_BG },
+        {
+          text: formatPercentage(aggregateSummary),
+          fontSize: 8.5,
+          bold: true,
+          color: aggregateSummary.isShortage ? "#C93636" : "#1E7E57",
+          alignment: "right",
+          fillColor: COLOR_HEADER_BG,
+        },
+        {
+          text: `Avg: ${formatPercentage(aggregateSummary)}`,
+          fontSize: 8,
+          bold: true,
+          color: COLOR_NAVY,
+          fillColor: COLOR_HEADER_BG,
+        },
+      ]);
+    }
+
     content.push({
       table: {
         headerRows: 1,
+        dontBreakRows: true,
         widths: [32, 82, "*", 48, 62, 58, 62, 72, 92],
         body,
       },
@@ -769,52 +989,91 @@ export function buildMonthlyStatementDocDef(
     });
   }
 
-  // Shortage Summary (< 75%)
+  // Shortage Summary (< 75%) as a clean 2-column table with unbreakable header
+  if (shortageRows.length > 0) {
+    const shortageTableBody: TableCell[][] = [
+      [
+        {
+          text: `SHORTAGE SUMMARY (< 75.0%): ${shortageRows.length} ${shortageRows.length === 1 ? "STUDENT" : "STUDENTS"}`,
+          colSpan: 2,
+          fontSize: 8.5,
+          bold: true,
+          color: "#C93636",
+          fillColor: COLOR_SHORTAGE_BG,
+          unbreakable: true,
+        },
+        {},
+      ],
+    ];
+
+    for (let i = 0; i < shortageRows.length; i += 2) {
+      const left = shortageRows[i]!;
+      const right = shortageRows[i + 1];
+      const fmtItem = (idx: number, r: MonthlyStudentSummary) =>
+        `${idx + 1}. ${r.student.roll_no} — ${r.student.name} (${formatPercentage(r)}, ${r.attended}/${r.held})`;
+
+      shortageTableBody.push([
+        { text: fmtItem(i, left), fontSize: 8, color: COLOR_INK },
+        right
+          ? { text: fmtItem(i + 1, right), fontSize: 8, color: COLOR_INK }
+          : { text: "", fontSize: 8 },
+      ]);
+    }
+
+    content.push({
+      margin: [0, 10, 0, 0],
+      table: {
+        headerRows: 1,
+        dontBreakRows: true,
+        widths: ["*", "*"],
+        body: shortageTableBody,
+      },
+      layout: ACADEMIC_GRID_LAYOUT,
+    });
+  } else {
+    content.push({
+      margin: [0, 10, 0, 0],
+      unbreakable: true,
+      stack: [
+        {
+          text: "SHORTAGE SUMMARY (< 75.0%): 0 STUDENTS",
+          fontSize: 8.5,
+          bold: true,
+          color: "#1E7E57",
+        },
+        {
+          text: "All students meet the >= 75.0% attendance requirement.",
+          fontSize: 8,
+          color: COLOR_MUTED,
+          margin: [0, 2, 0, 0],
+        },
+      ],
+    });
+  }
+
+  // Dynamic notes
+  if (input.rows.length > 1 && minHeld !== maxHeld) {
+    content.push({
+      text: `Note: Total Held sessions vary across students (${minHeld}–${maxHeld}) due to elective subject enrollment.`,
+      fontSize: 8,
+      italics: true,
+      color: COLOR_MUTED,
+      margin: [0, 6, 0, 0],
+    });
+  }
+
   content.push({
-    margin: [0, 10, 0, 0],
-    stack: [
-      {
-        text: `SHORTAGE SUMMARY (< 75.0%): ${shortageRows.length} ${shortageRows.length === 1 ? "STUDENT" : "STUDENTS"}`,
-        fontSize: 8.5,
-        bold: true,
-        color: shortageRows.length > 0 ? "#C93636" : "#2B8A62",
-      },
-      ...(shortageRows.length > 0
-        ? [
-            {
-              text: shortageRows
-                .map(
-                  (r) =>
-                    `${r.student.roll_no} ${r.student.name} (${formatPercentage(r)}, ${r.attended}/${r.held})`
-                )
-                .join("  •  "),
-              fontSize: 8,
-              color: COLOR_INK,
-              margin: [0, 2, 0, 0] as [number, number, number, number],
-            },
-          ]
-        : [
-            {
-              text: "All students meet the >= 75.0% attendance requirement.",
-              fontSize: 8,
-              color: COLOR_MUTED,
-              margin: [0, 2, 0, 0] as [number, number, number, number],
-            },
-          ]),
-      {
-        text: "Note: Leave (L) is counted as Present in % calculation (Attendance % = ((P + L) / Held) * 100).",
-        fontSize: 8,
-        italics: true,
-        color: COLOR_MUTED,
-        margin: [0, 4, 0, 0],
-      },
-    ],
+    text: "Note: Leave (L) is counted as Present in % calculation (Attendance % = ((P + L) / Held) * 100).",
+    fontSize: 8,
+    italics: true,
+    color: COLOR_MUTED,
+    margin: [0, 3, 0, 0],
   });
 
   return {
     pageSize: "A4",
     pageOrientation: "landscape",
-    pageMargins: [MARGIN_12MM, MARGIN_12MM, MARGIN_12MM, 48],
+    pageMargins: [MARGIN_12MM, MARGIN_12MM, MARGIN_12MM, BOTTOM_MARGIN_SAFE],
     content,
     footer: buildOfficialFooter(makeGeneratedTimestamp()),
     defaultStyle: {
@@ -871,8 +1130,23 @@ async function deliverPdf(
   const { pdfMake, vfs } = await getPdfMakeClient();
   const pdfDoc = pdfMake.createPdf(docDefinition, undefined, undefined, vfs);
 
-  const blob = await new Promise<Blob>((resolve) => {
-    pdfDoc.getBlob((result) => resolve(result));
+  const blob = await new Promise<Blob>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error("PDF generation timed out. Please try again."));
+    }, 20_000);
+    try {
+      pdfDoc.getBlob((result) => {
+        clearTimeout(timer);
+        if (!result || result.size === 0) {
+          reject(new Error("Generated PDF document was empty."));
+          return;
+        }
+        resolve(result);
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      reject(err instanceof Error ? err : new Error("Failed to render PDF."));
+    }
   });
 
   // Mobile iOS Safari / standalone PWA safe delivery
@@ -886,8 +1160,11 @@ async function deliverPdf(
       try {
         await navigator.share({ files: [file], title: filename });
         return;
-      } catch {
-        // User dismissed share sheet or share unavailable; fall back to opening Blob URL
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        // Share unavailable or blocked; fall back to opening Blob URL
       }
     }
     const url = URL.createObjectURL(blob);

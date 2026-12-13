@@ -348,7 +348,7 @@ export function ManageListsTab({
               </button>
             </div>
 
-            <form onSubmit={handleSave} className="p-4 overflow-y-auto space-y-3">
+            <form onSubmit={handleSave} className="p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4 overflow-y-auto space-y-3">
               {category === "classes" && (
                 <div>
                   <label className="block text-[12px] font-semibold text-[#475569] mb-1">
@@ -357,7 +357,7 @@ export function ManageListsTab({
                   <select
                     value={itemSemId || semesters[0]?.id || ""}
                     onChange={(e) => setItemSemId(e.target.value)}
-                    className="w-full h-10 px-2.5 text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233]"
+                    className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233]"
                   >
                     {semesters.map((s) => (
                       <option key={s.id} value={s.id}>
@@ -379,7 +379,7 @@ export function ManageListsTab({
                       setItemClassId(e.target.value);
                       setElectiveStudentIds([]);
                     }}
-                    className="w-full h-10 px-2.5 text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233]"
+                    className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233]"
                   >
                     {classes.map((c) => (
                       <option key={c.id} value={c.id}>
@@ -408,7 +408,7 @@ export function ManageListsTab({
                           ? "e.g. Operating Systems"
                           : "e.g. P6"
                   }
-                  className="w-full h-10 px-3 text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+                  className="w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
                 />
               </div>
 
@@ -424,7 +424,7 @@ export function ManageListsTab({
                     placeholder={
                       category === "subjects" ? "e.g. CS-401" : "e.g. 15:00–15:50"
                     }
-                    className="w-full h-10 px-3 text-[13.5px] tabular-mono border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+                    className="w-full h-10 px-3 text-[16px] md:text-[13.5px] tabular-mono border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
                   />
                 </div>
               )}

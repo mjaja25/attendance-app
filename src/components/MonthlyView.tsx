@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
-import { Lock, Unlock } from "lucide-react";
+import { Lock, Unlock, X } from "lucide-react";
 import {
   buildMonthlyConsolidation,
   getMonogramInitial,
@@ -52,6 +52,9 @@ export function MonthlyView() {
     "summary"
   );
   const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [lockConfirmOpen, setLockConfirmOpen] = useState(false);
+  const [lockBusy, setLockBusy] = useState(false);
 
   const semesters = useLiveQuery(
     () =>
@@ -144,19 +147,15 @@ export function MonthlyView() {
     [viewMode, subjectsForClass, activeSubjectId]
   );
 
+  const activeClass = useMemo(
+    () => classesForSem.find((c) => c.id === activeClassId) ?? null,
+    [classesForSem, activeClassId]
+  );
+
   const monthOptions = useMemo(() => {
     const sessionMonths = allSessions.map((s) => s.date.slice(0, 7));
     return buildRecentMonthOptions(currentMonth, sessionMonths);
   }, [currentMonth, allSessions]);
-
-  const classStudents = useLiveQuery(
-    async (): Promise<StudentRecord[]> =>
-      activeClassId
-        ? db.students.where("class_id").equals(activeClassId).toArray()
-        : EMPTY_STUDENTS,
-    [activeClassId],
-    EMPTY_STUDENTS
-  );
 
   const monthLockRecord = useLiveQuery(
     () =>
@@ -197,22 +196,54 @@ export function MonthlyView() {
     EMPTY_RECORDS
   );
 
+  // Retain active class students + archived + transferred students who have records in this month
+  const studentsForReport = useLiveQuery(
+    async (): Promise<StudentRecord[]> => {
+      if (!activeClassId) return EMPTY_STUDENTS;
+      const inClass = await db.students
+        .where("class_id")
+        .equals(activeClassId)
+        .toArray();
+      const inClassIds = new Set(inClass.map((s) => s.id));
+      const missingIds = Array.from(
+        new Set(
+          filteredRecords
+            .map((r) => r.student_id)
+            .filter((id) => !inClassIds.has(id))
+        )
+      );
+      if (missingIds.length === 0) return inClass;
+      const extras = (await db.students.bulkGet(missingIds)).filter(
+        (s): s is StudentRecord => Boolean(s)
+      );
+      return [...inClass, ...extras];
+    },
+    [activeClassId, filteredRecords],
+    EMPTY_STUDENTS
+  );
+
   const consolidatedRows = useMemo(
     () =>
       buildMonthlyConsolidation({
-        students: classStudents,
+        students: studentsForReport,
         classId: activeClassId,
         sessions: filteredSessions,
         records: filteredRecords,
         subject: activeSubject,
       }),
-    [classStudents, activeClassId, filteredSessions, filteredRecords, activeSubject]
+    [studentsForReport, activeClassId, filteredSessions, filteredRecords, activeSubject]
   );
 
   const shortageCount = useMemo(
     () => consolidatedRows.filter((r) => r.isShortage).length,
     [consolidatedRows]
   );
+
+  const hasVariableHeld = useMemo(() => {
+    if (consolidatedRows.length <= 1) return false;
+    const heldSet = new Set(consolidatedRows.map((r) => r.held));
+    return heldSet.size > 1;
+  }, [consolidatedRows]);
 
   const periodMap = useMemo(
     () => new Map(periods.map((p) => [p.id, p])),
@@ -225,19 +256,25 @@ export function MonthlyView() {
 
   const isLocked = Boolean(monthLockRecord?.is_locked);
 
-  const handleToggleLock = async () => {
+  const handleConfirmToggleLock = async () => {
     if (!activeClassId) return;
-    await toggleMonthLock(selectedMonth, activeClassId, settings.faculty_name);
+    setLockBusy(true);
+    try {
+      await toggleMonthLock(selectedMonth, activeClassId, settings.faculty_name);
+      setLockConfirmOpen(false);
+    } finally {
+      setLockBusy(false);
+    }
   };
 
   const handleExportMonthlyPdf = async () => {
     if (!activeClassId) return;
+    setExportError(null);
     setExporting(true);
     try {
       const semName =
         semesters.find((s) => s.id === activeSemId)?.name ?? "Semester";
-      const clsName =
-        classesForSem.find((c) => c.id === activeClassId)?.name ?? "Class";
+      const clsName = activeClass?.name ?? "Class";
 
       await generateMonthlyStatementPdf({
         month: selectedMonth,
@@ -256,6 +293,12 @@ export function MonthlyView() {
           subjectCode: subjectMap.get(s.subject_id)?.code ?? "",
         })),
       });
+    } catch (err) {
+      setExportError(
+        err instanceof Error
+          ? err.message
+          : "Could not generate Monthly A4 PDF. Please try again."
+      );
     } finally {
       setExporting(false);
     }
@@ -270,7 +313,7 @@ export function MonthlyView() {
       rightUtilityChip={
         <button
           type="button"
-          onClick={handleToggleLock}
+          onClick={() => setLockConfirmOpen(true)}
           disabled={!activeClassId}
           className="utility-chip"
           style={
@@ -278,14 +321,14 @@ export function MonthlyView() {
               ? {
                   backgroundColor: "#FDECEC",
                   borderColor: "#F5C2C2",
-                  color: "#E14C4C",
+                  color: "#C93636",
                 }
               : undefined
           }
         >
           {isLocked ? (
             <>
-              <Lock className="w-3.5 h-3.5 text-[#E14C4C]" />
+              <Lock className="w-3.5 h-3.5 text-[#C93636]" />
               <span>Month Locked</span>
             </>
           ) : (
@@ -297,31 +340,21 @@ export function MonthlyView() {
         </button>
       }
     >
-      {/* Borderless Inline Filter Strip */}
-      <InlineFilterStrip>
+      {/* Borderless Inline Filter Strip (2-row responsive below md) */}
+      <InlineFilterStrip className="monthly-filter-strip">
         <InlineSelectSlot
           label="Month"
           value={selectedMonth}
-          minWidthClass="flex-[1.05]"
+          minWidthClass="md:flex-[1.05]"
+          slotClassName="col-span-4 md:order-1"
           options={monthOptions}
           onChange={(val) => setSelectedMonth(val)}
         />
         <InlineSelectSlot
-          label="View"
-          value={viewMode}
-          minWidthClass="flex-[1.1]"
-          options={[
-            { value: "class", label: "Class-wise" },
-            { value: "subject", label: "Subject-wise" },
-          ]}
-          onChange={(val) =>
-            setViewMode(val === "subject" ? "subject" : "class")
-          }
-        />
-        <InlineSelectSlot
           label="Sem"
           value={activeSemId}
-          minWidthClass="flex-[0.8]"
+          minWidthClass="md:flex-[0.8]"
+          slotClassName="col-span-3 md:order-3"
           options={semesters.map((s) => ({ value: s.id, label: s.name }))}
           onChange={(val) => {
             setSelectedSemId(val);
@@ -332,18 +365,35 @@ export function MonthlyView() {
         <InlineSelectSlot
           label="Class"
           value={activeClassId}
-          minWidthClass="flex-[1.15]"
+          minWidthClass="md:flex-[1.15]"
+          slotClassName="col-span-5 md:order-4"
           options={classesForSem.map((c) => ({ value: c.id, label: c.name }))}
           onChange={(val) => {
             setSelectedClassId(val);
             setSelectedSubjectId("");
           }}
         />
+        <InlineSelectSlot
+          label="View"
+          value={viewMode}
+          minWidthClass="md:flex-[1.1]"
+          slotClassName={`monthly-row2-first md:order-2 ${
+            viewMode === "subject" ? "col-span-5" : "col-span-12"
+          }`}
+          options={[
+            { value: "class", label: "Class-wise" },
+            { value: "subject", label: "Subject-wise" },
+          ]}
+          onChange={(val) =>
+            setViewMode(val === "subject" ? "subject" : "class")
+          }
+        />
         {viewMode === "subject" && (
           <InlineSelectSlot
-            label="Subj"
+            label="Subject"
             value={activeSubjectId}
-            minWidthClass="flex-[1.2]"
+            minWidthClass="md:flex-[1.25]"
+            slotClassName="monthly-row2-second col-span-7 md:order-5"
             options={subjectsForClass.map((s) => ({
               value: s.id,
               label: s.name,
@@ -355,7 +405,7 @@ export function MonthlyView() {
 
       {/* Lock Audit Banner & Subject Sub-View Toggle */}
       {isLocked && monthLockRecord && (
-        <div className="px-4 py-1.5 bg-[#FDECEC] hairline-b flex items-center justify-between text-[11.5px] text-[#E14C4C] font-medium">
+        <div className="px-4 py-1.5 bg-[#FDECEC] hairline-b flex items-center justify-between text-[11.5px] text-[#C93636] font-medium">
           <span>
             Locked by <strong>{monthLockRecord.locked_by}</strong> •{" "}
             {formatTimeStampShort(monthLockRecord.locked_at)}
@@ -375,7 +425,7 @@ export function MonthlyView() {
           {shortageCount > 0 && (
             <>
               <span className="text-[#CBD5E1] mx-1.5">•</span>
-              <span className="text-[#E14C4C] font-semibold">
+              <span className="text-[#C93636] font-semibold">
                 {shortageCount} below 75%
               </span>
             </>
@@ -383,7 +433,7 @@ export function MonthlyView() {
         </div>
 
         {viewMode === "subject" && (
-          <div className="inline-flex border border-[#E5E9F0] rounded-[4px] overflow-hidden">
+          <div className="inline-flex border border-[#E5E9F0] rounded-[4px] overflow-hidden shrink-0">
             <button
               type="button"
               onClick={() => setSubjectDisplayMode("summary")}
@@ -410,6 +460,23 @@ export function MonthlyView() {
         )}
       </div>
 
+      {exportError && (
+        <div
+          role="alert"
+          className="px-4 py-2 bg-[#FDECEC] text-[#C93636] hairline-b flex items-center justify-between gap-2 text-[12.5px] font-medium"
+        >
+          <span>{exportError}</span>
+          <button
+            type="button"
+            onClick={() => setExportError(null)}
+            aria-label="Dismiss error"
+            className="text-[#C93636] cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Consolidation Table or Subject Date Matrix */}
       <div className="flex-1 bg-white">
         {!ready ? (
@@ -430,7 +497,7 @@ export function MonthlyView() {
             <table className="w-full border-collapse text-left">
               <thead>
                 <tr className="hairline-b bg-[#F6F8FB]">
-                  <th className="sticky left-0 z-10 bg-[#F6F8FB] px-3 py-2 text-[11px] font-bold uppercase tracking-[0.04em] text-[#475569] border-r border-[#E5E9F0] min-w-[140px]">
+                  <th className="sticky left-0 z-10 bg-[#F6F8FB] px-3 py-2 text-[11px] font-bold uppercase tracking-[0.04em] text-[#475569] border-r border-[#E5E9F0] min-w-[136px]">
                     Student
                   </th>
                   {filteredSessions.map((sess) => (
@@ -439,71 +506,111 @@ export function MonthlyView() {
                       className="px-2 py-1.5 text-center text-[10.5px] font-semibold text-[#475569] tabular-mono border-r border-[#E5E9F0] whitespace-nowrap"
                     >
                       <div>{formatShortDate(sess.date)}</div>
-                      <div className="text-[#94A3B8]">
+                      <div className="text-[#64748B]">
                         {periodMap.get(sess.period_id)?.name ?? "P"}
                       </div>
                     </th>
                   ))}
+                  <th className="px-2.5 py-2 text-right text-[11px] font-bold uppercase text-[#475569] tabular-mono border-r border-[#E5E9F0] whitespace-nowrap">
+                    Held
+                  </th>
+                  <th className="px-2.5 py-2 text-right text-[11px] font-bold uppercase text-[#475569] tabular-mono border-r border-[#E5E9F0] whitespace-nowrap">
+                    P
+                  </th>
+                  <th className="px-2.5 py-2 text-right text-[11px] font-bold uppercase text-[#475569] tabular-mono border-r border-[#E5E9F0] whitespace-nowrap">
+                    L
+                  </th>
+                  <th className="px-2.5 py-2 text-right text-[11px] font-bold uppercase text-[#475569] tabular-mono border-r border-[#E5E9F0] whitespace-nowrap">
+                    A
+                  </th>
                   <th className="px-3 py-2 text-right text-[11px] font-bold uppercase text-[#475569] tabular-mono whitespace-nowrap">
                     %
                   </th>
                 </tr>
               </thead>
               <tbody>
-                {consolidatedRows.map((row) => (
-                  <tr key={row.student.id} className="hairline-b register-row">
-                    <td className="sticky left-0 z-10 bg-white px-3 py-2 border-r border-[#E5E9F0]">
-                      <div className="text-[13px] font-semibold text-[#1A2233] truncate max-w-[145px]">
-                        {row.student.name}
-                      </div>
-                      <div className="text-[11px] text-[#64748B] tabular-mono">
-                        {row.student.roll_no}
-                      </div>
-                    </td>
-                    {filteredSessions.map((sess) => {
-                      const st = row.bySessionId[sess.id];
-                      const color =
-                        st === "P"
-                          ? "#3CB381"
-                          : st === "A"
-                            ? "#E14C4C"
-                            : st === "L"
-                              ? "#E89830"
-                              : "#94A3B8";
-                      return (
-                        <td
-                          key={sess.id}
-                          className="px-2 py-2 text-center text-[12px] font-bold tabular-mono border-r border-[#E5E9F0]"
-                          style={{ color }}
-                        >
-                          {st ?? "—"}
-                        </td>
-                      );
-                    })}
-                    <td
-                      className="px-3 py-2 text-right text-[12.5px] font-bold tabular-mono whitespace-nowrap"
-                      style={{
-                        color:
-                          row.held === 0
-                            ? "#64748B"
-                            : row.isShortage
-                              ? "#E14C4C"
-                              : "#3CB381",
-                      }}
+                {consolidatedRows.map((row) => {
+                  const rowBg = row.isShortage ? "bg-[#FDECEC]" : "bg-white";
+                  return (
+                    <tr
+                      key={row.student.id}
+                      className={`hairline-b register-row ${rowBg}`}
                     >
-                      {row.held === 0 ? "0.0%" : `${row.percentage.toFixed(1)}%`}
-                    </td>
-                  </tr>
-                ))}
+                      <td
+                        className={`sticky left-0 z-10 px-3 py-2 border-r border-[#E5E9F0] ${rowBg}`}
+                      >
+                        <div className="text-[13px] font-semibold text-[#1A2233] truncate max-w-[140px]">
+                          {row.student.name}
+                        </div>
+                        <div className="text-[11px] text-[#64748B] tabular-mono">
+                          {row.student.roll_no}
+                        </div>
+                      </td>
+                      {filteredSessions.map((sess) => {
+                        const st = row.bySessionId[sess.id];
+                        const color =
+                          st === "P"
+                            ? "#1E7E57"
+                            : st === "A"
+                              ? "#C93636"
+                              : st === "L"
+                                ? "#B45309"
+                                : "#94A3B8";
+                        return (
+                          <td
+                            key={sess.id}
+                            className="px-2 py-2 text-center text-[12px] font-bold tabular-mono border-r border-[#E5E9F0]"
+                            style={{ color }}
+                          >
+                            {st ?? "—"}
+                          </td>
+                        );
+                      })}
+                      <td className="px-2.5 py-2 text-right text-[12px] font-medium text-[#475569] tabular-mono border-r border-[#E5E9F0] whitespace-nowrap">
+                        {row.held}
+                      </td>
+                      <td className="px-2.5 py-2 text-right text-[12px] font-semibold text-[#1A2233] tabular-mono border-r border-[#E5E9F0] whitespace-nowrap">
+                        {row.present}
+                      </td>
+                      <td
+                        className={`px-2.5 py-2 text-right text-[12px] font-semibold tabular-mono border-r border-[#E5E9F0] whitespace-nowrap ${
+                          row.leave > 0 ? "text-[#B45309]" : "text-[#CBD5E1]"
+                        }`}
+                      >
+                        {row.leave}
+                      </td>
+                      <td
+                        className={`px-2.5 py-2 text-right text-[12px] font-semibold tabular-mono border-r border-[#E5E9F0] whitespace-nowrap ${
+                          row.absent > 0 ? "text-[#C93636]" : "text-[#CBD5E1]"
+                        }`}
+                      >
+                        {row.absent}
+                      </td>
+                      <td
+                        className="px-3 py-2 text-right text-[12.5px] font-bold tabular-mono whitespace-nowrap"
+                        style={{
+                          color:
+                            row.held === 0
+                              ? "#64748B"
+                              : row.isShortage
+                                ? "#C93636"
+                                : "#1E7E57",
+                        }}
+                      >
+                        {row.held === 0 ? "0.0%" : `${row.percentage.toFixed(1)}%`}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         ) : (
           <div>
             {/* Compact Tabular Header Row */}
-            <div className="px-4 py-2 hairline-b flex items-center justify-between gap-2 text-[11px] font-bold uppercase tracking-[0.04em] text-[#475569]">
+            <div className="px-3 sm:px-4 py-2 hairline-b flex items-center justify-between gap-1.5 text-[11px] font-bold uppercase tracking-[0.04em] text-[#475569]">
               <span>STUDENT</span>
-              <div className="grid grid-cols-[34px_26px_26px_26px_50px] sm:grid-cols-[44px_34px_34px_34px_56px] text-right tabular-mono shrink-0">
+              <div className="grid grid-cols-[36px_28px_28px_28px_56px] sm:grid-cols-[44px_34px_34px_34px_60px] gap-x-1 text-right tabular-mono shrink-0">
                 <span>HELD</span>
                 <span>P</span>
                 <span>L</span>
@@ -514,20 +621,22 @@ export function MonthlyView() {
 
             {/* Consolidation Rows */}
             {consolidatedRows.map((row) => {
-              const avatarColor = row.isShortage ? "#E14C4C" : "#103778";
+              const avatarColor = row.isShortage ? "#C93636" : "#103778";
               const pctColor =
                 row.held === 0
                   ? "#64748B"
                   : row.isShortage
-                    ? "#E14C4C"
-                    : "#3CB381";
+                    ? "#C93636"
+                    : "#1E7E57";
 
               return (
                 <div
                   key={row.student.id}
-                  className="register-row px-4 py-3 hairline-b flex items-center justify-between gap-2"
+                  className={`register-row px-3 sm:px-4 py-3 hairline-b flex items-center justify-between gap-1.5 ${
+                    row.isShortage ? "bg-[#FDECEC]" : "bg-white"
+                  }`}
                 >
-                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                  <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1">
                     <div
                       className="monogram-avatar"
                       style={{ backgroundColor: avatarColor }}
@@ -537,7 +646,7 @@ export function MonthlyView() {
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
-                        <span className="text-[14px] sm:text-[14.5px] font-semibold text-[#1A2233] leading-[1.3] truncate">
+                        <span className="text-[13.5px] sm:text-[14.5px] font-semibold text-[#1A2233] leading-[1.3] truncate">
                           {row.student.name}
                         </span>
                         {row.student.is_archived && (
@@ -546,17 +655,29 @@ export function MonthlyView() {
                           </span>
                         )}
                       </div>
-                      <div className="text-[12px] text-[#64748B] tabular-mono mt-0.5">
+                      <div className="text-[12px] text-[#64748B] tabular-mono mt-0.5 truncate">
                         {row.student.roll_no}
                       </div>
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-[34px_26px_26px_26px_50px] sm:grid-cols-[44px_34px_34px_34px_56px] items-center text-right tabular-mono text-[12.5px] sm:text-[13px] shrink-0">
+                  <div className="grid grid-cols-[36px_28px_28px_28px_56px] sm:grid-cols-[44px_34px_34px_34px_60px] gap-x-1 items-center text-right tabular-mono text-[12px] sm:text-[13px] shrink-0">
                     <span className="text-[#475569] font-medium">{row.held}</span>
                     <span className="text-[#1A2233] font-semibold">{row.present}</span>
-                    <span className="text-[#E89830] font-semibold">{row.leave}</span>
-                    <span className="text-[#E14C4C] font-semibold">{row.absent}</span>
+                    <span
+                      className={`font-semibold ${
+                        row.leave > 0 ? "text-[#B45309]" : "text-[#CBD5E1]"
+                      }`}
+                    >
+                      {row.leave}
+                    </span>
+                    <span
+                      className={`font-semibold ${
+                        row.absent > 0 ? "text-[#C93636]" : "text-[#CBD5E1]"
+                      }`}
+                    >
+                      {row.absent}
+                    </span>
                     <span className="font-bold" style={{ color: pctColor }}>
                       {row.held === 0 ? "0.0%" : `${row.percentage.toFixed(1)}%`}
                     </span>
@@ -567,9 +688,16 @@ export function MonthlyView() {
           </div>
         )}
 
-        {/* Footnote */}
-        <div className="px-4 py-3 text-[12px] text-[#94A3B8] italic">
-          Note: Leave (L) is counted as Present in % calculation.
+        {/* Footnotes */}
+        <div className="px-4 py-3 text-[12px] text-[#64748B] space-y-1">
+          {hasVariableHeld && (
+            <p className="font-medium text-[#475569]">
+              Note: Held varies by elective enrollment across students.
+            </p>
+          )}
+          <p className="text-[#94A3B8] italic">
+            Note: Leave (L) is counted as Present in % calculation.
+          </p>
         </div>
       </div>
 
@@ -584,6 +712,78 @@ export function MonthlyView() {
           {exporting ? "Generating A4 Landscape PDF..." : "EXPORT MONTHLY A4 PDF"}
         </button>
       </div>
+
+      {/* Month Lock / Unlock Confirmation Modal */}
+      {lockConfirmOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#1A2233]/35 p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="lock-confirm-title"
+          onClick={() => setLockConfirmOpen(false)}
+        >
+          <div
+            className="modal-panel w-full sm:max-w-[400px] p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2
+              id="lock-confirm-title"
+              className="text-[15px] font-bold text-[#1A2233]"
+            >
+              {isLocked ? "Unlock Month Register?" : "Lock & Finalize Month?"}
+            </h2>
+            <p className="text-[12.5px] text-[#475569] mt-1.5 leading-[1.45]">
+              {isLocked ? (
+                <>
+                  Unlocking{" "}
+                  <strong className="text-[#1A2233]">
+                    {formatFullMonthLabel(selectedMonth)} ({activeClass?.name})
+                  </strong>{" "}
+                  will re-enable Roll Call edits for this class and month.
+                </>
+              ) : (
+                <>
+                  Locking{" "}
+                  <strong className="text-[#1A2233]">
+                    {formatFullMonthLabel(selectedMonth)} ({activeClass?.name})
+                  </strong>{" "}
+                  freezes all Roll Call edits for this class under{" "}
+                  <strong className="text-[#1A2233]">
+                    {settings.faculty_name}
+                  </strong>
+                  .
+                </>
+              )}
+            </p>
+            <div className="pt-4 flex gap-2">
+              <button
+                type="button"
+                disabled={lockBusy}
+                onClick={() => setLockConfirmOpen(false)}
+                className="flex-1 h-10 rounded-[4px] border border-[#CBD5E1] bg-white text-[13px] font-semibold text-[#475569] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={lockBusy}
+                onClick={handleConfirmToggleLock}
+                className={`flex-1 h-10 rounded-[4px] text-[13px] font-bold text-white cursor-pointer ${
+                  isLocked
+                    ? "bg-[#103778] hover:bg-[#0B2859]"
+                    : "bg-[#C93636] hover:bg-[#A62626]"
+                }`}
+              >
+                {lockBusy
+                  ? "Updating..."
+                  : isLocked
+                    ? "Unlock Month"
+                    : "Confirm Lock"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </AppShell>
   );
 }

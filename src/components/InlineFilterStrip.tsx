@@ -18,6 +18,7 @@ export interface InlineSelectSlotProps {
   disabled?: boolean;
   displayValue?: string;
   minWidthClass?: string;
+  slotClassName?: string;
   name?: string;
 }
 
@@ -30,6 +31,7 @@ export function InlineSelectSlot({
   disabled = false,
   displayValue,
   minWidthClass = "flex-1",
+  slotClassName = "",
   name,
 }: InlineSelectSlotProps) {
   const autoId = useId();
@@ -38,7 +40,7 @@ export function InlineSelectSlot({
   const shownLabel = displayValue ?? selectedOption?.label ?? "—";
 
   return (
-    <div className={`inline-filter-slot ${minWidthClass}`}>
+    <div className={`inline-filter-slot ${minWidthClass} ${slotClassName}`}>
       <label htmlFor={autoId} className="inline-filter-label">
         {label}
       </label>
@@ -57,7 +59,7 @@ export function InlineSelectSlot({
           value={value}
           disabled={disabled || options.length === 0}
           onChange={(e) => onChange(e.target.value)}
-          className="absolute inset-0 w-full h-full opacity-0 cursor-pointer disabled:cursor-not-allowed"
+          className="absolute inset-0 w-full h-full opacity-0 text-[16px] cursor-pointer disabled:cursor-not-allowed"
         >
           {options.length === 0 ? (
             <option value="">None</option>
@@ -74,6 +76,12 @@ export function InlineSelectSlot({
   );
 }
 
-export function InlineFilterStrip({ children }: { children: ReactNode }) {
-  return <div className="inline-filter-strip">{children}</div>;
+export function InlineFilterStrip({
+  children,
+  className = "inline-filter-strip",
+}: {
+  children: ReactNode;
+  className?: string;
+}) {
+  return <div className={className}>{children}</div>;
 }

@@ -35,8 +35,73 @@ as $$
   );
 $$;
 
+create or replace function private.is_admin_faculty()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+    from public.faculty_profiles fp
+    where fp.id = (select auth.uid())
+      and fp.is_active = true
+      and fp.role = 'admin'
+  );
+$$;
+
+create or replace function private.unchanged_faculty_privileges(
+  target_id uuid,
+  new_role text,
+  new_is_active boolean
+)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+    from public.faculty_profiles fp
+    where fp.id = target_id
+      and fp.id = (select auth.uid())
+      and fp.role = new_role
+      and fp.is_active = new_is_active
+  );
+$$;
+
 revoke execute on function private.is_active_faculty() from public, anon;
 grant execute on function private.is_active_faculty() to authenticated;
+
+revoke execute on function private.is_admin_faculty() from public, anon;
+grant execute on function private.is_admin_faculty() to authenticated;
+
+revoke execute on function private.unchanged_faculty_privileges(uuid, text, boolean) from public, anon;
+grant execute on function private.unchanged_faculty_privileges(uuid, text, boolean) to authenticated;
+
+create or replace function private.guard_faculty_profile_privileges()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if (select auth.uid()) is not null and not (select private.is_admin_faculty()) then
+    if new.role is distinct from old.role or new.is_active is distinct from old.is_active then
+      raise exception 'Only administrators can modify faculty role or active status.';
+    end if;
+  end if;
+  new.updated_at := now();
+  return new;
+end;
+$$;
+
+drop trigger if exists guard_faculty_profile_privileges on public.faculty_profiles;
+create trigger guard_faculty_profile_privileges
+  before update on public.faculty_profiles
+  for each row execute function private.guard_faculty_profile_privileges();
 
 drop policy if exists "faculty_profiles_select" on public.faculty_profiles;
 create policy "faculty_profiles_select"
@@ -50,15 +115,22 @@ create policy "faculty_profiles_insert_self"
   on public.faculty_profiles
   for insert
   to authenticated
-  with check ((select auth.uid()) = id);
+  with check (
+    (select auth.uid()) = id
+    and role = 'faculty'
+    and is_active = true
+  );
 
 drop policy if exists "faculty_profiles_update_self" on public.faculty_profiles;
 create policy "faculty_profiles_update_self"
   on public.faculty_profiles
   for update
   to authenticated
-  using ((select auth.uid()) = id)
-  with check ((select auth.uid()) = id);
+  using ((select auth.uid()) = id and is_active = true)
+  with check (
+    (select auth.uid()) = id
+    and (select private.unchanged_faculty_privileges(id, role, is_active))
+  );
 
 create or replace function private.handle_new_faculty_user()
 returns trigger
@@ -67,14 +139,16 @@ security definer
 set search_path = ''
 as $$
 begin
-  insert into public.faculty_profiles (id, email, display_name)
+  insert into public.faculty_profiles (id, email, display_name, role, is_active)
   values (
     new.id,
     coalesce(new.email, ''),
     coalesce(
       nullif(trim(new.raw_user_meta_data ->> 'display_name'), ''),
       split_part(coalesce(new.email, 'Faculty'), '@', 1)
-    )
+    ),
+    'faculty',
+    true
   )
   on conflict (id) do nothing;
   return new;
@@ -87,16 +161,30 @@ create trigger on_auth_user_created_faculty
   for each row execute function private.handle_new_faculty_user();
 
 -- Backfill any pre-existing auth users
-insert into public.faculty_profiles (id, email, display_name)
+insert into public.faculty_profiles (id, email, display_name, role, is_active)
 select
   u.id,
   coalesce(u.email, ''),
   coalesce(
     nullif(trim(u.raw_user_meta_data ->> 'display_name'), ''),
     split_part(coalesce(u.email, 'Faculty'), '@', 1)
-  )
+  ),
+  'faculty',
+  true
 from auth.users u
 on conflict (id) do nothing;
+
+-- Server-authoritative timestamp trigger for clock-skew-safe incremental sync
+create or replace function private.set_server_updated_at()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  new.server_updated_at := clock_timestamp();
+  return new;
+end;
+$$;
 
 -- 2. Domain Tables (mirrored in IndexedDB; sync_queue remains local-only)
 create table if not exists public.semesters (
@@ -106,6 +194,7 @@ create table if not exists public.semesters (
   is_archived boolean not null default false,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
+  server_updated_at timestamptz not null default now(),
   updated_by text not null default 'Faculty'
 );
 
@@ -117,6 +206,7 @@ create table if not exists public.classes (
   is_archived boolean not null default false,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
+  server_updated_at timestamptz not null default now(),
   updated_by text not null default 'Faculty'
 );
 
@@ -132,6 +222,7 @@ create table if not exists public.subjects (
   is_archived boolean not null default false,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
+  server_updated_at timestamptz not null default now(),
   updated_by text not null default 'Faculty'
 );
 
@@ -143,6 +234,7 @@ create table if not exists public.periods (
   is_archived boolean not null default false,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
+  server_updated_at timestamptz not null default now(),
   updated_by text not null default 'Faculty'
 );
 
@@ -154,6 +246,7 @@ create table if not exists public.students (
   is_archived boolean not null default false,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
+  server_updated_at timestamptz not null default now(),
   updated_by text not null default 'Faculty'
 );
 
@@ -172,6 +265,7 @@ create table if not exists public.attendance_sessions (
   is_archived boolean not null default false,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
+  server_updated_at timestamptz not null default now(),
   updated_by text not null default 'Faculty'
 );
 
@@ -186,6 +280,7 @@ create table if not exists public.attendance_records (
   status text not null check (status in ('P', 'A', 'L')),
   note text,
   updated_at timestamptz not null default now(),
+  server_updated_at timestamptz not null default now(),
   updated_by text not null default 'Faculty',
   unique (session_id, student_id)
 );
@@ -197,7 +292,8 @@ create table if not exists public.locked_months (
   is_locked boolean not null default false,
   locked_by text not null default 'Faculty',
   locked_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
+  updated_at timestamptz not null default now(),
+  server_updated_at timestamptz not null default now()
 );
 
 -- Foreign key, query & incremental delta-sync indexes
@@ -222,7 +318,7 @@ create index if not exists idx_sessions_updated on public.attendance_sessions (u
 create index if not exists idx_records_updated on public.attendance_records (updated_at);
 create index if not exists idx_locked_months_updated on public.locked_months (updated_at);
 
--- Strict Row Level Security: only authenticated active faculty can read or write
+-- Strict Row Level Security + server_updated_at triggers/indexes across all 8 synced tables
 do $$
 declare
   tbl text;
@@ -231,6 +327,13 @@ begin
     'semesters', 'classes', 'subjects', 'periods',
     'students', 'attendance_sessions', 'attendance_records', 'locked_months'
   ] loop
+    execute format('alter table public.%I add column if not exists server_updated_at timestamptz not null default now();', tbl);
+    execute format('create index if not exists idx_%I_server_updated_at on public.%I (server_updated_at);', tbl, tbl);
+    execute format('drop trigger if exists set_server_updated_at on public.%I;', tbl);
+    execute format(
+      'create trigger set_server_updated_at before insert or update on public.%I for each row execute function private.set_server_updated_at();',
+      tbl, tbl
+    );
     execute format('alter table public.%I enable row level security;', tbl);
     execute format('revoke all on public.%I from public, anon;', tbl);
     execute format('grant select, insert, update, delete on public.%I to authenticated;', tbl);

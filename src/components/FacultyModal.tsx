@@ -146,7 +146,7 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
       onClick={onClose}
     >
       <div
-        className="modal-panel w-full sm:max-w-[420px] max-h-[90dvh] overflow-y-auto p-4"
+        className="modal-panel w-full sm:max-w-[420px] max-h-[90dvh] overflow-y-auto p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between pb-3 hairline-b">
@@ -245,7 +245,7 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
                     value={displayName}
                     onChange={(e) => setDisplayName(e.target.value)}
                     placeholder="Full Name (e.g. Prof. R. Das)"
-                    className="w-full h-9 px-2.5 text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+                    className="w-full h-10 px-2.5 text-[16px] md:text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
                   />
                 )}
 
@@ -257,7 +257,7 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="Faculty email address"
-                  className="w-full h-9 px-2.5 text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+                  className="w-full h-10 px-2.5 text-[16px] md:text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
                 />
                 <input
                   id="faculty-auth-password"
@@ -268,7 +268,7 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Password (6+ chars)"
-                  className="w-full h-9 px-2.5 text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+                  className="w-full h-10 px-2.5 text-[16px] md:text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
                 />
 
                 <button
@@ -343,11 +343,11 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
               value={customFaculty}
               onChange={(e) => setCustomFaculty(e.target.value)}
               placeholder="Switch local stamp name..."
-              className="flex-1 h-9 px-2.5 text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
+              className="flex-1 h-10 px-2.5 text-[16px] md:text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
             />
             <button
               type="submit"
-              className="h-9 px-3 rounded-[4px] border border-[#CBD5E1] bg-[#F6F8FB] hover:bg-[#F8FAFC] text-[#1A2233] text-[12px] font-semibold cursor-pointer"
+              className="h-10 px-3 rounded-[4px] border border-[#CBD5E1] bg-[#F6F8FB] hover:bg-[#F8FAFC] text-[#1A2233] text-[12px] font-semibold cursor-pointer"
             >
               Set
             </button>

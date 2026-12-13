@@ -33,9 +33,9 @@ export function SyncStatusChip({
     isCloudConfigured && (needsSignIn || pendingCount > 0 || !isOnline);
 
   const dotColor = needsSignIn
-    ? "#E89830"
+    ? "#C27803"
     : isPendingCloud
-      ? "#E89830"
+      ? "#C27803"
       : "#3CB381";
 
   const label = syncing

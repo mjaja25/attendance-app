@@ -151,6 +151,49 @@ export function getMonogramInitial(name: string): string {
   return trimmed.charAt(0).toUpperCase();
 }
 
+export function buildBaselineStatusMap(
+  students: readonly Pick<StudentRecord, "id">[],
+  existingRecords: readonly Pick<AttendanceRecord, "student_id" | "status">[]
+): Record<string, AttendanceStatus> {
+  const recordMap = new Map(existingRecords.map((r) => [r.student_id, r.status]));
+  const result: Record<string, AttendanceStatus> = {};
+  for (const s of students) {
+    result[s.id] = recordMap.get(s.id) ?? "P";
+  }
+  return result;
+}
+
+export function mergeNewStudentsIntoStatusMap(
+  prevMap: Readonly<Record<string, AttendanceStatus>>,
+  students: readonly Pick<StudentRecord, "id">[],
+  existingRecords: readonly Pick<AttendanceRecord, "student_id" | "status">[] = []
+): Record<string, AttendanceStatus> {
+  const recordMap = new Map(existingRecords.map((r) => [r.student_id, r.status]));
+  const next: Record<string, AttendanceStatus> = { ...prevMap };
+  for (const s of students) {
+    if (!(s.id in next)) {
+      next[s.id] = recordMap.get(s.id) ?? "P";
+    }
+  }
+  return next;
+}
+
+export function hasUnsavedRegisterChanges(params: {
+  students: readonly Pick<StudentRecord, "id">[];
+  statusMap: Readonly<Record<string, AttendanceStatus>>;
+  existingRecords: readonly Pick<AttendanceRecord, "student_id" | "status">[];
+}): boolean {
+  const { students, statusMap, existingRecords } = params;
+  if (students.length === 0) return false;
+  const baseline = buildBaselineStatusMap(students, existingRecords);
+  for (const s of students) {
+    const curr = statusMap[s.id] ?? "P";
+    const base = baseline[s.id] ?? "P";
+    if (curr !== base) return true;
+  }
+  return false;
+}
+
 /**
  * Resolves students to show in Daily Roll Call:
  * - Filters active students in the selected class.
@@ -265,6 +308,8 @@ export function buildDailyAbsenteesReport(params: {
         classLabel: string;
         groupKey: string;
         groupTitle: string;
+        sectionKey: string;
+        sectionOrder: number;
       }
     >();
 
@@ -280,16 +325,22 @@ export function buildDailyAbsenteesReport(params: {
       const period = periodById.get(session.period_id);
 
       const classLabel = cls?.name ?? "Unknown Class";
+      const classOrder = cls?.sort_order ?? 999;
       const periodLabel = period?.name ?? "P?";
       const periodOrder = period?.sort_order ?? 999;
       const subjectLabel = subj?.name ?? "Unknown Subject";
 
       const groupKey =
-        mode === "class" ? `${session.class_id}__${student.id}` : `${session.class_id}__${student.id}`;
+        mode === "class"
+          ? `${session.class_id}__${student.id}`
+          : `${session.period_id}__${session.class_id}__${student.id}`;
       const groupTitle =
         mode === "class"
           ? classLabel
           : `${periodLabel}${period?.time_label ? ` (${period.time_label})` : ""}`;
+      const sectionKey =
+        mode === "class" ? session.class_id : session.period_id;
+      const sectionOrder = mode === "class" ? classOrder : periodOrder;
 
       let entry = grouped.get(groupKey);
       if (!entry) {
@@ -300,6 +351,8 @@ export function buildDailyAbsenteesReport(params: {
           classLabel,
           groupKey,
           groupTitle,
+          sectionKey,
+          sectionOrder,
         };
         grouped.set(groupKey, entry);
       }
@@ -320,12 +373,18 @@ export function buildDailyAbsenteesReport(params: {
         classLabel: entry.classLabel,
         groupKey: entry.groupKey,
         groupTitle: entry.groupTitle,
+        sectionKey: entry.sectionKey,
+        sectionOrder: entry.sectionOrder,
       };
     });
 
     return items.sort((a, b) => {
+      const secCmp = (a.sectionOrder ?? 999) - (b.sectionOrder ?? 999);
+      if (secCmp !== 0) return secCmp;
+      const titleCmp = a.groupTitle.localeCompare(b.groupTitle);
+      if (titleCmp !== 0) return titleCmp;
       const clsCmp = a.classLabel.localeCompare(b.classLabel);
-      if (mode === "period" && clsCmp !== 0) return clsCmp;
+      if (clsCmp !== 0) return clsCmp;
       return compareRollNumbers(a.student.roll_no, b.student.roll_no);
     });
   };

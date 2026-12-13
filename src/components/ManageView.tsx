@@ -193,7 +193,7 @@ export function ManageView() {
           role="status"
           className={`px-4 py-2 hairline-b flex items-center justify-between gap-2 text-[12.5px] font-medium ${
             feedback.isError
-              ? "bg-[#FDECEC] text-[#E14C4C]"
+              ? "bg-[#FDECEC] text-[#C93636]"
               : "bg-[#ECF8F2] text-[#1A2233]"
           }`}
         >

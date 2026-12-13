@@ -1,5 +1,5 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
-import { applyRemoteSyncSnapshot, db } from "./db";
+import { applyRemoteSyncSnapshot, CollegeAttendanceDB, db } from "./db";
 import { getInstitutionSettings, updateInstitutionSettings } from "./settings";
 import type {
   AttendanceRecord,
@@ -163,14 +163,13 @@ async function ensureAndLoadFacultyProfile(
   }
 
   // Ensure profile exists for newly invited/created user
-  await client.from("faculty_profiles").upsert(
-    {
-      id: userId,
-      email,
-      display_name: fallbackDisplayName,
-    },
-    { onConflict: "id" }
-  );
+  await client.from("faculty_profiles").insert({
+    id: userId,
+    email,
+    display_name: fallbackDisplayName,
+    role: "faculty",
+    is_active: true,
+  });
   return { displayName: fallbackDisplayName, role: "faculty" };
 }
 
@@ -317,11 +316,27 @@ export function sortAndDedupeSyncQueue(items: SyncQueueItem[]): {
   };
 }
 
-async function pushPendingQueue(client: SupabaseClient): Promise<{
+const PUSH_BATCH_SIZE = 200;
+const PULL_PAGE_SIZE = 1000;
+
+function sanitizeSyncPayload(payload: Record<string, unknown>): Record<string, unknown> {
+  if (!("server_updated_at" in payload)) return payload;
+  const copy = { ...payload };
+  delete copy.server_updated_at;
+  return copy;
+}
+
+export async function pushPendingQueue(
+  client: SupabaseClient,
+  database: CollegeAttendanceDB = db
+): Promise<{
   pushedCount: number;
   failedCount: number;
 }> {
-  const pendingItems = await db.sync_queue
+  // Always clean up any legacy "synced" items so sync_queue never bloats
+  await database.sync_queue.where("status").equals("synced").delete();
+
+  const pendingItems = await database.sync_queue
     .where("status")
     .anyOf(["pending", "error"])
     .toArray();
@@ -331,24 +346,15 @@ async function pushPendingQueue(client: SupabaseClient): Promise<{
   }
 
   const { toPush, supersededIds } = sortAndDedupeSyncQueue(pendingItems);
-  const nowIso = new Date().toISOString();
 
   if (supersededIds.length > 0) {
-    await Promise.all(
-      supersededIds.map((id) =>
-        db.sync_queue.update(id, {
-          status: "synced",
-          synced_at: nowIso,
-          error_message: undefined,
-        })
-      )
-    );
+    await database.sync_queue.bulkDelete(supersededIds);
   }
 
   let pushedCount = 0;
   let failedCount = 0;
 
-  for (const item of toPush) {
+  const pushSingleItem = async (item: SyncQueueItem) => {
     try {
       if (item.operation === "delete") {
         const { error } = await client
@@ -359,72 +365,173 @@ async function pushPendingQueue(client: SupabaseClient): Promise<{
       } else {
         const { error } = await client
           .from(item.table_name)
-          .upsert(item.payload, { onConflict: "id" });
+          .upsert(sanitizeSyncPayload(item.payload), { onConflict: "id" });
         if (error) throw error;
       }
 
-      await db.sync_queue.update(item.id, {
-        status: "synced",
-        synced_at: new Date().toISOString(),
-        error_message: undefined,
-      });
+      await database.sync_queue.delete(item.id);
       pushedCount++;
     } catch (err) {
       failedCount++;
-      await db.sync_queue.update(item.id, {
+      const message =
+        err instanceof Error
+          ? err.message
+          : typeof err === "object" && err !== null && "message" in err
+            ? String((err as { message: unknown }).message)
+            : "Sync failed";
+      await database.sync_queue.update(item.id, {
         status: "error",
-        error_message: err instanceof Error ? err.message : "Sync failed",
+        error_message: message,
       });
+    }
+  };
+
+  for (const tableName of SYNC_TABLES) {
+    const tableItems = toPush.filter((item) => item.table_name === tableName);
+    if (tableItems.length === 0) continue;
+
+    const upserts = tableItems.filter((item) => item.operation === "upsert");
+    const deletes = tableItems.filter((item) => item.operation === "delete");
+
+    for (let i = 0; i < upserts.length; i += PUSH_BATCH_SIZE) {
+      const chunk = upserts.slice(i, i + PUSH_BATCH_SIZE);
+      const { error } = await client
+        .from(tableName)
+        .upsert(
+          chunk.map((item) => sanitizeSyncPayload(item.payload)),
+          { onConflict: "id" }
+        );
+
+      if (!error) {
+        await database.sync_queue.bulkDelete(chunk.map((item) => item.id));
+        pushedCount += chunk.length;
+      } else {
+        for (const item of chunk) {
+          await pushSingleItem(item);
+        }
+      }
+    }
+
+    for (let i = 0; i < deletes.length; i += PUSH_BATCH_SIZE) {
+      const chunk = deletes.slice(i, i + PUSH_BATCH_SIZE);
+      const { error } = await client
+        .from(tableName)
+        .delete()
+        .in(
+          "id",
+          chunk.map((item) => item.record_id)
+        );
+
+      if (!error) {
+        await database.sync_queue.bulkDelete(chunk.map((item) => item.id));
+        pushedCount += chunk.length;
+      } else {
+        for (const item of chunk) {
+          await pushSingleItem(item);
+        }
+      }
     }
   }
 
   return { pushedCount, failedCount };
 }
 
-function buildSkewSafeSinceIso(lastPulledAt: string | undefined): string | null {
+function parseValidIsoWatermark(lastPulledAt: string | undefined): string | null {
   if (!lastPulledAt) return null;
-  const ms = Date.parse(lastPulledAt);
+  const trimmed = lastPulledAt.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
   if (Number.isNaN(ms)) return null;
-  return new Date(Math.max(0, ms - 5000)).toISOString();
+  return trimmed;
 }
 
-async function pullFromSupabase(client: SupabaseClient): Promise<number> {
-  const settings = getInstitutionSettings();
-  const sinceIso = buildSkewSafeSinceIso(settings.last_pulled_at);
-  const pullStartedAt = new Date().toISOString();
+function isNewerIsoTimestamp(candidate: string, currentMax: string | null): boolean {
+  if (!currentMax) return true;
+  const candMs = Date.parse(candidate);
+  const currMs = Date.parse(currentMax);
+  if (!Number.isNaN(candMs) && !Number.isNaN(currMs)) {
+    if (candMs !== currMs) return candMs > currMs;
+  }
+  return candidate > currentMax;
+}
+
+export async function pullFromSupabase(
+  client: SupabaseClient,
+  options?: {
+    database?: CollegeAttendanceDB;
+    lastPulledAt?: string;
+    onAdvanceWatermark?: (maxServerUpdatedAt: string) => void;
+  }
+): Promise<{ appliedCount: number; maxServerUpdatedAt: string | null }> {
+  const targetDb = options?.database ?? db;
+  const sinceIso = parseValidIsoWatermark(options?.lastPulledAt);
 
   const snapshot: RemoteSyncSnapshot = {};
+  let maxServerUpdatedAt: string | null = null;
 
   for (const tableName of SYNC_TABLES) {
-    let query = client.from(tableName).select("*");
-    if (sinceIso) {
-      query = query.gt("updated_at", sinceIso);
-    }
-    const { data, error } = await query;
-    if (error) {
-      throw new Error(`Failed pulling ${tableName}: ${error.message}`);
-    }
-    if (!data || data.length === 0) continue;
+    const allRows: Record<string, unknown>[] = [];
+    let from = 0;
 
-    if (tableName === "semesters") snapshot.semesters = data as SemesterRecord[];
-    else if (tableName === "classes") snapshot.classes = data as ClassRecord[];
-    else if (tableName === "subjects") snapshot.subjects = data as SubjectRecord[];
-    else if (tableName === "periods") snapshot.periods = data as PeriodRecord[];
-    else if (tableName === "students") snapshot.students = data as StudentRecord[];
+    while (true) {
+      let query = client
+        .from(tableName)
+        .select("*")
+        .order("server_updated_at", { ascending: true })
+        .order("id", { ascending: true })
+        .range(from, from + PULL_PAGE_SIZE - 1);
+
+      if (sinceIso) {
+        query = query.gt("server_updated_at", sinceIso);
+      }
+
+      const { data, error } = await query;
+      if (error) {
+        throw new Error(`Failed pulling ${tableName}: ${error.message}`);
+      }
+      if (!data || data.length === 0) break;
+
+      for (const row of data) {
+        const srvTs = (row as { server_updated_at?: unknown }).server_updated_at;
+        if (
+          typeof srvTs === "string" &&
+          srvTs.length > 0 &&
+          isNewerIsoTimestamp(srvTs, maxServerUpdatedAt)
+        ) {
+          maxServerUpdatedAt = srvTs;
+        }
+        allRows.push(row as Record<string, unknown>);
+      }
+
+      if (data.length < PULL_PAGE_SIZE) break;
+      from += PULL_PAGE_SIZE;
+    }
+
+    if (allRows.length === 0) continue;
+
+    if (tableName === "semesters")
+      snapshot.semesters = allRows as unknown as SemesterRecord[];
+    else if (tableName === "classes")
+      snapshot.classes = allRows as unknown as ClassRecord[];
+    else if (tableName === "subjects")
+      snapshot.subjects = allRows as unknown as SubjectRecord[];
+    else if (tableName === "periods")
+      snapshot.periods = allRows as unknown as PeriodRecord[];
+    else if (tableName === "students")
+      snapshot.students = allRows as unknown as StudentRecord[];
     else if (tableName === "attendance_sessions")
-      snapshot.attendance_sessions = data as AttendanceSessionRecord[];
+      snapshot.attendance_sessions = allRows as unknown as AttendanceSessionRecord[];
     else if (tableName === "attendance_records")
-      snapshot.attendance_records = data as AttendanceRecord[];
+      snapshot.attendance_records = allRows as unknown as AttendanceRecord[];
     else if (tableName === "locked_months")
-      snapshot.locked_months = data as LockedMonthRecord[];
+      snapshot.locked_months = allRows as unknown as LockedMonthRecord[];
   }
 
-  const applied = await applyRemoteSyncSnapshot(snapshot, db);
-  updateInstitutionSettings({
-    last_pulled_at: pullStartedAt,
-    last_synced_at: pullStartedAt,
-  });
-  return applied;
+  const appliedCount = await applyRemoteSyncSnapshot(snapshot, targetDb);
+  if (maxServerUpdatedAt) {
+    options?.onAdvanceWatermark?.(maxServerUpdatedAt);
+  }
+  return { appliedCount, maxServerUpdatedAt };
 }
 
 export async function syncBidirectional(): Promise<SyncRunResult> {
@@ -480,12 +587,27 @@ export async function syncBidirectional(): Promise<SyncRunResult> {
       };
     }
 
-    const { pushedCount, failedCount } = await pushPendingQueue(client);
+    const { pushedCount, failedCount } = await pushPendingQueue(client, db);
     let pulledCount = 0;
     let pullError: string | null = null;
 
     try {
-      pulledCount = await pullFromSupabase(client);
+      const pullRes = await pullFromSupabase(client, {
+        database: db,
+        lastPulledAt: getInstitutionSettings().last_pulled_at,
+        onAdvanceWatermark: (maxServerUpdatedAt) => {
+          updateInstitutionSettings({
+            last_pulled_at: maxServerUpdatedAt,
+            last_synced_at: new Date().toISOString(),
+          });
+        },
+      });
+      pulledCount = pullRes.appliedCount;
+      if (!pullRes.maxServerUpdatedAt) {
+        updateInstitutionSettings({
+          last_synced_at: new Date().toISOString(),
+        });
+      }
     } catch (err) {
       pullError = err instanceof Error ? err.message : "Cloud pull failed.";
     }

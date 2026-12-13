@@ -163,6 +163,8 @@ export interface AbsenteesGroupItem {
   classLabel: string;
   groupKey: string;
   groupTitle: string;
+  sectionKey?: string;
+  sectionOrder?: number;
 }
 
 export interface DailyAbsenteesGrouped {

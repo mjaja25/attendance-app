@@ -9,7 +9,7 @@
   "description": "Offline-first College Attendance Register PWA",
   "scripts": {
     "dev": "next dev --turbopack",
-    "build": "next build",
+    "build": "next build && node scripts/generate-sw-precache.mjs",
     "start": "node scripts/serve-out.mjs",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",

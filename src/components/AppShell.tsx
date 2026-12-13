@@ -132,7 +132,7 @@ export function AppShell({
       ) : (
         <nav
           aria-label="Primary register views"
-          className="bg-white hairline-b px-4 flex items-center justify-between"
+          className="hidden md:flex bg-white hairline-b px-4 items-center justify-between"
         >
           <div className="flex items-center gap-6">
             {DESKTOP_TABS.map((tab) => {
@@ -170,15 +170,18 @@ export function AppShell({
       )}
 
       {/* Main Page Content */}
-      <main className="flex-1 flex flex-col min-w-0 pb-[60px] md:pb-0">
+      <main className="flex-1 flex flex-col min-w-0 pb-[calc(60px+env(safe-area-inset-bottom,0px))] md:pb-0">
         {children}
       </main>
 
       {/* Fixed Mobile Bottom 4-Tab Navigation (< 768px) */}
       <nav
         aria-label="Mobile navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white border-t border-[#E5E9F0] grid grid-cols-4 h-[60px]"
-        style={{ paddingBottom: "env(safe-area-inset-bottom, 0px)" }}
+        className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white border-t border-[#E5E9F0] grid grid-cols-4 min-h-[60px]"
+        style={{
+          height: "calc(60px + env(safe-area-inset-bottom, 0px))",
+          paddingBottom: "env(safe-area-inset-bottom, 0px)",
+        }}
       >
         {MOBILE_BOTTOM_TABS.map((tab) => {
           const isActive = tab.id === activeRoute;

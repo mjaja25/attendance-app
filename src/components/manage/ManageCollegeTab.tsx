@@ -147,7 +147,7 @@ export function ManageCollegeTab({
               type="text"
               value={collegeName}
               onChange={(e) => setCollegeName(e.target.value)}
-              className="w-full h-10 px-3 text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+              className="w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
             />
           </div>
           <div>
@@ -158,7 +158,7 @@ export function ManageCollegeTab({
               type="text"
               value={departmentName}
               onChange={(e) => setDepartmentName(e.target.value)}
-              className="w-full h-10 px-3 text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+              className="w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
             />
           </div>
         </div>
@@ -171,7 +171,7 @@ export function ManageCollegeTab({
             type="text"
             value={facultyName}
             onChange={(e) => setFacultyName(e.target.value)}
-            className="w-full h-10 px-3 text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+            className="w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
           />
         </div>
 
@@ -197,7 +197,7 @@ export function ManageCollegeTab({
                   </span>
                 </span>
               ) : (
-                <span className="text-[#E89830] font-semibold">
+                <span className="text-[#B45309] font-semibold">
                   Not signed in — sign in to enable cloud sync
                 </span>
               )}
@@ -221,7 +221,7 @@ export function ManageCollegeTab({
               value={supabaseUrl}
               onChange={(e) => setSupabaseUrl(e.target.value)}
               placeholder="Supabase Project URL (optional)"
-              className="w-full h-9 px-2.5 text-[12.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
+              className="w-full h-10 px-2.5 text-[16px] md:text-[12.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
             />
             <input
               id="supabase-anon-key-input"
@@ -230,7 +230,7 @@ export function ManageCollegeTab({
               value={supabaseAnonKey}
               onChange={(e) => setSupabaseAnonKey(e.target.value)}
               placeholder="Supabase Anon Key (optional)"
-              className="w-full h-9 px-2.5 text-[12.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
+              className="w-full h-10 px-2.5 text-[16px] md:text-[12.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
             />
           </div>
         </div>

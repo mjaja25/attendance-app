@@ -122,7 +122,7 @@ export function BulkCsvModal({
               <select
                 value={effectiveClassId}
                 onChange={(e) => setTargetClassId(e.target.value)}
-                className="w-full h-9 px-2.5 text-[13px] font-semibold border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+                className="w-full h-10 px-2.5 text-[16px] md:text-[13px] font-semibold border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
               >
                 {classes.map((cls) => (
                   <option key={cls.id} value={cls.id}>
@@ -155,7 +155,7 @@ export function BulkCsvModal({
               value={rawText}
               onChange={(e) => setRawText(e.target.value)}
               placeholder={"112A011, Priya Sharma\n112A012, Tenzin Wangchuk\n112A013, Lobsang Dorjee"}
-              className="w-full p-2.5 text-[12.5px] tabular-mono border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
+              className="w-full p-2.5 text-[16px] md:text-[12.5px] tabular-mono border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
             />
           </div>
 
@@ -163,7 +163,7 @@ export function BulkCsvModal({
             <div className="border border-[#E5E9F0] rounded-[4px] overflow-hidden">
               <div className="px-3 py-1.5 bg-[#F6F8FB] hairline-b flex items-center justify-between text-[11.5px] font-semibold text-[#475569]">
                 <span>Preview ({parsedRows.length} lines)</span>
-                <span className="text-[#3CB381] tabular-mono">
+                <span className="text-[#1E7E57] tabular-mono">
                   {validRows.length} ready to import
                 </span>
               </div>
@@ -184,10 +184,10 @@ export function BulkCsvModal({
                       style={{
                         color:
                           row.status === "valid"
-                            ? "#3CB381"
+                            ? "#1E7E57"
                             : row.status === "duplicate_batch"
-                              ? "#E89830"
-                              : "#E14C4C",
+                              ? "#B45309"
+                              : "#C93636",
                       }}
                     >
                       {row.status === "valid"
@@ -205,7 +205,7 @@ export function BulkCsvModal({
           )}
         </div>
 
-        <div className="p-4 hairline-t flex gap-2">
+        <div className="p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4 hairline-t flex gap-2">
           <button
             type="button"
             onClick={onClose}

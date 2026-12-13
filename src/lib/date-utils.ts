@@ -69,6 +69,34 @@ export function formatFullMonthLabel(yearMonth: string): string {
   return `${fullMon} ${y}`;
 }
 
+export function getShortMonthName(dateStr: string): string {
+  const { month } = parseLocalDateParts(dateStr);
+  return SHORT_MONTHS[month - 1] ?? "Jan";
+}
+
+export function formatShortDateFromIso(isoString: string): string {
+  try {
+    const dt = new Date(isoString);
+    if (Number.isNaN(dt.getTime())) return "";
+    return `${dt.getDate()} ${SHORT_MONTHS[dt.getMonth()] ?? "Jan"}`;
+  } catch {
+    return "";
+  }
+}
+
+export function formatAuditStampCompact(
+  facultyName: string,
+  isoString: string
+): string {
+  const cleanName = facultyName
+    .trim()
+    .replace(/^(Prof\.|Dr\.|Mr\.|Mrs\.|Ms\.)\s+/i, "")
+    .trim();
+  const shortDate = formatShortDateFromIso(isoString);
+  if (cleanName && shortDate) return `${cleanName}, ${shortDate}`;
+  return cleanName || shortDate || "Faculty";
+}
+
 export function formatTimeStampShort(isoString: string): string {
   try {
     const dt = new Date(isoString);

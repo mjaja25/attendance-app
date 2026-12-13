@@ -391,7 +391,12 @@ export function buildSampleDataset(referenceDateStr = getTodayLocalDate()): {
   let bscSessionIndex = 0;
   sampleDays.forEach((dateStr, dayIdx) => {
     // Session 1 each day: B.Sc CS II — Data Structures — P1
-    const s1Id = `sess-bsc-ds-${dayIdx + 1}`;
+    const s1Id = makeDeterministicSessionId(
+      dateStr,
+      "cls-bsc-cs-2",
+      "subj-cs-301",
+      "per-1"
+    );
     attendance_sessions.push({
       id: s1Id,
       date: dateStr,
@@ -422,7 +427,12 @@ export function buildSampleDataset(referenceDateStr = getTodayLocalDate()): {
 
     // On days 0..3 also record P2 Database Systems & P3 Elective; leave latest day P2 unsaved for demoing fresh Roll Call!
     if (dayIdx < 4) {
-      const s2Id = `sess-bsc-db-${dayIdx + 1}`;
+      const s2Id = makeDeterministicSessionId(
+        dateStr,
+        "cls-bsc-cs-2",
+        "subj-cs-302",
+        "per-2"
+      );
       attendance_sessions.push({
         id: s2Id,
         date: dateStr,
@@ -453,7 +463,12 @@ export function buildSampleDataset(referenceDateStr = getTodayLocalDate()): {
 
     // Elective session on days 1 & 4 (only enrolled 6 students)
     if (dayIdx === 1 || dayIdx === 4) {
-      const sElecId = `sess-bsc-elec-${dayIdx + 1}`;
+      const sElecId = makeDeterministicSessionId(
+        dateStr,
+        "cls-bsc-cs-2",
+        "subj-cs-303e",
+        "per-3"
+      );
       attendance_sessions.push({
         id: sElecId,
         date: dateStr,
@@ -482,7 +497,12 @@ export function buildSampleDataset(referenceDateStr = getTodayLocalDate()): {
     }
 
     // B.A Prog III session each day (P2)
-    const sBaId = `sess-ba-pol-${dayIdx + 1}`;
+    const sBaId = makeDeterministicSessionId(
+      dateStr,
+      "cls-ba-prog-3",
+      "subj-ba-501",
+      "per-2"
+    );
     attendance_sessions.push({
       id: sBaId,
       date: dateStr,
@@ -1308,8 +1328,10 @@ export async function exportFullBackupJson(
 
 export async function importFullBackupJson(
   rawJson: string,
-  database: CollegeAttendanceDB = db
+  database: CollegeAttendanceDB = db,
+  options: { enqueueForSync?: boolean } = {}
 ): Promise<void> {
+  const enqueueForSync = options.enqueueForSync ?? true;
   const parsed = JSON.parse(rawJson) as Partial<FullBackupPayload>;
   if (!parsed || parsed.schema_version !== 1 || !parsed.data) {
     throw new Error("Invalid backup file format. Expected College Attendance Register JSON v1.");
@@ -1362,6 +1384,40 @@ export async function importFullBackupJson(
       await database.attendance_sessions.bulkPut(data.attendance_sessions);
       await database.attendance_records.bulkPut(data.attendance_records);
       await database.locked_months.bulkPut(data.locked_months);
+
+      if (enqueueForSync) {
+        const createdAt = new Date().toISOString();
+        const queueItems: SyncQueueItem[] = [];
+        const addQueueItems = <T extends { id: string }>(
+          tableName: SyncableTableName,
+          rows: T[]
+        ) => {
+          for (const row of rows) {
+            queueItems.push({
+              id: createId("sync"),
+              table_name: tableName,
+              record_id: row.id,
+              operation: "upsert",
+              payload: row as unknown as Record<string, unknown>,
+              status: "pending",
+              created_at: createdAt,
+            });
+          }
+        };
+
+        addQueueItems("semesters", data.semesters);
+        addQueueItems("classes", data.classes);
+        addQueueItems("subjects", data.subjects);
+        addQueueItems("periods", data.periods);
+        addQueueItems("students", data.students);
+        addQueueItems("attendance_sessions", data.attendance_sessions);
+        addQueueItems("attendance_records", data.attendance_records);
+        addQueueItems("locked_months", data.locked_months);
+
+        if (queueItems.length > 0) {
+          await database.sync_queue.bulkPut(queueItems);
+        }
+      }
     }
   );
 
@@ -1372,6 +1428,7 @@ export async function importFullBackupJson(
     });
   }
   setSeedPreference("seeded");
+  notifyLocalMutation(database);
 }
 
 function toTimestampMs(iso: string | undefined): number {
@@ -1436,6 +1493,15 @@ export async function applyRemoteSyncSnapshot(
         }
       }
 
+      const stripServerSyncFields = <T extends object>(row: T): T => {
+        if ("server_updated_at" in row) {
+          const clone = { ...row } as Record<string, unknown>;
+          delete clone.server_updated_at;
+          return clone as T;
+        }
+        return row;
+      };
+
       const mergeTable = async <T extends { id: string; updated_at?: string }>(
         tableName: SyncableTableName,
         rows: T[] | undefined
@@ -1454,7 +1520,7 @@ export async function applyRemoteSyncSnapshot(
               pendingTs
             )
           ) {
-            toPut.push(remote);
+            toPut.push(stripServerSyncFields(remote));
           }
         }
 

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  buildBaselineStatusMap,
   buildDailyAbsenteesReport,
   buildMonthlyConsolidation,
   calculateAttendanceSummary,
@@ -7,7 +8,9 @@ import {
   compareRollNumbers,
   formatWhatsAppAbsenteesText,
   getEffectiveStudentsForSession,
+  hasUnsavedRegisterChanges,
   isRollNumberUnique,
+  mergeNewStudentsIntoStatusMap,
   parseBulkCsvStudents,
   sortStudentsByRoll,
 } from "@/lib/attendance-math";
@@ -27,7 +30,12 @@ import {
   toggleMonthLock,
   updateStudent,
 } from "@/lib/db";
-import { sortAndDedupeSyncQueue } from "@/lib/sync";
+import {
+  pullFromSupabase,
+  pushPendingQueue,
+  sortAndDedupeSyncQueue,
+} from "@/lib/sync";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   buildDailyAbsenteesDocDef,
   buildDailyAttendanceDocDef,
@@ -807,5 +815,477 @@ describe("Production Clean Start, Bidirectional Sync & Conflict Resolution", () 
     expect(applied).toBe(1);
     expect((await syncDb.semesters.get("sem-1"))?.name).toBe("Local Newer Sem");
     expect((await syncDb.semesters.get("sem-2"))?.name).toBe("New Cloud Sem");
+  });
+
+  it("uses deterministic session IDs in buildSampleDataset and enqueues restored backup rows", async () => {
+    const sample = buildSampleDataset("2026-12-13");
+    for (const sess of sample.attendance_sessions) {
+      expect(sess.id).toBe(
+        makeDeterministicSessionId(
+          sess.date,
+          sess.class_id,
+          sess.subject_id,
+          sess.period_id
+        )
+      );
+    }
+
+    const srcDb = new CollegeAttendanceDB(`bak_src_${Math.random().toString(36).slice(2)}`);
+    await seedDatabaseWithSample(srcDb, "2026-12-13");
+    const payload = await exportFullBackupJson(srcDb);
+
+    const dstDb = new CollegeAttendanceDB(`bak_dst_${Math.random().toString(36).slice(2)}`);
+    await importFullBackupJson(JSON.stringify(payload), dstDb);
+    const queuedCount = await dstDb.sync_queue.where("status").equals("pending").count();
+    const expectedTotal =
+      payload.data.semesters.length +
+      payload.data.classes.length +
+      payload.data.subjects.length +
+      payload.data.periods.length +
+      payload.data.students.length +
+      payload.data.attendance_sessions.length +
+      payload.data.attendance_records.length +
+      payload.data.locked_months.length;
+    expect(queuedCount).toBe(expectedTotal);
+  });
+});
+
+describe("Hardening Verification Suite (Period Absentees, Paginated Sync, Quick Add, Monthly Date Grid, PDF)", () => {
+  it("groups buildDailyAbsenteesReport separately by period in period mode with period sort order", () => {
+    const sample = buildSampleDataset("2026-12-13");
+    // Pick dayIdx 1 where B.Sc CS II has P1 (subj-cs-301), P2 (subj-cs-302), and P3 (subj-cs-303e)
+    const targetDate = sample.attendance_sessions[0]!.date;
+    const daySessions = sample.attendance_sessions.filter((s) => s.date === targetDate);
+    // Ensure a student is absent across two different periods on the same day
+    const s1 = daySessions.find((s) => s.class_id === "cls-bsc-cs-2" && s.period_id === "per-1")!;
+    const p2Sess = {
+      ...s1,
+      id: makeDeterministicSessionId(targetDate, "cls-bsc-cs-2", "subj-cs-302", "per-2"),
+      subject_id: "subj-cs-302",
+      period_id: "per-2",
+    };
+    const extraRecords: AttendanceRecord[] = [
+      ...sample.attendance_records.filter((r) => r.session_id === s1.id),
+      {
+        id: `${p2Sess.id}__stu-112A004`,
+        session_id: p2Sess.id,
+        student_id: "stu-112A004",
+        status: "A",
+        updated_at: s1.updated_at,
+        updated_by: "Dr. M. Lotha",
+      },
+      {
+        id: `${p2Sess.id}__stu-112A003`,
+        session_id: p2Sess.id,
+        student_id: "stu-112A003",
+        status: "L",
+        updated_at: s1.updated_at,
+        updated_by: "Dr. M. Lotha",
+      },
+    ];
+
+    const periodReport = buildDailyAbsenteesReport({
+      mode: "period",
+      sessions: [p2Sess, s1], // deliberately reverse order to test sorting
+      records: extraRecords,
+      students: sample.students,
+      classes: sample.classes,
+      subjects: sample.subjects,
+      periods: sample.periods,
+    });
+
+    const divyaKeys = periodReport.absentItems
+      .filter((i) => i.student.id === "stu-112A004")
+      .map((i) => ({ key: i.groupKey, title: i.groupTitle, subjects: i.subjectLabels }));
+
+    expect(divyaKeys).toEqual([
+      {
+        key: "per-1__cls-bsc-cs-2__stu-112A004",
+        title: "P1 (09:00–09:50)",
+        subjects: ["Data Structures"],
+      },
+      {
+        key: "per-2__cls-bsc-cs-2__stu-112A004",
+        title: "P2 (10:00–10:50)",
+        subjects: ["Database Systems"],
+      },
+    ]);
+  });
+
+  it("paginates pullFromSupabase in 1000-row server_updated_at batches and batches pushPendingQueue", async () => {
+    const syncDb = new CollegeAttendanceDB(`pg_sync_${Math.random().toString(36).slice(2)}`);
+
+    // Generate 1,250 students on remote server to force 2 pages (1000 + 250)
+    const remoteStudents = Array.from({ length: 1250 }, (_, idx) => ({
+      id: `stu-remote-${idx + 1}`,
+      class_id: "cls-1",
+      roll_no: `112A${String(idx + 1).padStart(4, "0")}`,
+      name: `Student ${idx + 1}`,
+      is_archived: false,
+      created_at: "2026-12-10T08:00:00.000Z",
+      updated_at: "2026-12-10T08:00:00.000Z",
+      server_updated_at: `2026-12-10T08:${String(Math.floor(idx / 60)).padStart(2, "0")}:${String(idx % 60).padStart(2, "0")}.000Z`,
+      updated_by: "Prof. Server",
+    }));
+
+    const recordedCalls: Array<{ table: string; gtCol?: string; gtVal?: string; range?: [number, number] }> = [];
+    const mockPullClient = {
+      from: (table: string) => {
+        const callInfo: { table: string; gtCol?: string; gtVal?: string; range?: [number, number] } = { table };
+        let rangeFrom = 0;
+        let rangeTo = 999;
+        const builder = {
+          select: () => builder,
+          order: () => builder,
+          range: (from: number, to: number) => {
+            rangeFrom = from;
+            rangeTo = to;
+            callInfo.range = [from, to];
+            return builder;
+          },
+          gt: (col: string, val: string) => {
+            callInfo.gtCol = col;
+            callInfo.gtVal = val;
+            return builder;
+          },
+          then: (resolve: (res: { data: unknown[]; error: null }) => void) => {
+            recordedCalls.push(callInfo);
+            const rows =
+              table === "students"
+                ? remoteStudents.slice(rangeFrom, rangeTo + 1)
+                : [];
+            resolve({ data: rows, error: null });
+          },
+        };
+        return builder;
+      },
+    } as unknown as SupabaseClient;
+
+    let savedWatermark: string | undefined;
+    const pullRes = await pullFromSupabase(mockPullClient, {
+      database: syncDb,
+      lastPulledAt: "2026-12-10T07:59:00.000Z",
+      onAdvanceWatermark: (ts) => {
+        savedWatermark = ts;
+      },
+    });
+
+    expect(pullRes.appliedCount).toBe(1250);
+    expect(await syncDb.students.count()).toBe(1250);
+    expect(savedWatermark).toBe(remoteStudents[1249]!.server_updated_at);
+    // Stored Dexie rows should have server_updated_at stripped cleanly
+    expect("server_updated_at" in ((await syncDb.students.get("stu-remote-1")) as unknown as Record<string, unknown>)).toBe(false);
+
+    const studentPullCalls = recordedCalls.filter((c) => c.table === "students");
+    expect(studentPullCalls).toHaveLength(2);
+    expect(studentPullCalls[0]?.range).toEqual([0, 999]);
+    expect(studentPullCalls[1]?.range).toEqual([1000, 1999]);
+    expect(studentPullCalls[0]?.gtCol).toBe("server_updated_at");
+    expect(studentPullCalls[0]?.gtVal).toBe("2026-12-10T07:59:00.000Z");
+
+    // Verify pushPendingQueue batches 250 items in chunks of 200 (200 + 50) & falls back on chunk error & prunes synced
+    const pushItems = Array.from({ length: 250 }, (_, idx) => ({
+      id: `q-stu-${idx + 1}`,
+      table_name: "students" as const,
+      record_id: `stu-push-${idx + 1}`,
+      operation: "upsert" as const,
+      payload: { id: `stu-push-${idx + 1}`, roll_no: String(idx + 1), name: `Push ${idx + 1}` },
+      status: "pending" as const,
+      created_at: new Date(Date.parse("2026-12-13T10:00:00Z") + idx * 1000).toISOString(),
+    }));
+    await syncDb.sync_queue.bulkPut([
+      ...pushItems,
+      {
+        id: "legacy-synced-item",
+        table_name: "semesters",
+        record_id: "sem-old",
+        operation: "upsert",
+        payload: {},
+        status: "synced",
+        created_at: "2026-12-10T00:00:00Z",
+      },
+    ]);
+
+    const upsertChunkSizes: number[] = [];
+    const mockPushClient = {
+      from: () => ({
+        upsert: async (payload: unknown) => {
+          if (Array.isArray(payload)) {
+            upsertChunkSizes.push(payload.length);
+            if (payload.length === 50) {
+              return { error: { message: "Simulated batch error" } };
+            }
+            return { error: null };
+          }
+          const single = payload as { id: string };
+          if (single.id === "stu-push-250") {
+            return { error: { message: "Unique roll violation" } };
+          }
+          return { error: null };
+        },
+      }),
+    } as unknown as SupabaseClient;
+
+    const pushRes = await pushPendingQueue(mockPushClient, syncDb);
+    expect(upsertChunkSizes).toEqual([200, 50]);
+    expect(pushRes.pushedCount).toBe(249);
+    expect(pushRes.failedCount).toBe(1);
+    // Synced items are pruned immediately; only the 1 error item remains
+    expect(await syncDb.sync_queue.count()).toBe(1);
+    const remaining = await syncDb.sync_queue.toArray();
+    expect(remaining[0]?.record_id).toBe("stu-push-250");
+    expect(remaining[0]?.status).toBe("error");
+  });
+
+  it("preserves unsaved A/L marks during Quick Add and detects dirty state accurately", () => {
+    const initialStudents = [
+      { id: "stu-1" },
+      { id: "stu-2" },
+      { id: "stu-3" },
+    ];
+    const baseline = buildBaselineStatusMap(initialStudents, []);
+    expect(baseline).toEqual({ "stu-1": "P", "stu-2": "P", "stu-3": "P" });
+    expect(
+      hasUnsavedRegisterChanges({
+        students: initialStudents,
+        statusMap: baseline,
+        existingRecords: [],
+      })
+    ).toBe(false);
+
+    // Faculty marks stu-2 Absent and stu-3 Leave
+    const editedMap = { ...baseline, "stu-2": "A" as const, "stu-3": "L" as const };
+    expect(
+      hasUnsavedRegisterChanges({
+        students: initialStudents,
+        statusMap: editedMap,
+        existingRecords: [],
+      })
+    ).toBe(true);
+
+    // Quick Add appends stu-4 -> stu-2 (A) and stu-3 (L) MUST remain intact!
+    const expandedStudents = [...initialStudents, { id: "stu-4" }];
+    const mergedMap = mergeNewStudentsIntoStatusMap(editedMap, expandedStudents, []);
+    expect(mergedMap).toEqual({
+      "stu-1": "P",
+      "stu-2": "A",
+      "stu-3": "L",
+      "stu-4": "P",
+    });
+  });
+
+  it("enforces Leave = Present and retains transferred students in Subject Date Grid consolidation", () => {
+    const students: StudentRecord[] = [
+      {
+        id: "s1",
+        class_id: "cls-1",
+        roll_no: "112A001",
+        name: "Aarav",
+        is_archived: false,
+        created_at: "",
+        updated_at: "",
+        updated_by: "Prof",
+      },
+      {
+        id: "s-transferred",
+        class_id: "cls-2", // transferred to another class mid-month
+        roll_no: "112A009",
+        name: "Transferred Mid-Month",
+        is_archived: false,
+        created_at: "",
+        updated_at: "",
+        updated_by: "Prof",
+      },
+    ];
+    const subject: SubjectRecord = {
+      id: "subj-1",
+      semester_id: "sem-1",
+      class_id: "cls-1",
+      name: "Algorithms",
+      code: "CS-304",
+      is_elective: false,
+      elective_student_ids: [],
+      sort_order: 1,
+      is_archived: false,
+      created_at: "",
+      updated_at: "",
+      updated_by: "Prof",
+    };
+    const sessions: AttendanceSessionRecord[] = [
+      {
+        id: "sess-1",
+        date: "2026-12-02",
+        semester_id: "sem-1",
+        class_id: "cls-1",
+        subject_id: "subj-1",
+        period_id: "per-1",
+        faculty_name: "Dr. M. Lotha",
+        is_archived: false,
+        created_at: "",
+        updated_at: "",
+        updated_by: "Dr. M. Lotha",
+      },
+      {
+        id: "sess-2",
+        date: "2026-12-03",
+        semester_id: "sem-1",
+        class_id: "cls-1",
+        subject_id: "subj-1",
+        period_id: "per-1",
+        faculty_name: "Dr. M. Lotha",
+        is_archived: false,
+        created_at: "",
+        updated_at: "",
+        updated_by: "Dr. M. Lotha",
+      },
+      {
+        id: "sess-3",
+        date: "2026-12-04",
+        semester_id: "sem-1",
+        class_id: "cls-1",
+        subject_id: "subj-1",
+        period_id: "per-1",
+        faculty_name: "Dr. M. Lotha",
+        is_archived: false,
+        created_at: "",
+        updated_at: "",
+        updated_by: "Dr. M. Lotha",
+      },
+    ];
+    const records: AttendanceRecord[] = [
+      { id: "r1", session_id: "sess-1", student_id: "s1", status: "P", updated_at: "", updated_by: "Dr. M. Lotha" },
+      { id: "r2", session_id: "sess-2", student_id: "s1", status: "L", updated_at: "", updated_by: "Dr. M. Lotha" },
+      { id: "r3", session_id: "sess-3", student_id: "s1", status: "L", updated_at: "", updated_by: "Dr. M. Lotha" },
+      { id: "r4", session_id: "sess-1", student_id: "s-transferred", status: "A", updated_at: "", updated_by: "Dr. M. Lotha" },
+    ];
+
+    const rows = buildMonthlyConsolidation({
+      students,
+      classId: "cls-1",
+      sessions,
+      records,
+      subject,
+    });
+
+    expect(rows).toHaveLength(2);
+    expect(rows[0]?.held).toBe(3);
+    expect(rows[0]?.present).toBe(1);
+    expect(rows[0]?.leave).toBe(2);
+    expect(rows[0]?.absent).toBe(0);
+    expect(rows[0]?.percentage).toBe(100);
+    expect(rows[0]?.bySessionId).toEqual({
+      "sess-1": "P",
+      "sess-2": "L",
+      "sess-3": "L",
+    });
+
+    // Transferred student retained with their historical record
+    expect(rows[1]?.student.id).toBe("s-transferred");
+    expect(rows[1]?.held).toBe(1);
+    expect(rows[1]?.absent).toBe(1);
+    expect(rows[1]?.percentage).toBe(0);
+    expect(rows[1]?.isShortage).toBe(true);
+  });
+
+  it("enforces polished A4 PDF metadata, status labels, multi-chunk pageBreak, and compiles binary PDFs", async () => {
+    const sample = buildSampleDataset("2026-12-13");
+    const firstClass = sample.classes[0]!;
+    const firstSem = sample.semesters[0]!;
+    const firstSubj = sample.subjects[0]!;
+    const firstPer = sample.periods[0]!;
+    const sess = {
+      ...sample.attendance_sessions[0]!,
+      faculty_name: "Dr. M. Lotha",
+    };
+    const bscStudents = sample.students.filter((s) => s.class_id === firstClass.id);
+
+    const dailyDoc = buildDailyAttendanceDocDef({
+      mode: "class-wise",
+      date: sess.date,
+      settings: { ...DEFAULT_INSTITUTION_SETTINGS, faculty_name: "Exporter Name" },
+      semester: firstSem,
+      classItem: firstClass,
+      subject: firstSubj,
+      period: firstPer,
+      sessions: [
+        {
+          session: sess,
+          className: firstClass.name,
+          semesterName: firstSem.name,
+          subjectName: firstSubj.name,
+          subjectCode: firstSubj.code,
+          periodName: firstPer.name,
+          periodTimeLabel: firstPer.time_label,
+          rows: bscStudents.map((student, i) => ({
+            student,
+            status: i === 0 ? "A" : "P",
+          })),
+        },
+      ],
+    });
+
+    const dailyJson = JSON.stringify(dailyDoc);
+    // Uses actual session faculty name (Dr. M. Lotha), NOT exporter
+    expect(dailyJson).toContain("Dr. M. Lotha");
+    expect(dailyJson).not.toContain("Exporter Name");
+    expect(dailyJson).toContain("Data Structures (CS-301)");
+    expect(dailyJson).toContain("P1 (09:00–09:50)");
+    expect(dailyJson).toContain('"dontBreakRows":true');
+
+    // Monthly subject-wise with 16 sessions (> 14 chunk) -> triggers pageBreak: "before"
+    const manySessions = Array.from({ length: 16 }, (_, idx) => ({
+      session: {
+        ...sess,
+        id: `sess-many-${idx + 1}`,
+        date: `2026-12-${String(idx + 1).padStart(2, "0")}`,
+      },
+      dateLabel: `${idx + 1} Dec`,
+      periodLabel: "P1",
+      subjectCode: firstSubj.code,
+    }));
+
+    const monthlyRows = buildMonthlyConsolidation({
+      students: bscStudents,
+      classId: firstClass.id,
+      sessions: manySessions.map((m) => m.session),
+      records: bscStudents.flatMap((stu, sIdx) =>
+        manySessions.map((m) => ({
+          id: `${m.session.id}__${stu.id}`,
+          session_id: m.session.id,
+          student_id: stu.id,
+          status: (sIdx < 3 ? "A" : "P") as "A" | "P",
+          updated_at: "",
+          updated_by: "Prof",
+        }))
+      ),
+    });
+
+    const unlockedMonthlyDoc = buildMonthlyStatementDocDef({
+      month: "2026-12",
+      mode: "subject-wise",
+      settings: DEFAULT_INSTITUTION_SETTINGS,
+      semesterName: firstSem.name,
+      className: firstClass.name,
+      subjectName: firstSubj.name,
+      isLocked: false,
+      rows: monthlyRows,
+      sessions: manySessions,
+    });
+    const monthlyJson = JSON.stringify(unlockedMonthlyDoc);
+    expect(monthlyJson).toContain("DRAFT (UNLOCKED)");
+    expect(monthlyJson).toContain("CLASS TOTAL / AVERAGE");
+    expect(monthlyJson).toContain('"pageBreak":"before"');
+    expect(monthlyJson).toContain("SHORTAGE SUMMARY (< 75.0%)");
+
+    const pdfMakeMod = await import("pdfmake/build/pdfmake");
+    const vfsMod = await import("pdfmake/build/vfs_fonts");
+    const pdfMake = (pdfMakeMod as unknown as { default?: typeof pdfMakeMod }).default ?? pdfMakeMod;
+    const vfs =
+      (vfsMod as unknown as { default?: Record<string, string> }).default ??
+      (vfsMod as unknown as Record<string, string>);
+    const buf = await new Promise<Buffer>((resolve) => {
+      pdfMake.createPdf(unlockedMonthlyDoc, undefined, undefined, vfs).getBuffer((b) => resolve(b));
+    });
+    expect(buf.subarray(0, 5).toString("ascii")).toBe("%PDF-");
   });
 });
