@@ -465,6 +465,13 @@ export async function pullFromSupabase(
 ): Promise<{ appliedCount: number; maxServerUpdatedAt: string | null }> {
   const targetDb = options?.database ?? db;
   const sinceIso = parseValidIsoWatermark(options?.lastPulledAt);
+  // Apply a 10-second overlap window so rows inserted into earlier tables
+  // mid-pull across multi-table pagination are not missed on the next pull.
+  const sinceMs = sinceIso ? Date.parse(sinceIso) : Number.NaN;
+  const overlapIso =
+    sinceIso && Number.isFinite(sinceMs)
+      ? new Date(Math.max(0, sinceMs - 10_000)).toISOString()
+      : sinceIso;
 
   const snapshot: RemoteSyncSnapshot = {};
   let maxServerUpdatedAt: string | null = null;
@@ -481,8 +488,8 @@ export async function pullFromSupabase(
         .order("id", { ascending: true })
         .range(from, from + PULL_PAGE_SIZE - 1);
 
-      if (sinceIso) {
-        query = query.gt("server_updated_at", sinceIso);
+      if (overlapIso) {
+        query = query.gte("server_updated_at", overlapIso);
       }
 
       const { data, error } = await query;

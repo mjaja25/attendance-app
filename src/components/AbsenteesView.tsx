@@ -311,7 +311,7 @@ export function AbsenteesView() {
     sections: Array<{ key: string; title: string; items: AbsenteesGroupItem[] }>,
     kind: "A" | "L"
   ) => {
-    const avatarBg = kind === "A" ? "#C93636" : "#C27803";
+    const avatarBg = kind === "A" ? "#C93636" : "#B45309";
     return sections.map((sec, secIdx) => {
       const isLastSection = secIdx === sections.length - 1;
       const showSubheader =

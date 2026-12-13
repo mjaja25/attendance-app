@@ -83,7 +83,7 @@ const StudentRollRow = memo(function StudentRollRow({
     status === "A"
       ? "#C93636"
       : status === "L"
-        ? "#C27803"
+        ? "#B45309"
         : "#103778";
 
   return (
@@ -819,7 +819,7 @@ export function RollCallView() {
           </span>
           <span className="inline-flex items-center gap-1 font-medium whitespace-nowrap">
             <span className="text-[#CBD5E1]">•</span>
-            <span className="w-[5px] h-[5px] sm:w-[6px] sm:h-[6px] rounded-full bg-[#C27803]" />
+            <span className="w-[5px] h-[5px] sm:w-[6px] sm:h-[6px] rounded-full bg-[#B45309]" />
             L {liveTally.leave}
           </span>
           <span className="inline-flex items-center gap-1 font-bold whitespace-nowrap">
@@ -1092,7 +1092,7 @@ export function RollCallView() {
       </div>
 
       {/* Sticky Bottom Split Action Bar + Floating Auto-Dismiss Toast (Zero Layout Shift) */}
-      <div className="sticky-bottom-bar relative">
+      <div className="sticky-bottom-bar">
         {toastFeedback && (
           <div
             role="status"

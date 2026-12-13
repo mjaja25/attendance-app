@@ -32,8 +32,18 @@ self.addEventListener("install", (event) => {
           if (!url) continue;
           try {
             const response = await fetch(url, { cache: "reload" });
-            if (response && response.ok && !response.redirected) {
-              await cache.put(url, response);
+            if (response && response.ok) {
+              const cacheKey = normalizePathname(url);
+              if (response.redirected) {
+                const cleanResponse = new Response(await response.blob(), {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: new Headers(response.headers),
+                });
+                await cache.put(cacheKey, cleanResponse);
+              } else {
+                await cache.put(cacheKey, response);
+              }
             }
           } catch {
             // Ignore offline precache misses during install

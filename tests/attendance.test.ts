@@ -928,10 +928,10 @@ describe("Hardening Verification Suite (Period Absentees, Paginated Sync, Quick 
       updated_by: "Prof. Server",
     }));
 
-    const recordedCalls: Array<{ table: string; gtCol?: string; gtVal?: string; range?: [number, number] }> = [];
+    const recordedCalls: Array<{ table: string; gteCol?: string; gteVal?: string; range?: [number, number] }> = [];
     const mockPullClient = {
       from: (table: string) => {
-        const callInfo: { table: string; gtCol?: string; gtVal?: string; range?: [number, number] } = { table };
+        const callInfo: { table: string; gteCol?: string; gteVal?: string; range?: [number, number] } = { table };
         let rangeFrom = 0;
         let rangeTo = 999;
         const builder = {
@@ -943,9 +943,9 @@ describe("Hardening Verification Suite (Period Absentees, Paginated Sync, Quick 
             callInfo.range = [from, to];
             return builder;
           },
-          gt: (col: string, val: string) => {
-            callInfo.gtCol = col;
-            callInfo.gtVal = val;
+          gte: (col: string, val: string) => {
+            callInfo.gteCol = col;
+            callInfo.gteVal = val;
             return builder;
           },
           then: (resolve: (res: { data: unknown[]; error: null }) => void) => {
@@ -980,8 +980,9 @@ describe("Hardening Verification Suite (Period Absentees, Paginated Sync, Quick 
     expect(studentPullCalls).toHaveLength(2);
     expect(studentPullCalls[0]?.range).toEqual([0, 999]);
     expect(studentPullCalls[1]?.range).toEqual([1000, 1999]);
-    expect(studentPullCalls[0]?.gtCol).toBe("server_updated_at");
-    expect(studentPullCalls[0]?.gtVal).toBe("2026-12-10T07:59:00.000Z");
+    expect(studentPullCalls[0]?.gteCol).toBe("server_updated_at");
+    // Applies 10-second overlap window to eliminate cross-table pull races
+    expect(studentPullCalls[0]?.gteVal).toBe("2026-12-10T07:58:50.000Z");
 
     // Verify pushPendingQueue batches 250 items in chunks of 200 (200 + 50) & falls back on chunk error & prunes synced
     const pushItems = Array.from({ length: 250 }, (_, idx) => ({
@@ -1287,5 +1288,110 @@ describe("Hardening Verification Suite (Period Absentees, Paginated Sync, Quick 
       pdfMake.createPdf(unlockedMonthlyDoc, undefined, undefined, vfs).getBuffer((b) => resolve(b));
     });
     expect(buf.subarray(0, 5).toString("ascii")).toBe("%PDF-");
+
+    // Class-wise Monthly PDF closing row displays shortage count or "All >= 75%" instead of duplicate Avg
+    const classWiseMonthlyDoc = buildMonthlyStatementDocDef({
+      month: "2026-12",
+      mode: "class-wise",
+      settings: DEFAULT_INSTITUTION_SETTINGS,
+      semesterName: firstSem.name,
+      className: firstClass.name,
+      isLocked: true,
+      lockedBy: "Dr. M. Lotha",
+      rows: monthlyRows,
+      sessions: manySessions,
+    });
+    const classWiseJson = JSON.stringify(classWiseMonthlyDoc);
+    expect(classWiseJson).toContain("3 Shortage");
+    expect(classWiseJson).not.toContain("Avg:");
+
+    const allHealthyDoc = buildMonthlyStatementDocDef({
+      month: "2026-12",
+      mode: "class-wise",
+      settings: DEFAULT_INSTITUTION_SETTINGS,
+      semesterName: firstSem.name,
+      className: firstClass.name,
+      isLocked: true,
+      lockedBy: "Dr. M. Lotha",
+      rows: monthlyRows.filter((r) => !r.isShortage),
+      sessions: manySessions,
+    });
+    expect(JSON.stringify(allHealthyDoc)).toContain("All >= 75%");
+  });
+
+  it("counts unique students in WhatsApp absentees text and renders grouped subheaders in Daily Absentees PDF", () => {
+    const sample = buildSampleDataset("2026-12-13");
+    const firstClass = sample.classes[0]!;
+    const firstStu = sample.students.find((s) => s.class_id === firstClass.id)!;
+    const secondStu = sample.students.find(
+      (s) => s.class_id === firstClass.id && s.id !== firstStu.id
+    )!;
+
+    const multiPeriodReport = buildDailyAbsenteesReport({
+      mode: "period",
+      sessions: [
+        {
+          id: "sess-p1",
+          date: "2026-12-13",
+          semester_id: firstClass.semester_id,
+          class_id: firstClass.id,
+          subject_id: sample.subjects[0]!.id,
+          period_id: sample.periods[0]!.id,
+          faculty_name: "Dr. M. Lotha",
+          is_archived: false,
+          created_at: "",
+          updated_at: "",
+          updated_by: "Dr. M. Lotha",
+        },
+        {
+          id: "sess-p2",
+          date: "2026-12-13",
+          semester_id: firstClass.semester_id,
+          class_id: firstClass.id,
+          subject_id: sample.subjects[1]!.id,
+          period_id: sample.periods[1]!.id,
+          faculty_name: "Dr. M. Lotha",
+          is_archived: false,
+          created_at: "",
+          updated_at: "",
+          updated_by: "Dr. M. Lotha",
+        },
+      ],
+      records: [
+        { id: "r-p1-a", session_id: "sess-p1", student_id: firstStu.id, status: "A", updated_at: "", updated_by: "Prof" },
+        { id: "r-p2-a", session_id: "sess-p2", student_id: firstStu.id, status: "A", updated_at: "", updated_by: "Prof" },
+        { id: "r-p1-l", session_id: "sess-p1", student_id: secondStu.id, status: "L", updated_at: "", updated_by: "Prof" },
+        { id: "r-p2-l", session_id: "sess-p2", student_id: secondStu.id, status: "L", updated_at: "", updated_by: "Prof" },
+      ],
+      students: sample.students,
+      classes: sample.classes,
+      subjects: sample.subjects,
+      periods: sample.periods,
+    });
+
+    // 1 unique absent student appearing across 2 periods -> 1 Student (2 Entries)
+    const waText = formatWhatsAppAbsenteesText({
+      date: "13 Dec 2026",
+      collegeName: DEFAULT_INSTITUTION_SETTINGS.college_name,
+      departmentName: DEFAULT_INSTITUTION_SETTINGS.department_name,
+      scopeLabel: "All Periods (Period-wise)",
+      absentList: multiPeriodReport.absentItems,
+      leaveList: multiPeriodReport.leaveItems,
+    });
+    expect(waText).toContain("ABSENT (A) — 1 Student (2 Entries)");
+    expect(waText).toContain("ON LEAVE (L) — Counted as Present (1 Student, 2 Entries)");
+
+    // Daily Absentees PDF renders grouped section subheader rows when multiple periods are present
+    const absPdfDoc = buildDailyAbsenteesDocDef({
+      date: "2026-12-13",
+      mode: "period",
+      scopeLabel: "All Periods (Period-wise)",
+      settings: DEFAULT_INSTITUTION_SETTINGS,
+      absentItems: multiPeriodReport.absentItems,
+      leaveItems: multiPeriodReport.leaveItems,
+    });
+    const absPdfJson = JSON.stringify(absPdfDoc);
+    expect(absPdfJson).toContain("P1 (09:00–09:50)");
+    expect(absPdfJson).toContain("P2 (10:00–10:50)");
   });
 });

@@ -404,13 +404,24 @@ export function formatWhatsAppAbsenteesText(params: {
   leaveList: readonly AbsenteesGroupItem[];
 }): string {
   const { date, collegeName, departmentName, scopeLabel, absentList, leaveList } = params;
+  const uniqueAbsentCount = new Set(absentList.map((i) => i.student.id)).size;
+  const uniqueLeaveCount = new Set(leaveList.map((i) => i.student.id)).size;
+  const absentCountLabel =
+    absentList.length > uniqueAbsentCount
+      ? `${uniqueAbsentCount} ${uniqueAbsentCount === 1 ? "Student" : "Students"} (${absentList.length} Entries)`
+      : `${uniqueAbsentCount} ${uniqueAbsentCount === 1 ? "Student" : "Students"}`;
+  const leaveCountLabel =
+    leaveList.length > uniqueLeaveCount
+      ? `${uniqueLeaveCount} ${uniqueLeaveCount === 1 ? "Student" : "Students"}, ${leaveList.length} Entries`
+      : String(uniqueLeaveCount);
+
   const lines: string[] = [
     `*${collegeName}*`,
     `${departmentName}`,
     `*Daily Attendance Notice — ${date}*`,
     `Scope: ${scopeLabel}`,
     "",
-    `*ABSENT (A) — ${absentList.length} ${absentList.length === 1 ? "Student" : "Students"}*`,
+    `*ABSENT (A) — ${absentCountLabel}*`,
   ];
 
   if (absentList.length === 0) {
@@ -426,7 +437,7 @@ export function formatWhatsAppAbsenteesText(params: {
 
   lines.push("");
   lines.push(
-    `*ON LEAVE (L) — Counted as Present (${leaveList.length})*`
+    `*ON LEAVE (L) — Counted as Present (${leaveCountLabel})*`
   );
 
   if (leaveList.length === 0) {

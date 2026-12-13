@@ -547,6 +547,33 @@ export function buildDailyAbsenteesDocDef(
 ): TDocumentDefinitions {
   const formattedDate = formatLongDate(input.date);
 
+  const distinctSectionKeys = new Set(
+    [...input.absentItems, ...input.leaveItems].map(
+      (item) => item.sectionKey ?? item.groupTitle
+    )
+  );
+  const hasMultipleSections = distinctSectionKeys.size > 1;
+
+  const groupBySection = (items: AbsenteesGroupItem[]) => {
+    const sections: Array<{
+      key: string;
+      title: string;
+      items: AbsenteesGroupItem[];
+    }> = [];
+    const byKey = new Map<string, AbsenteesGroupItem[]>();
+    for (const item of items) {
+      const key = item.sectionKey ?? item.groupTitle;
+      let bucket = byKey.get(key);
+      if (!bucket) {
+        bucket = [];
+        byKey.set(key, bucket);
+        sections.push({ key, title: item.groupTitle, items: bucket });
+      }
+      bucket.push(item);
+    }
+    return sections;
+  };
+
   const buildRows = (
     items: AbsenteesGroupItem[],
     statusCode: "A" | "L"
@@ -584,12 +611,36 @@ export function buildDailyAbsenteesDocDef(
       ];
     }
 
-    return [
-      header,
-      ...items.map((item, idx): TableCell[] => {
-        const zebra = idx % 2 === 1 ? COLOR_ZEBRA : undefined;
-        return [
-          { text: String(idx + 1), fontSize: 8.5, color: COLOR_MUTED, alignment: "center", fillColor: zebra },
+    const sections = groupBySection(items);
+    const showSectionSubheaders =
+      hasMultipleSections || sections.length > 1;
+    const bodyRows: TableCell[][] = [header];
+    let serial = 0;
+
+    for (const section of sections) {
+      if (showSectionSubheaders) {
+        bodyRows.push([
+          {
+            text: section.title.toUpperCase(),
+            colSpan: 6,
+            fontSize: 8.5,
+            bold: true,
+            color: COLOR_NAVY,
+            fillColor: "#F6F8FB",
+          },
+          {},
+          {},
+          {},
+          {},
+          {},
+        ]);
+      }
+
+      section.items.forEach((item, secRowIdx) => {
+        serial += 1;
+        const zebra = secRowIdx % 2 === 1 ? COLOR_ZEBRA : undefined;
+        bodyRows.push([
+          { text: String(serial), fontSize: 8.5, color: COLOR_MUTED, alignment: "center", fillColor: zebra },
           { text: item.student.roll_no, fontSize: 8.5, color: COLOR_INK, fillColor: zebra },
           {
             text: item.student.name,
@@ -601,9 +652,11 @@ export function buildDailyAbsenteesDocDef(
           { text: item.classLabel, fontSize: 8.5, color: COLOR_INK, fillColor: zebra },
           { text: item.periodLabels.join(", "), fontSize: 8.5, bold: true, color: COLOR_INK, fillColor: zebra },
           { text: item.subjectLabels.join(", "), fontSize: 8, color: COLOR_MUTED, fillColor: zebra },
-        ];
-      }),
-    ];
+        ]);
+      });
+    }
+
+    return bodyRows;
   };
 
   const content: Content[] = [
@@ -969,10 +1022,13 @@ export function buildMonthlyStatementDocDef(
           fillColor: COLOR_HEADER_BG,
         },
         {
-          text: `Avg: ${formatPercentage(aggregateSummary)}`,
+          text:
+            shortageRows.length > 0
+              ? `${shortageRows.length} Shortage`
+              : "All >= 75%",
           fontSize: 8,
           bold: true,
-          color: COLOR_NAVY,
+          color: shortageRows.length > 0 ? "#C93636" : "#1E7E57",
           fillColor: COLOR_HEADER_BG,
         },
       ]);

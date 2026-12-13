@@ -178,10 +178,11 @@ on conflict (id) do nothing;
 create or replace function private.set_server_updated_at()
 returns trigger
 language plpgsql
+security definer
 set search_path = ''
 as $$
 begin
-  new.server_updated_at := clock_timestamp();
+  new.server_updated_at := pg_catalog.clock_timestamp();
   return new;
 end;
 $$;
@@ -343,3 +344,20 @@ begin
     );
   end loop;
 end $$;
+
+-- 3. Lightweight Keep-Alive Heartbeat RPC (prevents 7-day Supabase free-tier pausing)
+create or replace function public.keepalive()
+returns jsonb
+language sql
+volatile
+security invoker
+set search_path = ''
+as $$
+  select jsonb_build_object(
+    'ok', true,
+    'ts', clock_timestamp()
+  );
+$$;
+
+revoke all on function public.keepalive() from public;
+grant execute on function public.keepalive() to anon, authenticated;

@@ -43,6 +43,7 @@ This repository exports a static PWA bundle (`out/`) with native security and Se
 2. Add faculty users in Supabase Authentication (each user automatically receives an active row in `public.faculty_profiles`).
 3. Either set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` in Cloudflare Pages environment variables, or paste them per device in **Manage → College**.
 4. Faculty sign in via the top-left profile button to enable bidirectional push/pull sync across devices.
+5. **Prevent Free-Tier Auto-Pause:** Add `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` as GitHub repository secrets so [`.github/workflows/supabase-keepalive.yml`](./.github/workflows/supabase-keepalive.yml) pings `public.keepalive()` every Monday and Thursday.
 
 ## Install on Faculty Phones
 - **Android Chrome:** Open the HTTPS `*.pages.dev` URL → tap **Install app** (or **⋮ → Add to Home screen**).

@@ -1,0 +1,62 @@
+name: Supabase Keep-Alive
+
+on:
+  schedule:
+    # Twice weekly (Mon & Thu at 03:17 UTC) so free-tier projects never hit the 7-day pause limit
+    - cron: "17 3 * * 1,4"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping Supabase keepalive RPC
+        env:
+          SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL || secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY || secrets.SUPABASE_ANON_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${SUPABASE_URL}" ] || [ -z "${SUPABASE_KEY}" ]; then
+            if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+              echo "::error::Missing NEXT_PUBLIC_SUPABASE_URL or NEXT_PUBLIC_SUPABASE_ANON_KEY repository secrets."
+              exit 1
+            fi
+            echo "::notice::Supabase secrets not configured; skipping keep-alive ping."
+            exit 0
+          fi
+
+          BASE_URL="${SUPABASE_URL%/}"
+          HEADERS=(-H "apikey: ${SUPABASE_KEY}" -H "Content-Type: application/json")
+          case "${SUPABASE_KEY}" in
+            sb_*)
+              ;;
+            *)
+              HEADERS+=(-H "Authorization: Bearer ${SUPABASE_KEY}")
+              ;;
+          esac
+
+          HTTP_CODE=$(curl -sS --retry 2 --retry-delay 5 --max-time 15 \
+            -o /tmp/keepalive-resp.json \
+            -w "%{http_code}" \
+            -X POST "${BASE_URL}/rest/v1/rpc/keepalive" \
+            "${HEADERS[@]}" \
+            -d '{}')
+
+          echo "HTTP status: ${HTTP_CODE}"
+          cat /tmp/keepalive-resp.json
+          echo ""
+
+          if [ "${HTTP_CODE}" -lt 200 ] || [ "${HTTP_CODE}" -ge 300 ]; then
+            echo "::error::Supabase keepalive RPC failed with HTTP ${HTTP_CODE}"
+            exit 1
+          fi
+
+          if ! grep -Eq '"ok"[[:space:]]*:[[:space:]]*true' /tmp/keepalive-resp.json; then
+            echo "::error::Unexpected keepalive response payload."
+            exit 1
+          fi
