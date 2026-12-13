@@ -33,6 +33,8 @@ import {
 import {
   pullFromSupabase,
   pushPendingQueue,
+  resolveEmailRedirectTo,
+  signUpFaculty,
   sortAndDedupeSyncQueue,
 } from "@/lib/sync";
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -1393,5 +1395,53 @@ describe("Hardening Verification Suite (Period Absentees, Paginated Sync, Quick 
     const absPdfJson = JSON.stringify(absPdfDoc);
     expect(absPdfJson).toContain("P1 (09:00–09:50)");
     expect(absPdfJson).toContain("P2 (10:00–10:50)");
+  });
+
+  it("passes dynamic browser origin as emailRedirectTo in signUpFaculty", async () => {
+    expect(resolveEmailRedirectTo()).toBeUndefined();
+
+    const capturedOptions: Array<Record<string, unknown>> = [];
+    const mockAuthClient = {
+      auth: {
+        signUp: async (args: {
+          email: string;
+          password: string;
+          options?: Record<string, unknown>;
+        }) => {
+          capturedOptions.push(args.options ?? {});
+          return {
+            data: { user: null, session: null },
+            error: null,
+          };
+        },
+      },
+    } as unknown as SupabaseClient;
+
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: { location: { origin: string } } }).window = {
+      location: { origin: "https://mt-tiyi-college-attendance.pages.dev" },
+    };
+
+    try {
+      expect(resolveEmailRedirectTo()).toBe(
+        "https://mt-tiyi-college-attendance.pages.dev/"
+      );
+      const res = await signUpFaculty(
+        "faculty@example.edu",
+        "secret123",
+        "Prof. Test",
+        mockAuthClient
+      );
+      expect(res.needsEmailConfirmation).toBe(true);
+      expect(capturedOptions[0]?.emailRedirectTo).toBe(
+        "https://mt-tiyi-college-attendance.pages.dev/"
+      );
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
   });
 });

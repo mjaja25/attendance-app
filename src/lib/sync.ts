@@ -100,6 +100,13 @@ export function getSupabaseClient(): SupabaseClient | null {
   return cachedClient;
 }
 
+export function resolveEmailRedirectTo(): string | undefined {
+  if (typeof window === "undefined") return undefined;
+  const origin = window.location?.origin?.trim();
+  if (!origin || origin === "null") return undefined;
+  return `${origin}/`;
+}
+
 export async function getCloudAuthState(): Promise<CloudAuthState> {
   const client = getSupabaseClient();
   if (!client) {
@@ -112,22 +119,53 @@ export async function getCloudAuthState(): Promise<CloudAuthState> {
     return { configured: true, user: null };
   }
 
-  const settings = getInstitutionSettings();
-  const fallbackName =
+  const currentSettings = getInstitutionSettings();
+  const sessionEmail = sessionUser.email ?? currentSettings.auth_email ?? "";
+  let fallbackName =
     (sessionUser.user_metadata?.display_name as string | undefined)?.trim() ||
-    settings.faculty_name ||
+    currentSettings.faculty_name ||
     sessionUser.email?.split("@")[0] ||
     "Faculty";
-  const role =
-    settings.auth_role === "hod" || settings.auth_role === "admin"
-      ? settings.auth_role
+  let role: "faculty" | "hod" | "admin" =
+    currentSettings.auth_role === "hod" || currentSettings.auth_role === "admin"
+      ? currentSettings.auth_role
       : "faculty";
+
+  const needsProfileSync =
+    Boolean(sessionEmail) && currentSettings.auth_email !== sessionEmail;
+  const isOnline = typeof navigator === "undefined" || navigator.onLine;
+  if (needsProfileSync && isOnline) {
+    try {
+      const profile = await ensureAndLoadFacultyProfile(
+        client,
+        sessionUser.id,
+        sessionEmail,
+        fallbackName
+      );
+      fallbackName = profile.displayName;
+      role = profile.role;
+      updateInstitutionSettings({
+        faculty_name: profile.displayName,
+        department_name:
+          profile.departmentName ?? currentSettings.department_name,
+        auth_email: sessionEmail,
+        auth_role: profile.role,
+      });
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        err.message.toLowerCase().includes("deactivated")
+      ) {
+        return { configured: true, user: null };
+      }
+    }
+  }
 
   return {
     configured: true,
     user: {
       id: sessionUser.id,
-      email: sessionUser.email ?? settings.auth_email ?? "",
+      email: sessionEmail,
       displayName: fallbackName,
       role,
     },
@@ -224,9 +262,10 @@ export async function signInFaculty(
 export async function signUpFaculty(
   email: string,
   password: string,
-  displayName: string
+  displayName: string,
+  clientOverride?: SupabaseClient
 ): Promise<{ needsEmailConfirmation: boolean; user: CloudAuthUser | null }> {
-  const client = getSupabaseClient();
+  const client = clientOverride ?? getSupabaseClient();
   if (!client) {
     throw new Error("Supabase URL and Anon Key are not configured.");
   }
@@ -237,11 +276,13 @@ export async function signUpFaculty(
     throw new Error("Provide Display Name, Email, and a password (6+ characters).");
   }
 
+  const emailRedirectTo = resolveEmailRedirectTo();
   const { data, error } = await client.auth.signUp({
     email: cleanEmail,
     password,
     options: {
       data: { display_name: cleanName },
+      ...(emailRedirectTo ? { emailRedirectTo } : {}),
     },
   });
   if (error) {

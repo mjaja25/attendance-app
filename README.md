@@ -40,10 +40,11 @@ This repository exports a static PWA bundle (`out/`) with native security and Se
 ## Optional Multi-Teacher Supabase Sync & Auth
 
 1. Create a free Supabase project and run [`supabase/schema.sql`](./supabase/schema.sql) in the SQL Editor.
-2. Add faculty users in Supabase Authentication (each user automatically receives an active row in `public.faculty_profiles`).
-3. Either set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` in Cloudflare Pages environment variables, or paste them per device in **Manage → College**.
-4. Faculty sign in via the top-left profile button to enable bidirectional push/pull sync across devices.
-5. **Prevent Free-Tier Auto-Pause:** Add `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` as GitHub repository secrets so [`.github/workflows/supabase-keepalive.yml`](./.github/workflows/supabase-keepalive.yml) pings `public.keepalive()` every Monday and Thursday.
+2. In Supabase **Authentication → URL Configuration**, set **Site URL** to your deployed app URL (e.g. `https://mt-tiyi-college-attendance.pages.dev`) and add `https://mt-tiyi-college-attendance.pages.dev/**` to **Redirect URLs** so confirmation links do not redirect to `localhost:3000`.
+3. Add faculty users in Supabase Authentication (each user automatically receives an active row in `public.faculty_profiles`).
+4. Either set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` in Cloudflare Pages environment variables, or paste them per device in **Manage → College**.
+5. Faculty sign in via the top-left profile button to enable bidirectional push/pull sync across devices.
+6. **Prevent Free-Tier Auto-Pause:** Add `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` as GitHub repository secrets so [`.github/workflows/supabase-keepalive.yml`](./.github/workflows/supabase-keepalive.yml) pings `public.keepalive()` every Monday and Thursday.
 
 ## Install on Faculty Phones
 - **Android Chrome:** Open the HTTPS `*.pages.dev` URL → tap **Install app** (or **⋮ → Add to Home screen**).
