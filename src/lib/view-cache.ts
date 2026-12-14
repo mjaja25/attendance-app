@@ -6,14 +6,18 @@ import type {
   PeriodRecord,
   SemesterRecord,
   StudentRecord,
+  SubjectEnrollmentRecord,
   SubjectRecord,
+  TimetableSlotRecord,
 } from "./types";
 
 export interface ActiveMasterListsSnapshot {
   semesters: SemesterRecord[];
   classes: ClassRecord[];
   subjects: SubjectRecord[];
+  subjectEnrollments: SubjectEnrollmentRecord[];
   periods: PeriodRecord[];
+  timetableSlots: TimetableSlotRecord[];
 }
 
 export interface AllMasterListsSnapshot extends ActiveMasterListsSnapshot {
@@ -24,10 +28,13 @@ export interface RollCallSessionSnapshot {
   contextKey: string;
   existingSession: AttendanceSessionRecord | null;
   existingRecords: AttendanceRecord[];
+  allStudents: StudentRecord[];
   classStudents: StudentRecord[];
+  sameDaySessions: AttendanceSessionRecord[];
+  sameDayRecords: AttendanceRecord[];
   monthLockRecord: LockedMonthRecord | null;
-  monthSessionsForClass: AttendanceSessionRecord[];
-  monthRecordsForClass: AttendanceRecord[];
+  monthSessionsForSubject: AttendanceSessionRecord[];
+  monthRecordsForSubject: AttendanceRecord[];
 }
 
 export interface AbsenteesDaySnapshot {
@@ -43,6 +50,7 @@ export interface MonthlyReportSnapshot {
   filteredRecords: AttendanceRecord[];
   studentsForReport: StudentRecord[];
   monthLockRecord: LockedMonthRecord | null;
+  hostClassLockRecord?: LockedMonthRecord | null;
 }
 
 export const viewCache: {
@@ -51,12 +59,16 @@ export const viewCache: {
     semesters: SemesterRecord[];
     allClasses: ClassRecord[];
     subjects: SubjectRecord[];
+    subjectEnrollments: SubjectEnrollmentRecord[];
     periods: PeriodRecord[];
   } | null;
   monthlyMaster: {
     semesters: SemesterRecord[];
     allClasses: ClassRecord[];
     allSubjects: SubjectRecord[];
+    activeSubjects: SubjectRecord[];
+    subjectEnrollments: SubjectEnrollmentRecord[];
+    students: Array<Pick<StudentRecord, "id" | "class_id" | "is_archived">>;
     periods: PeriodRecord[];
     sessionMonths: string[];
   } | null;

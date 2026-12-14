@@ -9,6 +9,7 @@ import {
   calculateAttendanceSummary,
   calculateSummaryFromStatuses,
   formatPercentage,
+  formatPercentageOrDash,
 } from "./attendance-math";
 import {
   MTC_CREST_DATA_URL,
@@ -22,6 +23,7 @@ import type {
   AttendanceStatus,
   ClassRecord,
   InstitutionSettings,
+  MonthlyPaperScope,
   MonthlyStudentSummary,
   PeriodRecord,
   SemesterRecord,
@@ -65,6 +67,7 @@ export interface DailyAbsenteesPdfInput {
 export interface MonthlyStatementPdfInput {
   month: string;
   mode: "class-wise" | "subject-wise";
+  paperScope?: MonthlyPaperScope;
   settings: InstitutionSettings;
   semesterName: string;
   className: string;
@@ -700,7 +703,15 @@ export function buildDailyAbsenteesDocDef(
           },
           { text: item.classLabel, fontSize: 8.5, color: COLOR_INK, fillColor: zebra },
           { text: item.periodLabels.join(", "), fontSize: 8.5, bold: true, color: COLOR_INK, fillColor: zebra },
-          { text: item.subjectLabels.join(", "), fontSize: 8, color: COLOR_MUTED, fillColor: zebra },
+          {
+            text:
+              statusCode === "L" && item.leaveNotes && item.leaveNotes.length > 0
+                ? `${item.subjectLabels.join(", ")} (${item.leaveNotes.join(", ")})`
+                : item.subjectLabels.join(", "),
+            fontSize: 8,
+            color: COLOR_MUTED,
+            fillColor: zebra,
+          },
         ]);
       });
     }
@@ -840,7 +851,11 @@ export function buildMonthlyStatementDocDef(
           "Report Type",
           input.mode === "subject-wise"
             ? `Subject-wise: ${input.subjectName ?? "Subject"}`
-            : "Class-wise (All Subjects)",
+            : input.paperScope === "core"
+              ? "Class-wise (Core & Whole-Class Papers)"
+              : input.paperScope === "custom"
+                ? "Class-wise (Elective / Custom Papers)"
+                : "Class-wise (All Subjects)",
           "Register Status",
           lockText,
           "Prepared By",
@@ -931,7 +946,7 @@ export function buildMonthlyStatementDocDef(
               { text: String(row.leave), fontSize: 8, color: "#B45309", alignment: "right", fillColor: rowBg },
               { text: String(row.absent), fontSize: 8, color: "#C93636", alignment: "right", fillColor: rowBg },
               {
-                text: formatPercentage(row),
+                text: formatPercentageOrDash(row),
                 fontSize: 8,
                 bold: true,
                 color: row.held === 0 ? COLOR_MUTED : row.isShortage ? "#C93636" : "#1E7E57",
@@ -971,7 +986,7 @@ export function buildMonthlyStatementDocDef(
           { text: String(totalPresent), fontSize: 8, bold: true, color: COLOR_NAVY, fillColor: COLOR_HEADER_BG, alignment: "right" },
           { text: String(totalLeave), fontSize: 8, bold: true, color: "#B45309", fillColor: COLOR_HEADER_BG, alignment: "right" },
           { text: String(totalAbsent), fontSize: 8, bold: true, color: "#C93636", fillColor: COLOR_HEADER_BG, alignment: "right" },
-          { text: formatPercentage(aggregateSummary), fontSize: 8, bold: true, color: COLOR_NAVY, fillColor: COLOR_HEADER_BG, alignment: "right" },
+          { text: formatPercentageOrDash(aggregateSummary), fontSize: 8, bold: true, color: aggregateSummary.held === 0 ? COLOR_MUTED : COLOR_NAVY, fillColor: COLOR_HEADER_BG, alignment: "right" },
         ];
         bodyRows.push(closingRow);
       }
@@ -1031,7 +1046,7 @@ export function buildMonthlyStatementDocDef(
           { text: String(row.leave), fontSize: 8.5, color: "#B45309", alignment: "right", fillColor: rowBg },
           { text: String(row.absent), fontSize: 8.5, color: "#C93636", alignment: "right", fillColor: rowBg },
           {
-            text: formatPercentage(row),
+            text: formatPercentageOrDash(row),
             fontSize: 8.5,
             bold: true,
             color: pctColor,
@@ -1065,21 +1080,33 @@ export function buildMonthlyStatementDocDef(
         { text: String(totalLeave), fontSize: 8.5, bold: true, color: "#B45309", alignment: "right", fillColor: COLOR_HEADER_BG },
         { text: String(totalAbsent), fontSize: 8.5, bold: true, color: "#C93636", alignment: "right", fillColor: COLOR_HEADER_BG },
         {
-          text: formatPercentage(aggregateSummary),
+          text: formatPercentageOrDash(aggregateSummary),
           fontSize: 8.5,
           bold: true,
-          color: aggregateSummary.isShortage ? "#C93636" : "#1E7E57",
+          color:
+            aggregateSummary.held === 0
+              ? COLOR_MUTED
+              : aggregateSummary.isShortage
+                ? "#C93636"
+                : "#1E7E57",
           alignment: "right",
           fillColor: COLOR_HEADER_BG,
         },
         {
           text:
-            shortageRows.length > 0
-              ? `${shortageRows.length} Shortage`
-              : "All >= 75%",
+            aggregateSummary.held === 0
+              ? "No Sessions"
+              : shortageRows.length > 0
+                ? `${shortageRows.length} Shortage`
+                : "All >= 75%",
           fontSize: 8,
           bold: true,
-          color: shortageRows.length > 0 ? "#C93636" : "#1E7E57",
+          color:
+            aggregateSummary.held === 0
+              ? COLOR_MUTED
+              : shortageRows.length > 0
+                ? "#C93636"
+                : "#1E7E57",
           fillColor: COLOR_HEADER_BG,
         },
       ]);

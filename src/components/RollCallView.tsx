@@ -7,21 +7,34 @@ import {
   Check,
   CheckCheck,
   ChevronDown,
+  AlertTriangle,
   Plus,
   Search,
   X,
 } from "lucide-react";
 import {
+  PAPER_TYPE_OPTIONS,
+  formatSubjectOptionLabel,
+  getAcademicDayOfWeek,
+  getDayOfWeekLabel,
+  getSubjectEnrollmentMode,
+  normalizeFacultyMatchKey,
+  resolveEnrolledStudentIdsForSubject,
+} from "@/lib/academic";
+import {
   buildBaselineNoteMap,
   buildBaselineStatusMap,
   buildMonthlyConsolidation,
   calculateSummaryFromStatuses,
+  detectPeriodSessionConflicts,
   getEffectiveStudentsForSession,
   getMonogramInitial,
   hasUnsavedRegisterChanges,
   mergeNewStudentsIntoNoteMap,
   mergeNewStudentsIntoStatusMap,
+  rankCopyPreviousPeriodCandidate,
 } from "@/lib/attendance-math";
+import { getCachedDepartmentNames } from "@/lib/departments";
 import {
   formatShortDate,
   formatTimeStampShort,
@@ -34,6 +47,8 @@ import {
   saveAttendanceRegister,
   seedDatabaseWithSample,
   seedStarterMasterData,
+  setAttendanceSessionArchived,
+  upsertSubject,
 } from "@/lib/db";
 import { triggerHaptic } from "@/lib/haptics";
 import { generateDailyAttendancePdf } from "@/lib/pdf-generator";
@@ -47,14 +62,18 @@ import type {
   AttendanceSessionRecord,
   AttendanceStatus,
   ClassRecord,
+  EnrollmentMode,
   PeriodRecord,
   SemesterRecord,
   StudentRecord,
+  SubjectEnrollmentRecord,
+  SubjectPaperType,
   SubjectRecord,
+  TimetableSlotRecord,
 } from "@/lib/types";
 import { AppShell } from "./AppShell";
 import { useInstitutionSettings } from "./FacultyModal";
-import { LockMonthIcon, PdfExportIcon } from "./Icons";
+import { ArchiveIcon, LockMonthIcon, PdfExportIcon } from "./Icons";
 import { InlineFilterStrip, InlineSelectSlot } from "./InlineFilterStrip";
 import { SyncStatusChip } from "./SyncStatusChip";
 import { useAppBootstrap } from "./useAppBootstrap";
@@ -69,7 +88,9 @@ const LEAVE_REASON_PRESETS = [
 const EMPTY_SEMESTERS: SemesterRecord[] = [];
 const EMPTY_CLASSES: ClassRecord[] = [];
 const EMPTY_SUBJECTS: SubjectRecord[] = [];
+const EMPTY_ENROLLMENTS: SubjectEnrollmentRecord[] = [];
 const EMPTY_PERIODS: PeriodRecord[] = [];
+const EMPTY_TIMETABLE: TimetableSlotRecord[] = [];
 const EMPTY_STUDENTS: StudentRecord[] = [];
 const EMPTY_RECORDS: AttendanceRecord[] = [];
 const EMPTY_SESSIONS: AttendanceSessionRecord[] = [];
@@ -290,6 +311,7 @@ export function RollCallView() {
     refreshAuthState,
   } = useAppBootstrap();
   const settings = useInstitutionSettings();
+  const actorName = authState.user?.displayName || settings.faculty_name || "Faculty";
   const [facultyModalOpen, setFacultyModalOpen] = useState(false);
 
   const [selectedDate, setSelectedDate] = useState<string>(() =>
@@ -299,6 +321,7 @@ export function RollCallView() {
   const [selectedClassId, setSelectedClassId] = useState<string>("");
   const [selectedSubjectId, setSelectedSubjectId] = useState<string>("");
   const [selectedPeriodId, setSelectedPeriodId] = useState<string>("");
+  const [scheduleScope, setScheduleScope] = useState<"mine" | "all">("all");
 
   const [statusMap, setStatusMap] = useState<Record<string, AttendanceStatus>>(
     {}
@@ -318,7 +341,17 @@ export function RollCallView() {
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [newRollNo, setNewRollNo] = useState("");
   const [newStudentName, setNewStudentName] = useState("");
+  const [enrollInCustomSubject, setEnrollInCustomSubject] = useState(true);
   const [addError, setAddError] = useState<string | null>(null);
+
+  const [addSubjectModalOpen, setAddSubjectModalOpen] = useState(false);
+  const [newSubjName, setNewSubjName] = useState("");
+  const [newSubjCode, setNewSubjCode] = useState("");
+  const [newSubjType, setNewSubjType] = useState<SubjectPaperType>("core");
+  const [newSubjDept, setNewSubjDept] = useState("");
+  const [newSubjMode, setNewSubjMode] = useState<EnrollmentMode>("class");
+  const [newSubjError, setNewSubjError] = useState<string | null>(null);
+  const [archiveSessionConfirmOpen, setArchiveSessionConfirmOpen] = useState(false);
 
   const [saveSheetOpen, setSaveSheetOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -368,11 +401,20 @@ export function RollCallView() {
 
   const masterData = useLiveQuery(
     async (): Promise<ActiveMasterListsSnapshot> => {
-      const [rawSems, rawClasses, rawSubjects, rawPeriods] = await Promise.all([
+      const [
+        rawSems,
+        rawClasses,
+        rawSubjects,
+        rawEnrollments,
+        rawPeriods,
+        rawTimetable,
+      ] = await Promise.all([
         db.semesters.toArray(),
         db.classes.toArray(),
         db.subjects.toArray(),
+        db.subject_enrollments.toArray(),
         db.periods.toArray(),
+        db.timetable_slots.toArray(),
       ]);
       const snapshot: ActiveMasterListsSnapshot = {
         semesters: rawSems
@@ -384,9 +426,11 @@ export function RollCallView() {
         subjects: rawSubjects
           .filter((r) => !r.is_archived)
           .sort((a, b) => a.sort_order - b.sort_order),
+        subjectEnrollments: rawEnrollments,
         periods: rawPeriods
           .filter((r) => !r.is_archived)
           .sort((a, b) => a.sort_order - b.sort_order),
+        timetableSlots: rawTimetable.filter((r) => !r.is_archived),
       };
       viewCache.activeMaster = snapshot;
       return snapshot;
@@ -398,7 +442,9 @@ export function RollCallView() {
   const semesters = masterData?.semesters ?? EMPTY_SEMESTERS;
   const allClasses = masterData?.classes ?? EMPTY_CLASSES;
   const allSubjects = masterData?.subjects ?? EMPTY_SUBJECTS;
+  const subjectEnrollments = masterData?.subjectEnrollments ?? EMPTY_ENROLLMENTS;
   const periods = masterData?.periods ?? EMPTY_PERIODS;
+  const timetableSlots = masterData?.timetableSlots ?? EMPTY_TIMETABLE;
 
   const activeSemId = useMemo(() => {
     if (semesters.some((s) => s.id === selectedSemId)) return selectedSemId;
@@ -464,95 +510,111 @@ export function RollCallView() {
 
   const sessionData = useLiveQuery(
     async (): Promise<RollCallSessionSnapshot> => {
-      if (!selectedDate || !activeClassId || !activeSubjectId || !activePeriodId) {
+      if (!selectedDate || !activeClassId) {
         const emptySnapshot: RollCallSessionSnapshot = {
           contextKey: queriedContextKey,
           existingSession: null,
           existingRecords: EMPTY_RECORDS,
+          allStudents: EMPTY_STUDENTS,
           classStudents: EMPTY_STUDENTS,
+          sameDaySessions: EMPTY_SESSIONS,
+          sameDayRecords: EMPTY_RECORDS,
           monthLockRecord: null,
-          monthSessionsForClass: EMPTY_SESSIONS,
-          monthRecordsForClass: EMPTY_RECORDS,
+          monthSessionsForSubject: EMPTY_SESSIONS,
+          monthRecordsForSubject: EMPTY_RECORDS,
         };
         viewCache.rollCallSession = emptySnapshot;
         return emptySnapshot;
       }
 
       const [
-        matchingSessions,
-        inClassStudents,
+        allStudents,
+        sameDaySessionsRaw,
         specificLock,
         globalLock,
-        allSessionsForClass,
+        subjectMonthSessionsRaw,
       ] = await Promise.all([
-        db.attendance_sessions
-          .where("[date+class_id+subject_id+period_id]")
-          .equals([selectedDate, activeClassId, activeSubjectId, activePeriodId])
-          .toArray(),
-        db.students.where("class_id").equals(activeClassId).toArray(),
+        db.students.toArray(),
+        db.attendance_sessions.where("date").equals(selectedDate).toArray(),
         db.locked_months.get(`${selectedYearMonth}__${activeClassId}`),
         db.locked_months.get(`${selectedYearMonth}__ALL`),
-        db.attendance_sessions.where("class_id").equals(activeClassId).toArray(),
+        activeSubjectId
+          ? db.attendance_sessions
+              .where("subject_id")
+              .equals(activeSubjectId)
+              .toArray()
+          : Promise.resolve(EMPTY_SESSIONS),
       ]);
 
-      const existingSession = matchingSessions.find((s) => !s.is_archived) ?? null;
-      const monthLockRecord = specificLock?.is_locked
-        ? specificLock
-        : globalLock?.is_locked
-          ? globalLock
+      const classStudents = allStudents.filter((s) => s.class_id === activeClassId);
+      const sameDaySessions = sameDaySessionsRaw.filter((s) => !s.is_archived);
+      const existingSession =
+        activeSubjectId && activePeriodId
+          ? sameDaySessions.find(
+              (s) =>
+                s.class_id === activeClassId &&
+                s.subject_id === activeSubjectId &&
+                s.period_id === activePeriodId
+            ) ?? null
           : null;
 
-      const monthSessionsForClass = selectedYearMonth
-        ? allSessionsForClass.filter(
-            (s) => !s.is_archived && s.date.startsWith(selectedYearMonth)
-          )
-        : EMPTY_SESSIONS;
+      const monthLockRecord = globalLock?.is_locked
+        ? globalLock
+        : specificLock?.is_locked
+          ? specificLock
+          : null;
 
-      const sessionIds = Array.from(
+      const monthSessionsForSubject =
+        activeSubjectId && selectedYearMonth
+          ? subjectMonthSessionsRaw.filter(
+              (s) => !s.is_archived && s.date.startsWith(selectedYearMonth)
+            )
+          : EMPTY_SESSIONS;
+
+      const sessionIdsToFetch = Array.from(
         new Set([
-          ...monthSessionsForClass.map((s) => s.id),
+          ...sameDaySessions.map((s) => s.id),
+          ...monthSessionsForSubject.map((s) => s.id),
           ...(existingSession ? [existingSession.id] : []),
         ])
       );
 
       const allRecordsForSessions =
-        sessionIds.length > 0
-          ? await db.attendance_records.where("session_id").anyOf(sessionIds).toArray()
+        sessionIdsToFetch.length > 0
+          ? await db.attendance_records
+              .where("session_id")
+              .anyOf(sessionIdsToFetch)
+              .toArray()
           : EMPTY_RECORDS;
 
-      const monthSessionIdSet = new Set(monthSessionsForClass.map((s) => s.id));
+      const sameDayIdSet = new Set(sameDaySessions.map((s) => s.id));
+      const monthSubjectIdSet = new Set(monthSessionsForSubject.map((s) => s.id));
+
+      const sameDayRecords =
+        sameDaySessions.length > 0
+          ? allRecordsForSessions.filter((r) => sameDayIdSet.has(r.session_id))
+          : EMPTY_RECORDS;
       const existingRecords = existingSession
-        ? allRecordsForSessions.filter((r) => r.session_id === existingSession.id)
+        ? sameDayRecords.filter((r) => r.session_id === existingSession.id)
         : EMPTY_RECORDS;
-      const monthRecordsForClass =
-        monthSessionsForClass.length > 0
-          ? allRecordsForSessions.filter((r) => monthSessionIdSet.has(r.session_id))
-          : EMPTY_RECORDS;
-
-      const inClassIds = new Set(inClassStudents.map((s) => s.id));
-      const missingIds = Array.from(
-        new Set(
-          existingRecords
-            .map((r) => r.student_id)
-            .filter((id) => !inClassIds.has(id))
-        )
-      );
-      const extras =
-        missingIds.length > 0
-          ? (await db.students.bulkGet(missingIds)).filter(
-              (s): s is StudentRecord => Boolean(s)
+      const monthRecordsForSubject =
+        monthSessionsForSubject.length > 0
+          ? allRecordsForSessions.filter((r) =>
+              monthSubjectIdSet.has(r.session_id)
             )
-          : EMPTY_STUDENTS;
+          : EMPTY_RECORDS;
 
       const snapshot: RollCallSessionSnapshot = {
         contextKey: queriedContextKey,
         existingSession,
         existingRecords,
-        classStudents:
-          extras.length > 0 ? [...inClassStudents, ...extras] : inClassStudents,
+        allStudents,
+        classStudents,
+        sameDaySessions,
+        sameDayRecords,
         monthLockRecord,
-        monthSessionsForClass,
-        monthRecordsForClass,
+        monthSessionsForSubject,
+        monthRecordsForSubject,
       };
       viewCache.rollCallSession = snapshot;
       return snapshot;
@@ -568,44 +630,187 @@ export function RollCallView() {
     viewCache.rollCallSession ?? undefined
   );
 
-  const existingSession = sessionData?.existingSession ?? null;
-  const existingRecords = sessionData?.existingRecords ?? EMPTY_RECORDS;
-  const classStudents = sessionData?.classStudents ?? EMPTY_STUDENTS;
-  const monthLockRecord = sessionData?.monthLockRecord ?? null;
-  const monthSessionsForClass =
-    sessionData?.monthSessionsForClass ?? EMPTY_SESSIONS;
-  const monthRecordsForClass = sessionData?.monthRecordsForClass ?? EMPTY_RECORDS;
+  const isContextReady =
+    Boolean(sessionData) && sessionData?.contextKey === queriedContextKey;
 
-  const scopedClassStudents = useMemo(() => {
-    const existingIds = new Set(existingRecords.map((r) => r.student_id));
-    return classStudents.filter(
-      (s) => s.class_id === activeClassId || existingIds.has(s.id)
-    );
-  }, [classStudents, activeClassId, existingRecords]);
+  const existingSession = isContextReady ? sessionData.existingSession : null;
+  const existingRecords = isContextReady ? sessionData.existingRecords : EMPTY_RECORDS;
+  const allStudents = isContextReady ? sessionData.allStudents : EMPTY_STUDENTS;
+  const classStudents = isContextReady ? sessionData.classStudents : EMPTY_STUDENTS;
+  const sameDaySessions = isContextReady ? sessionData.sameDaySessions : EMPTY_SESSIONS;
+  const sameDayRecords = isContextReady ? sessionData.sameDayRecords : EMPTY_RECORDS;
+  const monthLockRecord = isContextReady ? sessionData.monthLockRecord : null;
+  const monthSessionsForSubject = isContextReady
+    ? sessionData.monthSessionsForSubject
+    : EMPTY_SESSIONS;
+  const monthRecordsForSubject = isContextReady
+    ? sessionData.monthRecordsForSubject
+    : EMPTY_RECORDS;
 
+  const sameDayRecordsBySession = useMemo(() => {
+    const map = new Map<string, AttendanceRecord[]>();
+    for (const r of sameDayRecords) {
+      const list = map.get(r.session_id) ?? [];
+      list.push(r);
+      map.set(r.session_id, list);
+    }
+    return map;
+  }, [sameDayRecords]);
+
+  // Subject-scoped monthly % per student (fixes mixing other subjects' absences!)
   const monthlyPercentByStudentId = useMemo(() => {
+    if (!activeSubject) return new Map<string, { held: number; percentage: number }>();
     const consolidated = buildMonthlyConsolidation({
-      students: scopedClassStudents,
+      students: allStudents,
       classId: activeClassId,
-      sessions: monthSessionsForClass,
-      records: monthRecordsForClass,
+      sessions: monthSessionsForSubject,
+      records: monthRecordsForSubject,
+      subject: activeSubject,
+      subjects: allSubjects,
+      enrollments: subjectEnrollments,
     });
     const map = new Map<string, { held: number; percentage: number }>();
     for (const row of consolidated) {
       map.set(row.student.id, { held: row.held, percentage: row.percentage });
     }
     return map;
-  }, [scopedClassStudents, activeClassId, monthSessionsForClass, monthRecordsForClass]);
+  }, [
+    allStudents,
+    activeClassId,
+    monthSessionsForSubject,
+    monthRecordsForSubject,
+    activeSubject,
+    allSubjects,
+    subjectEnrollments,
+  ]);
 
   const effectiveStudents = useMemo(
     () =>
       getEffectiveStudentsForSession({
-        allClassStudents: scopedClassStudents,
+        allClassStudents: classStudents,
+        allStudents,
         subject: activeSubject,
+        enrollments: subjectEnrollments,
         existingRecords,
       }),
-    [scopedClassStudents, activeSubject, existingRecords]
+    [classStudents, allStudents, activeSubject, subjectEnrollments, existingRecords]
   );
+
+  const periodConflicts = useMemo(() => {
+    if (!activeClassId || !activeSubjectId || !activePeriodId || !isContextReady) {
+      return [];
+    }
+    return detectPeriodSessionConflicts({
+      date: selectedDate,
+      classId: activeClassId,
+      subjectId: activeSubjectId,
+      periodId: activePeriodId,
+      targetStudentIds: effectiveStudents.map((s) => s.id),
+      sameDaySessions,
+      subjects: allSubjects,
+      recordsBySessionId: sameDayRecordsBySession,
+      enrollments: subjectEnrollments,
+    });
+  }, [
+    activeClassId,
+    activeSubjectId,
+    activePeriodId,
+    isContextReady,
+    selectedDate,
+    effectiveStudents,
+    sameDaySessions,
+    allSubjects,
+    sameDayRecordsBySession,
+    subjectEnrollments,
+  ]);
+
+  const blockingConflict = periodConflicts.find((c) => c.kind !== "parallel_allowed") ?? null;
+  const parallelNotices = periodConflicts.filter((c) => c.kind === "parallel_allowed");
+
+  // Weekday timetable slots quick-picker
+  const activeDayOfWeek = useMemo(
+    () => getAcademicDayOfWeek(selectedDate),
+    [selectedDate]
+  );
+  const facultyMatchKey = useMemo(
+    () => normalizeFacultyMatchKey(actorName),
+    [actorName]
+  );
+  const todayScheduleSlots = useMemo(() => {
+    if (!activeDayOfWeek || timetableSlots.length === 0) return [];
+    const perMap = new Map(periods.map((p) => [p.id, p]));
+    const clsMap = new Map(allClasses.map((c) => [c.id, c]));
+    const subMap = new Map(allSubjects.map((s) => [s.id, s]));
+
+    const validSlots = timetableSlots
+      .filter((slot) => {
+        if (slot.day_of_week !== activeDayOfWeek) return false;
+        return (
+          perMap.has(slot.period_id) &&
+          clsMap.has(slot.class_id) &&
+          subMap.has(slot.subject_id)
+        );
+      })
+      .sort(
+        (a, b) =>
+          (perMap.get(a.period_id)?.sort_order ?? 99) -
+            (perMap.get(b.period_id)?.sort_order ?? 99) ||
+          (clsMap.get(a.class_id)?.sort_order ?? 99) -
+            (clsMap.get(b.class_id)?.sort_order ?? 99)
+      );
+
+    const multiSemesterSchedule =
+      new Set(validSlots.map((slot) => slot.semester_id)).size > 1;
+    const semMap = new Map(semesters.map((s) => [s.id, s.name]));
+
+    return validSlots.map((slot) => {
+      const saved = sameDaySessions.some(
+        (s) =>
+          s.class_id === slot.class_id &&
+          s.subject_id === slot.subject_id &&
+          s.period_id === slot.period_id
+      );
+      const isMine =
+        (authState.user?.id && slot.faculty_user_id === authState.user.id) ||
+        (Boolean(facultyMatchKey) &&
+          normalizeFacultyMatchKey(slot.faculty_name) === facultyMatchKey);
+      const baseClassName = clsMap.get(slot.class_id)?.name ?? "Class";
+      const semName = multiSemesterSchedule ? semMap.get(slot.semester_id) : "";
+      return {
+        slot,
+        periodName: perMap.get(slot.period_id)?.name ?? "P",
+        className: semName ? `${semName} ${baseClassName}` : baseClassName,
+        subjectCode: subMap.get(slot.subject_id)?.code || subMap.get(slot.subject_id)?.name || "Subj",
+        saved,
+        isMine,
+      };
+    });
+  }, [
+    activeDayOfWeek,
+    timetableSlots,
+    periods,
+    semesters,
+    allClasses,
+    allSubjects,
+    sameDaySessions,
+    authState.user?.id,
+    facultyMatchKey,
+  ]);
+  const hasMyScheduleSlots = todayScheduleSlots.some((x) => x.isMine);
+  const visibleScheduleSlots =
+    scheduleScope === "mine" && hasMyScheduleSlots
+      ? todayScheduleSlots.filter((x) => x.isMine)
+      : todayScheduleSlots;
+
+  const enrolledCountBySubjectId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const s of allSubjects) {
+      if (getSubjectEnrollmentMode(s) === "custom") {
+        map.set(s.id, resolveEnrolledStudentIdsForSubject(s, subjectEnrollments).length);
+      }
+    }
+    return map;
+  }, [allSubjects, subjectEnrollments]);
 
   const loadedRecordsSignature = useMemo(
     () =>
@@ -650,111 +855,68 @@ export function RollCallView() {
   const hasUnsavedChanges = useMemo(
     () =>
       !isLocked &&
+      Boolean(activeSubjectId) &&
       hasUnsavedRegisterChanges({
         students: effectiveStudents,
         statusMap,
         noteMap,
         existingRecords,
       }),
-    [isLocked, effectiveStudents, statusMap, noteMap, existingRecords]
+    [isLocked, activeSubjectId, effectiveStudents, statusMap, noteMap, existingRecords]
   );
 
-  // Query earlier saved session for the same date & class (Copy Previous Period shortcut)
-  const prevPeriodSessionData = useLiveQuery(
-    async (): Promise<{
-      sessionId: string;
-      periodName: string;
-      records: AttendanceRecord[];
-    } | null> => {
-      if (
-        !selectedDate ||
-        !activeClassId ||
-        !activePeriod ||
-        existingSession ||
-        isLocked
-      ) {
-        return null;
-      }
-      const sameDaySessions = await db.attendance_sessions
-        .where("[date+class_id]")
-        .equals([selectedDate, activeClassId])
-        .toArray();
-      const perMap = new Map(periods.map((p) => [p.id, p]));
-      const earlier = sameDaySessions
-        .filter((s) => {
-          if (s.is_archived || s.period_id === activePeriodId) return false;
-          const sortOrder = perMap.get(s.period_id)?.sort_order;
-          return sortOrder !== undefined && sortOrder < activePeriod.sort_order;
-        })
-        .sort((a, b) => {
-          const orderDiff =
-            (perMap.get(b.period_id)?.sort_order ?? -1) -
-            (perMap.get(a.period_id)?.sort_order ?? -1);
-          if (orderDiff !== 0) return orderDiff;
-          return b.updated_at.localeCompare(a.updated_at);
-        });
-
-      const best = earlier[0];
-      if (!best) return null;
-      const records = await db.attendance_records
-        .where("session_id")
-        .equals(best.id)
-        .toArray();
-      if (records.length === 0) return null;
-      return {
-        sessionId: best.id,
-        periodName: perMap.get(best.period_id)?.name ?? "Previous Period",
-        records,
-      };
-    },
-    [
-      selectedDate,
-      activeClassId,
-      activePeriodId,
-      activePeriod?.sort_order,
-      existingSession?.id,
-      isLocked,
-      periods,
-    ]
-  );
-
+  // Smart Copy Previous Period: prefers same subject / full roster coverage and flags partial coverage
   const prevPeriodOffer = useMemo(() => {
     if (
-      !prevPeriodSessionData ||
+      !isContextReady ||
+      !activeClassId ||
+      !activeSubjectId ||
+      !activePeriod ||
       existingSession ||
       isLocked ||
-      hasUnsavedChanges
+      hasUnsavedChanges ||
+      Boolean(blockingConflict)
     ) {
       return null;
     }
-    const copyKey = `${queriedContextKey}__${prevPeriodSessionData.sessionId}`;
+
+    const best = rankCopyPreviousPeriodCandidate({
+      targetDate: selectedDate,
+      targetClassId: activeClassId,
+      targetSubjectId: activeSubjectId,
+      targetPeriod: activePeriod,
+      effectiveStudentIds: effectiveStudents.map((s) => s.id),
+      sameDaySessions,
+      periods,
+      subjects: allSubjects,
+      recordsBySessionId: sameDayRecordsBySession,
+    });
+    if (!best) return null;
+
+    const copyKey = `${queriedContextKey}__${best.session.id}`;
     if (dismissedCopyKeys[copyKey]) return null;
 
-    const effectiveIdSet = new Set(effectiveStudents.map((s) => s.id));
-    let matchedCount = 0;
-    let absentCount = 0;
-    let leaveCount = 0;
-    for (const rec of prevPeriodSessionData.records) {
-      if (!effectiveIdSet.has(rec.student_id)) continue;
-      matchedCount++;
-      if (rec.status === "A") absentCount++;
-      else if (rec.status === "L") leaveCount++;
-    }
-    if (matchedCount === 0) return null;
     return {
-      ...prevPeriodSessionData,
+      ...best,
       copyKey,
-      absentCount,
-      leaveCount,
     };
   }, [
-    prevPeriodSessionData,
+    isContextReady,
+    activeClassId,
+    activeSubjectId,
+    activePeriod,
     existingSession,
     isLocked,
     hasUnsavedChanges,
+    blockingConflict,
+    selectedDate,
+    effectiveStudents,
+    sameDaySessions,
+    periods,
+    allSubjects,
+    sameDayRecordsBySession,
     queriedContextKey,
     dismissedCopyKeys,
-    effectiveStudents,
   ]);
 
   const visibleStudents = useMemo(() => {
@@ -861,7 +1023,7 @@ export function RollCallView() {
     setNoteMap(nextNotes);
     showToast(
       "success",
-      `Copied ${prevPeriodOffer.periodName} marks`,
+      `Copied ${prevPeriodOffer.periodName} (${prevPeriodOffer.subjectCode || prevPeriodOffer.subjectName}) marks`,
       {
         durationMs: 5000,
         undoAction: () => {
@@ -885,23 +1047,86 @@ export function RollCallView() {
     e.preventDefault();
     setAddError(null);
     if (!activeClassId) return;
+    const shouldEnrollInCustom =
+      Boolean(activeSubject) &&
+      getSubjectEnrollmentMode(activeSubject) === "custom" &&
+      enrollInCustomSubject;
     try {
       const created = await addStudent({
         class_id: activeClassId,
         roll_no: newRollNo,
         name: newStudentName,
-        faculty_name: settings.faculty_name || "Faculty",
+        faculty_name: actorName,
+        enroll_subject_id: shouldEnrollInCustom ? activeSubject!.id : undefined,
       });
       setStatusMap((prev) => ({ ...prev, [created.id]: "P" }));
       setNewRollNo("");
       setNewStudentName("");
+      setEnrollInCustomSubject(true);
       setAddModalOpen(false);
       showToast(
         "success",
-        `Added ${created.roll_no} — ${created.name} to ${activeClass?.name ?? "class"}.`
+        shouldEnrollInCustom
+          ? `Added ${created.roll_no} — ${created.name} and enrolled in ${activeSubject!.name}.`
+          : `Added ${created.roll_no} — ${created.name} to ${activeClass?.name ?? "class"}.`
       );
     } catch (err) {
       setAddError(err instanceof Error ? err.message : "Could not add student.");
+    }
+  };
+
+  const handleQuickAddSubject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setNewSubjError(null);
+    if (!activeSemId || !activeClassId) return;
+    try {
+      const created = await upsertSubject({
+        semester_id: activeSemId,
+        class_id: activeClassId,
+        name: newSubjName,
+        code: newSubjCode,
+        paper_type: newSubjType,
+        enrollment_mode: newSubjMode,
+        department_name: newSubjDept,
+        assigned_faculty_name: actorName,
+        assigned_faculty_user_id: authState.user?.id,
+        is_elective: newSubjMode === "custom",
+        elective_student_ids: [],
+        faculty_name: actorName,
+      });
+      setSelectedSubjectId(created.id);
+      setNewSubjName("");
+      setNewSubjCode("");
+      setNewSubjType("core");
+      setNewSubjMode("class");
+      setNewSubjDept("");
+      setAddSubjectModalOpen(false);
+      showToast(
+        "success",
+        `Added subject "${created.name}" to ${activeClass?.name ?? "class"}.`
+      );
+    } catch (err) {
+      setNewSubjError(
+        err instanceof Error ? err.message : "Could not add subject."
+      );
+    }
+  };
+
+  const handleArchiveSession = async () => {
+    if (!existingSession || isLocked) return;
+    try {
+      await setAttendanceSessionArchived(existingSession.id, true, actorName);
+      setArchiveSessionConfirmOpen(false);
+      showToast(
+        "success",
+        `Archived ${activeClass?.name ?? ""} • ${activePeriod?.name ?? ""} register. Restore anytime in Manage → Archived.`
+      );
+    } catch (err) {
+      setArchiveSessionConfirmOpen(false);
+      showToast(
+        "error",
+        err instanceof Error ? err.message : "Could not archive session."
+      );
     }
   };
 
@@ -911,6 +1136,10 @@ export function RollCallView() {
         "error",
         "Select Semester, Class, Subject, and Period before saving."
       );
+      return false;
+    }
+    if (blockingConflict) {
+      showToast("error", blockingConflict.message);
       return false;
     }
     if (effectiveStudents.length === 0) {
@@ -926,7 +1155,7 @@ export function RollCallView() {
         class_id: activeClassId,
         subject_id: activeSubjectId,
         period_id: activePeriodId,
-        faculty_name: settings.faculty_name || "Faculty",
+        faculty_name: actorName,
         entries: effectiveStudents.map((s) => {
           const st = statusMap[s.id] ?? "P";
           return {
@@ -973,20 +1202,27 @@ export function RollCallView() {
   ) => {
     setPdfGenerating(true);
     try {
-      const [allStudents, allSems, classesList, subjectsList, periodsList] =
-        await Promise.all([
-          db.students.toArray(),
-          db.semesters.toArray(),
-          db.classes.toArray(),
-          db.subjects.toArray(),
-          db.periods.toArray(),
-        ]);
+      const [
+        allStu,
+        allSems,
+        classesList,
+        subjectsList,
+        enrollmentsList,
+        periodsList,
+      ] = await Promise.all([
+        db.students.toArray(),
+        db.semesters.toArray(),
+        db.classes.toArray(),
+        db.subjects.toArray(),
+        db.subject_enrollments.toArray(),
+        db.periods.toArray(),
+      ]);
 
       const semMap = new Map(allSems.map((x) => [x.id, x]));
       const clsMap = new Map(classesList.map((x) => [x.id, x]));
       const subMap = new Map(subjectsList.map((x) => [x.id, x]));
       const perMap = new Map(periodsList.map((x) => [x.id, x]));
-      const stuMap = new Map(allStudents.map((x) => [x.id, x]));
+      const stuMap = new Map(allStu.map((x) => [x.id, x]));
 
       let targetSessions: AttendanceSessionRecord[] = [];
 
@@ -1018,8 +1254,10 @@ export function RollCallView() {
           .filter((s) => !s.is_archived)
           .sort(
             (a, b) =>
+              (semMap.get(a.semester_id)?.sort_order ?? 99) -
+                (semMap.get(b.semester_id)?.sort_order ?? 99) ||
               (clsMap.get(a.class_id)?.sort_order ?? 99) -
-              (clsMap.get(b.class_id)?.sort_order ?? 99)
+                (clsMap.get(b.class_id)?.sort_order ?? 99)
           );
       }
 
@@ -1032,12 +1270,14 @@ export function RollCallView() {
           const subj = subMap.get(sess.subject_id) ?? null;
           const per = perMap.get(sess.period_id) ?? null;
           const recStudentIds = new Set(recs.map((r) => r.student_id));
-          const clsStudents = allStudents.filter(
+          const clsStudents = allStu.filter(
             (st) => st.class_id === sess.class_id || recStudentIds.has(st.id)
           );
           const orderedStudents = getEffectiveStudentsForSession({
             allClassStudents: clsStudents,
+            allStudents: allStu,
             subject: subj,
+            enrollments: enrollmentsList,
             existingRecords: recs,
           });
           const recStatusMap = new Map(recs.map((r) => [r.student_id, r.status]));
@@ -1108,7 +1348,7 @@ export function RollCallView() {
         />
       }
     >
-      {/* Borderless 2-Row Mobile / 1-Row Desktop Filter Strip */}
+      {/* Borderless 2-Row Mobile / 1-Row Desktop Filter Strip (Sem -> Class -> Subject -> Period -> Date) */}
       <InlineFilterStrip className="rollcall-filter-strip">
         <InlineSelectSlot
           label="Sem"
@@ -1128,7 +1368,7 @@ export function RollCallView() {
           label="Class"
           value={activeClassId}
           minWidthClass="sm:flex-[1.1]"
-          slotClassName="col-span-5 sm:order-2"
+          slotClassName="col-span-8 sm:order-2"
           options={classesForSem.map((c) => ({ value: c.id, label: c.name }))}
           onChange={(val) =>
             guardSwitch("switch Class", () => {
@@ -1138,10 +1378,29 @@ export function RollCallView() {
           }
         />
         <InlineSelectSlot
+          label="Subject"
+          value={activeSubjectId}
+          minWidthClass="sm:flex-[1.25]"
+          slotClassName="rollcall-row2-first col-span-5 sm:order-3"
+          options={subjectsForClass.map((s) => ({
+            value: s.id,
+            label: formatSubjectOptionLabel(
+              s,
+              enrolledCountBySubjectId.get(s.id)
+            ),
+          }))}
+          displayValue={activeSubject?.name ?? "—"}
+          onChange={(val) =>
+            guardSwitch("switch Subject", () => {
+              setSelectedSubjectId(val);
+            })
+          }
+        />
+        <InlineSelectSlot
           label="Period"
           value={activePeriodId}
           minWidthClass="sm:flex-[0.6]"
-          slotClassName="col-span-3 sm:order-4"
+          slotClassName="rollcall-row2-second col-span-3 sm:order-4"
           options={periods.map((p) => ({
             value: p.id,
             label: p.time_label ? `${p.name} (${p.time_label})` : p.name,
@@ -1150,21 +1409,6 @@ export function RollCallView() {
           onChange={(val) =>
             guardSwitch("switch Period", () => {
               setSelectedPeriodId(val);
-            })
-          }
-        />
-        <InlineSelectSlot
-          label="Subject"
-          value={activeSubjectId}
-          minWidthClass="sm:flex-[1.25]"
-          slotClassName="rollcall-row2-first col-span-8 sm:order-3"
-          options={subjectsForClass.map((s) => ({
-            value: s.id,
-            label: s.name,
-          }))}
-          onChange={(val) =>
-            guardSwitch("switch Subject", () => {
-              setSelectedSubjectId(val);
             })
           }
         />
@@ -1218,9 +1462,110 @@ export function RollCallView() {
         </div>
       </InlineFilterStrip>
 
+      {/* Today's Timetable Schedule Strip (shown when weekly schedule slots exist for this weekday) */}
+      {todayScheduleSlots.length > 0 && activeDayOfWeek && (
+        <div className="px-3 sm:px-4 py-2 bg-[#F6F8FB] hairline-b space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-[#64748B]">
+            <span className="uppercase tracking-[0.05em]">
+              {getDayOfWeekLabel(activeDayOfWeek)} Schedule ({visibleScheduleSlots.length})
+            </span>
+            {hasMyScheduleSlots && (
+              <div className="inline-flex border border-[#E5E9F0] rounded-[4px] overflow-hidden bg-white">
+                <button
+                  type="button"
+                  onClick={() => setScheduleScope("mine")}
+                  className={`px-2 py-0.5 text-[10.5px] font-bold cursor-pointer ${
+                    scheduleScope === "mine"
+                      ? "bg-[#103778] text-white"
+                      : "text-[#475569]"
+                  }`}
+                >
+                  Mine
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScheduleScope("all")}
+                  className={`px-2 py-0.5 text-[10.5px] font-bold cursor-pointer ${
+                    scheduleScope === "all"
+                      ? "bg-[#103778] text-white"
+                      : "text-[#475569]"
+                  }`}
+                >
+                  All
+                </button>
+              </div>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-none">
+            {visibleScheduleSlots.map(({ slot, periodName, className, subjectCode, saved }) => {
+              const isSelected =
+                activeClassId === slot.class_id &&
+                activeSubjectId === slot.subject_id &&
+                activePeriodId === slot.period_id;
+              return (
+                <button
+                  key={slot.id}
+                  type="button"
+                  onClick={() =>
+                    guardSwitch(`switch to ${periodName} ${subjectCode}`, () => {
+                      setSelectedSemId(slot.semester_id);
+                      setSelectedClassId(slot.class_id);
+                      setSelectedSubjectId(slot.subject_id);
+                      setSelectedPeriodId(slot.period_id);
+                    })
+                  }
+                  className={`px-2 py-1 rounded-[4px] border text-[11px] font-semibold whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors duration-100 ${
+                    isSelected
+                      ? "bg-[#103778] border-[#103778] text-white"
+                      : "bg-white border-[#CBD5E1] text-[#1A2233] hover:border-[#103778]"
+                  }`}
+                >
+                  <span
+                    className={`w-[6px] h-[6px] rounded-full shrink-0 ${
+                      saved
+                        ? isSelected
+                          ? "bg-[#6EE7B7]"
+                          : "bg-[#3CB381]"
+                        : isSelected
+                          ? "bg-[#FCD34D]"
+                          : "bg-[#B45309]"
+                    }`}
+                  />
+                  <span className="tabular-mono">{periodName}</span>
+                  <span>{subjectCode}</span>
+                  <span
+                    className={
+                      isSelected ? "text-white/75" : "text-[#64748B]"
+                    }
+                  >
+                    • {className}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Inline Live Tally & Search Strip */}
       <div className="px-3 sm:px-4 py-2 sm:py-2.5 bg-white flex items-center justify-between gap-2">
         <div className="flex items-center flex-wrap gap-x-2.5 sm:gap-x-1.5 gap-y-0.5 text-[11.5px] sm:text-[12.5px] text-[#1A2233] tabular-mono min-w-0">
+          <span
+            className={`w-[7px] h-[7px] rounded-full shrink-0 ${
+              isLocked
+                ? "bg-[#C93636]"
+                : existingSession && !hasUnsavedChanges
+                  ? "bg-[#3CB381]"
+                  : "bg-[#B45309]"
+            }`}
+            title={
+              isLocked
+                ? "Locked"
+                : existingSession && !hasUnsavedChanges
+                  ? "Saved"
+                  : "Unsaved Draft"
+            }
+          />
           <span className="font-semibold whitespace-nowrap">
             Total {effectiveStudents.length}
           </span>
@@ -1271,12 +1616,16 @@ export function RollCallView() {
             <span className="hidden sm:inline text-[#CBD5E1]">•</span>
             <span
               style={{
-                color: liveTally.isShortage ? "#C93636" : "#1E7E57",
+                color: !existingSession && activeSubjectId
+                  ? "#B45309"
+                  : liveTally.isShortage
+                    ? "#C93636"
+                    : "#1E7E57",
               }}
             >
               {effectiveStudents.length > 0
-                ? `${liveTally.percentage.toFixed(1)}%`
-                : "0.0%"}
+                ? `${!existingSession && activeSubjectId ? "Est. " : ""}${liveTally.percentage.toFixed(1)}%`
+                : "—"}
             </span>
           </span>
         </div>
@@ -1386,7 +1735,7 @@ export function RollCallView() {
           </button>
 
           <Link
-            href="/manage?tab=lists"
+            href={`/manage?tab=lists&list=subjects&sem=${encodeURIComponent(activeSemId)}&class=${encodeURIComponent(activeClassId)}`}
             className="h-9 px-2 inline-flex items-center text-[12px] font-semibold text-[#64748B] hover:text-[#103778]"
           >
             + Edit Lists
@@ -1394,12 +1743,14 @@ export function RollCallView() {
         </div>
       )}
 
-      {/* Contextual Saved / Locked / Copy Previous Period / Error Notices */}
+      {/* Contextual Saved / Draft / Conflict / Locked / Copy Previous Period Notices */}
       {isLocked && monthLockRecord && (
         <div className="px-4 py-2 bg-[#FDECEC] hairline-b flex items-center justify-between gap-2 text-[12px] text-[#C93636] font-semibold">
           <span className="inline-flex items-center gap-1.5">
             <LockMonthIcon duotone className="w-4 h-4 shrink-0" />
-            Month {monthLockRecord.month} locked by {monthLockRecord.locked_by} — Read-only view.
+            Month {monthLockRecord.month} locked
+            {monthLockRecord.class_id === "ALL" ? " (all classes)" : ""} by{" "}
+            {monthLockRecord.locked_by} — Read-only view.
           </span>
           <Link href="/monthly" className="underline shrink-0">
             Unlock
@@ -1407,40 +1758,88 @@ export function RollCallView() {
         </div>
       )}
 
-      {!isLocked && existingSession && (
-        <div className="px-4 py-1.5 bg-[#F6F8FB] hairline-b flex items-center justify-between gap-2 text-[11.5px] text-[#475569]">
-          <span>
-            <strong className="text-[#103778] font-semibold">
-              {hasUnsavedChanges ? "Editing Saved Register (Unsaved)" : "Editing Saved Register"}
-            </strong>{" "}
-            • Saved by {existingSession.updated_by}{" "}
-            {formatTimeStampShort(existingSession.updated_at)}
+      {!isLocked && blockingConflict && (
+        <div
+          role="alert"
+          className="px-3 sm:px-4 py-2 bg-[#FDECEC] hairline-b flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#C93636]"
+        >
+          <span className="inline-flex items-start gap-1.5 font-semibold min-w-0 flex-1">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{blockingConflict.message}</span>
           </span>
-          {activeSubject?.is_elective && (
-            <span className="tabular-mono text-[#64748B]">
-              Elective ({effectiveStudents.length})
-            </span>
-          )}
+          <button
+            type="button"
+            onClick={() =>
+              guardSwitch("open existing register", () => {
+                setSelectedSubjectId(blockingConflict.session.subject_id);
+              })
+            }
+            className="h-7 px-2.5 rounded-[4px] bg-white border border-[#C93636] text-[11.5px] font-bold text-[#C93636] hover:bg-[#FADADA] cursor-pointer shrink-0"
+          >
+            Open Existing
+          </button>
         </div>
       )}
 
-      {!isLocked && !existingSession && activeSubject?.is_elective && (
+      {!isLocked && !blockingConflict && parallelNotices.length > 0 && (
+        <div className="px-4 py-1.5 bg-[#F6F8FB] hairline-b text-[11.5px] text-[#475569]">
+          {parallelNotices.map((n) => (
+            <div key={n.session.id}>{n.message}</div>
+          ))}
+        </div>
+      )}
+
+      {!isLocked && existingSession && (
         <div className="px-4 py-1.5 bg-[#F6F8FB] hairline-b flex items-center justify-between gap-2 text-[11.5px] text-[#475569]">
-          <span>
-            Elective Subject • Showing {effectiveStudents.length} enrolled students
+          <span className="min-w-0 truncate">
+            <strong className="text-[#103778] font-semibold">
+              {hasUnsavedChanges ? "Editing Saved Register (Unsaved)" : "Saved Register"}
+            </strong>{" "}
+            • {existingSession.updated_by}{" "}
+            {formatTimeStampShort(existingSession.updated_at)}
           </span>
-          <Link href="/manage?tab=lists" className="text-[#103778] font-semibold">
-            Edit Subset
-          </Link>
+          <div className="flex items-center gap-2 shrink-0">
+            {getSubjectEnrollmentMode(activeSubject) === "custom" && (
+              <span className="tabular-mono text-[#64748B]">
+                Custom ({effectiveStudents.length})
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => setArchiveSessionConfirmOpen(true)}
+              className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#64748B] hover:text-[#C93636] cursor-pointer"
+              title="Archive mistakenly saved session (recoverable in Manage → Archived)"
+            >
+              <ArchiveIcon duotone={false} className="w-3.5 h-3.5" />
+              <span>Archive</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!isLocked && !existingSession && !blockingConflict && isContextReady && activeSubjectId && effectiveStudents.length > 0 && (
+        <div className="px-4 py-1.5 bg-[#FEF5E7] hairline-b flex items-center justify-between gap-2 text-[11.5px] text-[#B45309]">
+          <span className="font-semibold">
+            NOT SAVED YET — Draft (defaults to P). Tap Save Register when checked.
+          </span>
+          {getSubjectEnrollmentMode(activeSubject) === "custom" && (
+            <Link
+              href={`/manage?tab=lists&list=subjects&sem=${encodeURIComponent(activeSemId)}&class=${encodeURIComponent(activeClassId)}`}
+              className="text-[#103778] font-semibold shrink-0 underline"
+            >
+              Roster ({effectiveStudents.length})
+            </Link>
+          )}
         </div>
       )}
 
       {!isLocked && !existingSession && prevPeriodOffer && (
         <div className="px-3 sm:px-4 py-1.5 bg-[#F6F8FB] hairline-b flex items-center justify-between gap-2 text-[11.5px] text-[#475569]">
           <span className="truncate">
-            Copy <strong className="text-[#1A2233]">{prevPeriodOffer.periodName}</strong> marks (
+            Copy <strong className="text-[#1A2233]">{prevPeriodOffer.periodName} • {prevPeriodOffer.subjectCode || prevPeriodOffer.subjectName}</strong> (
             <span className="tabular-mono">
-              {prevPeriodOffer.absentCount}A, {prevPeriodOffer.leaveCount}L
+              {prevPeriodOffer.matchedCount}/{prevPeriodOffer.totalEffective}
+              {prevPeriodOffer.isPartialCoverage ? " partial" : ""} • {prevPeriodOffer.absentCount}A, {prevPeriodOffer.leaveCount}L
             </span>
             )
           </span>
@@ -1492,31 +1891,122 @@ export function RollCallView() {
           <div className="px-4 py-10 text-center text-[13px] text-[#64748B]">
             Loading offline register...
           </div>
-        ) : !masterData || (activeClassId && !sessionData) ? (
+        ) : !masterData || (activeClassId && !isContextReady) ? (
           <div className="min-h-[180px]" aria-hidden="true" />
+        ) : semesters.length > 0 && classesForSem.length === 0 ? (
+          <div className="px-4 py-12 text-center max-w-[440px] mx-auto">
+            <p className="text-[14.5px] font-bold text-[#1A2233]">
+              No classes added for {activeSem?.name ?? "this semester"} yet.
+            </p>
+            <p className="text-[12.5px] text-[#64748B] mt-1.5 leading-[1.5]">
+              Add a class (for example B.A General or an Honours stream) in Manage → Lists → Classes before recording attendance.
+            </p>
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              <Link
+                href={`/manage?tab=lists&list=classes&sem=${encodeURIComponent(activeSemId)}`}
+                className="h-9 px-3 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold inline-flex items-center"
+              >
+                Add Class in Manage
+              </Link>
+            </div>
+          </div>
+        ) : semesters.length > 0 && subjectsForClass.length === 0 ? (
+          <div>
+            {/* Non-blocking empty-subject callout + live read-only roster preview */}
+            <div className="px-4 py-5 bg-[#F6F8FB] hairline-b text-center max-w-full">
+              <p className="text-[14px] font-bold text-[#1A2233]">
+                No subjects added for {activeClass?.name ?? "this class"} yet.
+              </p>
+              <p className="text-[12.5px] text-[#64748B] mt-1">
+                {effectiveStudents.length > 0
+                  ? `${effectiveStudents.length} students are already loaded below. Add a subject to start marking attendance.`
+                  : "Add a subject paper for this class, then add or paste your student roll list."}
+              </p>
+              <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewSubjName("");
+                    setNewSubjCode("");
+                    setNewSubjType("core");
+                    setNewSubjMode("class");
+                    setNewSubjError(null);
+                    setNewSubjDept(activeClass?.department_name || settings.department_name || "");
+                    setAddSubjectModalOpen(true);
+                  }}
+                  className="h-9 px-3 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add Subject
+                </button>
+                <Link
+                  href={`/manage?tab=lists&list=subjects&sem=${encodeURIComponent(activeSemId)}&class=${encodeURIComponent(activeClassId)}`}
+                  className="utility-chip h-9 px-3"
+                >
+                  Manage Lists
+                </Link>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddError(null);
+                    setEnrollInCustomSubject(true);
+                    setAddModalOpen(true);
+                  }}
+                  disabled={!activeClassId}
+                  className="utility-chip h-9 px-3"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add Student
+                </button>
+              </div>
+            </div>
+            {effectiveStudents.map((student) => (
+              <div
+                key={student.id}
+                className="px-3 sm:px-4 py-3 hairline-b flex items-center gap-2.5 sm:gap-3 opacity-80"
+              >
+                <div
+                  className="monogram-avatar"
+                  style={{ backgroundColor: "#64748B" }}
+                  aria-hidden="true"
+                >
+                  {getMonogramInitial(student.name)}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-[14px] font-semibold text-[#1A2233] truncate">
+                    {student.name}
+                  </div>
+                  <div className="text-[12px] text-[#64748B] tabular-mono">
+                    {student.roll_no}
+                  </div>
+                </div>
+                <span className="text-[11px] font-semibold text-[#94A3B8] shrink-0">
+                  Preview
+                </span>
+              </div>
+            ))}
+          </div>
         ) : visibleStudents.length === 0 ? (
           <div className="px-4 py-12 text-center max-w-[440px] mx-auto">
             <p className="text-[14.5px] font-bold text-[#1A2233]">
               {semesters.length === 0
                 ? "Ready for Your College Roster"
-                : subjectsForClass.length === 0
-                  ? "No subjects added for this class yet."
-                  : effectiveStudents.length === 0
-                    ? "No students enrolled for this class/subject."
-                    : statusFilter !== "ALL" && !searchQuery.trim()
-                      ? `No students currently marked ${statusFilter === "A" ? "Absent" : "On Leave"}.`
-                      : "No students match your search."}
+                : effectiveStudents.length === 0
+                  ? getSubjectEnrollmentMode(activeSubject) === "custom"
+                    ? "No students enrolled in this custom/elective paper yet."
+                    : "No students enrolled for this class yet."
+                  : statusFilter !== "ALL" && !searchQuery.trim()
+                    ? `No students currently marked ${statusFilter === "A" ? "Absent" : "On Leave"}.`
+                    : "No students match your search."}
             </p>
             <p className="text-[12.5px] text-[#64748B] mt-1.5 leading-[1.5]">
               {semesters.length === 0
                 ? "Restore Mount Tiyi College starter lists (Sem I–VIII, 7 classes per semester, P1–P5), add items manually, or load sample demo data."
-                : subjectsForClass.length === 0
-                  ? "Add a subject paper for this class in Manage, then paste or add your student roll list."
-                  : effectiveStudents.length === 0
-                    ? "Add students or configure lists in Manage."
-                    : statusFilter !== "ALL" && !searchQuery.trim()
-                      ? "Switch back to show the full class roster."
-                      : "Try clearing the roll number or name filter."}
+                : effectiveStudents.length === 0
+                  ? getSubjectEnrollmentMode(activeSubject) === "custom"
+                    ? "Assign enrolled students (even across classes in this semester) in Manage → Lists → Subjects."
+                    : "Add students or paste a Bulk CSV list in Manage."
+                  : statusFilter !== "ALL" && !searchQuery.trim()
+                    ? "Switch back to show the full class roster."
+                    : "Try clearing the roll number or name filter."}
             </p>
             {semesters.length === 0 ? (
               <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
@@ -1562,47 +2052,29 @@ export function RollCallView() {
                   Load Demo Data
                 </button>
               </div>
-            ) : subjectsForClass.length === 0 ? (
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                <Link
-                  href="/manage?tab=lists"
-                  className="h-9 px-3 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold inline-flex items-center"
-                >
-                  Add Subject
-                </Link>
-                <button
-                  type="button"
-                  onClick={() => setAddModalOpen(true)}
-                  disabled={!activeClassId}
-                  className="utility-chip h-9 px-3"
-                >
-                  <Plus className="w-3.5 h-3.5" /> Add Student
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await seedDatabaseWithSample(db);
-                    showToast(
-                      "success",
-                      "Sample demo data loaded (2 Semesters, 2 Classes, 15 Students, 5 Days)."
-                    );
-                  }}
-                  className="utility-chip h-9 px-3"
-                >
-                  Load Demo Data
-                </button>
-              </div>
             ) : effectiveStudents.length === 0 ? (
-              <div className="mt-4 flex items-center justify-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setAddModalOpen(true)}
-                  disabled={!activeClassId}
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                {getSubjectEnrollmentMode(activeSubject) === "custom" ? (
+                  <Link
+                    href={`/manage?tab=lists&list=subjects&sem=${encodeURIComponent(activeSemId)}&class=${encodeURIComponent(activeClassId)}`}
+                    className="h-9 px-3 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold inline-flex items-center"
+                  >
+                    Enroll Students
+                  </Link>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setAddModalOpen(true)}
+                    disabled={!activeClassId}
+                    className="utility-chip"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Add Student
+                  </button>
+                )}
+                <Link
+                  href={`/manage?tab=students&sem=${encodeURIComponent(activeSemId)}&class=${encodeURIComponent(activeClassId)}`}
                   className="utility-chip"
                 >
-                  <Plus className="w-3.5 h-3.5" /> Add Student
-                </button>
-                <Link href="/manage" className="utility-chip">
                   Open Manage
                 </Link>
               </div>
@@ -1695,7 +2167,13 @@ export function RollCallView() {
           <button
             type="button"
             onClick={handleSaveRegisterClick}
-            disabled={saving || isLocked || effectiveStudents.length === 0}
+            disabled={
+              saving ||
+              isLocked ||
+              !activeSubjectId ||
+              Boolean(blockingConflict) ||
+              effectiveStudents.length === 0
+            }
             aria-disabled={isSavedClean || undefined}
             className={`btn-navy-cta basis-[68%] flex-1 ${
               isSavedClean ? "btn-saved-state" : ""
@@ -1705,17 +2183,29 @@ export function RollCallView() {
               ? "SAVING..."
               : isLocked
                 ? "MONTH LOCKED"
-                : isSavedClean
-                  ? "SAVED ✓"
-                  : existingSession && hasUnsavedChanges
-                    ? "SAVE CHANGES"
-                    : "SAVE REGISTER"}
+                : blockingConflict
+                  ? "PERIOD CONFLICT"
+                  : !activeClassId && semesters.length > 0
+                    ? "ADD CLASS TO SAVE"
+                    : !activeSubjectId
+                      ? "ADD SUBJECT TO SAVE"
+                      : isSavedClean
+                        ? "SAVED ✓"
+                        : existingSession && hasUnsavedChanges
+                          ? "SAVE CHANGES"
+                          : "SAVE REGISTER"}
           </button>
 
           <button
             type="button"
             onClick={handleOpenPdfSheet}
-            disabled={saving || pdfGenerating || effectiveStudents.length === 0}
+            disabled={
+              saving ||
+              pdfGenerating ||
+              !activeSubjectId ||
+              Boolean(blockingConflict) ||
+              effectiveStudents.length === 0
+            }
             data-loading={pdfGenerating ? "true" : undefined}
             className="btn-navy-outline btn-progress-sweep basis-[32%] shrink-0 px-3"
           >
@@ -1866,6 +2356,21 @@ export function RollCallView() {
                 />
               </div>
 
+              {activeSubject &&
+                getSubjectEnrollmentMode(activeSubject) === "custom" && (
+                  <label className="flex items-start gap-2 text-[12px] text-[#1A2233] cursor-pointer pt-0.5">
+                    <input
+                      type="checkbox"
+                      checked={enrollInCustomSubject}
+                      onChange={(e) => setEnrollInCustomSubject(e.target.checked)}
+                      className="mt-0.5 accent-[#103778]"
+                    />
+                    <span>
+                      Also enroll in <strong>{activeSubject.name}</strong> so they appear in this roll call immediately
+                    </span>
+                  </label>
+                )}
+
               {addError && (
                 <p className="text-[12px] font-medium text-[#C93636]">
                   {addError}
@@ -1888,6 +2393,211 @@ export function RollCallView() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Quick Add Subject Modal */}
+      {addSubjectModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#1A2233]/35 p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="quick-add-subject-title"
+          onClick={() => setAddSubjectModalOpen(false)}
+        >
+          <div
+            className="modal-panel w-full sm:max-w-[420px] p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-3 hairline-b">
+              <div>
+                <h2
+                  id="quick-add-subject-title"
+                  className="text-[15px] font-bold text-[#1A2233]"
+                >
+                  Add Subject to {activeClass?.name ?? "Class"}
+                </h2>
+                <p className="text-[12px] text-[#64748B] mt-0.5">
+                  Configure paper type &amp; roster scope
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAddSubjectModalOpen(false)}
+                aria-label="Close modal"
+                className="w-10 h-10 inline-flex items-center justify-center text-[#475569] cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleQuickAddSubject} className="pt-3 space-y-3">
+              <div>
+                <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                  Subject Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={newSubjName}
+                  onChange={(e) => setNewSubjName(e.target.value)}
+                  placeholder="e.g. Microeconomics"
+                  className="w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                    Paper Code
+                  </label>
+                  <input
+                    type="text"
+                    value={newSubjCode}
+                    onChange={(e) => setNewSubjCode(e.target.value)}
+                    placeholder="e.g. ECO-301"
+                    className="w-full h-10 px-3 text-[16px] md:text-[13.5px] tabular-mono border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                    Paper Type
+                  </label>
+                  <select
+                    value={newSubjType}
+                    onChange={(e) => {
+                      const nextType = e.target.value as SubjectPaperType;
+                      setNewSubjType(nextType);
+                      const opt = PAPER_TYPE_OPTIONS.find((o) => o.value === nextType);
+                      if (opt) setNewSubjMode(opt.defaultEnrollmentMode);
+                    }}
+                    className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233]"
+                  >
+                    {PAPER_TYPE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                  Department (Optional)
+                </label>
+                <select
+                  value={newSubjDept}
+                  onChange={(e) => setNewSubjDept(e.target.value)}
+                  className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233]"
+                >
+                  <option value="">General / Unassigned</option>
+                  {(() => {
+                    const cached = getCachedDepartmentNames();
+                    const opts =
+                      newSubjDept && !cached.includes(newSubjDept)
+                        ? [newSubjDept, ...cached]
+                        : cached;
+                    return opts.map((d) => (
+                      <option key={d} value={d}>
+                        {d}
+                      </option>
+                    ));
+                  })()}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-3 text-[12.5px]">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="quick_subj_mode"
+                    checked={newSubjMode === "class"}
+                    onChange={() => setNewSubjMode("class")}
+                    className="accent-[#103778]"
+                  />
+                  <span>Whole class</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="quick_subj_mode"
+                    checked={newSubjMode === "custom"}
+                    onChange={() => setNewSubjMode("custom")}
+                    className="accent-[#103778]"
+                  />
+                  <span>Custom / Elective subset</span>
+                </label>
+              </div>
+
+              {newSubjError && (
+                <p className="text-[12px] font-medium text-[#C93636]">
+                  {newSubjError}
+                </p>
+              )}
+
+              <div className="pt-1 flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAddSubjectModalOpen(false)}
+                  className="flex-1 h-10 rounded-[4px] border border-[#CBD5E1] bg-white text-[13px] font-semibold text-[#475569] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="flex-1 h-10 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[13px] font-bold cursor-pointer"
+                >
+                  Add Subject
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Archive Saved Session Confirmation Modal */}
+      {archiveSessionConfirmOpen && existingSession && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#1A2233]/35 p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="archive-session-title"
+          onClick={() => setArchiveSessionConfirmOpen(false)}
+        >
+          <div
+            className="modal-panel w-full sm:max-w-[400px] p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2
+              id="archive-session-title"
+              className="text-[15px] font-bold text-[#1A2233]"
+            >
+              Archive This Attendance Register?
+            </h2>
+            <p className="text-[12.5px] text-[#475569] mt-1.5 leading-[1.45]">
+              <strong>
+                {activeClass?.name} • {activeSubject?.name} • {activePeriod?.name}
+              </strong>{" "}
+              ({formatShortDate(selectedDate)}) will be removed from daily absentees and monthly totals. You can restore it anytime in Manage → Archived.
+            </p>
+            <div className="pt-4 flex gap-2">
+              <button
+                type="button"
+                onClick={() => setArchiveSessionConfirmOpen(false)}
+                className="flex-1 h-10 rounded-[4px] border border-[#CBD5E1] bg-white text-[13px] font-semibold text-[#475569] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleArchiveSession()}
+                className="flex-1 h-10 rounded-[4px] bg-[#C93636] text-white text-[13px] font-bold cursor-pointer"
+              >
+                Archive Register
+              </button>
+            </div>
           </div>
         </div>
       )}

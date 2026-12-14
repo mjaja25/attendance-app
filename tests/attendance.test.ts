@@ -442,8 +442,8 @@ describe("Dexie IndexedDB Layer (9 Tables, Seeding, Idempotent Upsert, Locks)", 
       {
         date: "2026-12-15",
         semester_id: "sem-3",
-        class_id: "cls-bsc-cs-2",
-        subject_id: "subj-cs-302",
+        class_id: "cls-sem-3-ba-general",
+        subject_id: "subj-his-302",
         period_id: "per-4",
         faculty_name: "Prof. R. Das",
         entries: [
@@ -459,8 +459,8 @@ describe("Dexie IndexedDB Layer (9 Tables, Seeding, Idempotent Upsert, Locks)", 
       {
         date: "2026-12-15",
         semester_id: "sem-3",
-        class_id: "cls-bsc-cs-2",
-        subject_id: "subj-cs-302",
+        class_id: "cls-sem-3-ba-general",
+        subject_id: "subj-his-302",
         period_id: "per-4",
         faculty_name: "Dr. M. Lotha",
         entries: [
@@ -476,7 +476,7 @@ describe("Dexie IndexedDB Layer (9 Tables, Seeding, Idempotent Upsert, Locks)", 
 
     const matching = await testDb.attendance_sessions
       .where("[date+class_id+subject_id+period_id]")
-      .equals(["2026-12-15", "cls-bsc-cs-2", "subj-cs-302", "per-4"])
+      .equals(["2026-12-15", "cls-sem-3-ba-general", "subj-his-302", "per-4"])
       .toArray();
     expect(matching).toHaveLength(1);
 
@@ -489,15 +489,15 @@ describe("Dexie IndexedDB Layer (9 Tables, Seeding, Idempotent Upsert, Locks)", 
   });
 
   it("blocks edits to a locked month and allows edits once unlocked", async () => {
-    await toggleMonthLock("2026-12", "cls-bsc-cs-2", "Prof. R. Das", testDb);
+    await toggleMonthLock("2026-12", "cls-sem-3-ba-general", "Prof. R. Das", testDb);
 
     await expect(
       saveAttendanceRegister(
         {
           date: "2026-12-12",
           semester_id: "sem-3",
-          class_id: "cls-bsc-cs-2",
-          subject_id: "subj-cs-302",
+          class_id: "cls-sem-3-ba-general",
+          subject_id: "subj-his-302",
           period_id: "per-2",
           faculty_name: "Prof. R. Das",
           entries: [{ student_id: "stu-112A001", status: "P" }],
@@ -506,13 +506,13 @@ describe("Dexie IndexedDB Layer (9 Tables, Seeding, Idempotent Upsert, Locks)", 
       )
     ).rejects.toThrow(/locked/i);
 
-    await toggleMonthLock("2026-12", "cls-bsc-cs-2", "Prof. R. Das", testDb);
+    await toggleMonthLock("2026-12", "cls-sem-3-ba-general", "Prof. R. Das", testDb);
     const saved = await saveAttendanceRegister(
       {
         date: "2026-12-12",
         semester_id: "sem-3",
-        class_id: "cls-bsc-cs-2",
-        subject_id: "subj-cs-302",
+        class_id: "cls-sem-3-ba-general",
+        subject_id: "subj-his-302",
         period_id: "per-2",
         faculty_name: "Prof. R. Das",
         entries: [{ student_id: "stu-112A001", status: "P" }],
@@ -526,7 +526,7 @@ describe("Dexie IndexedDB Layer (9 Tables, Seeding, Idempotent Upsert, Locks)", 
     await expect(
       addStudent(
         {
-          class_id: "cls-bsc-cs-2",
+          class_id: "cls-sem-3-ba-general",
           roll_no: "112a001",
           name: "Duplicate",
           faculty_name: "Prof. R. Das",
@@ -537,7 +537,7 @@ describe("Dexie IndexedDB Layer (9 Tables, Seeding, Idempotent Upsert, Locks)", 
 
     const added = await addStudent(
       {
-        class_id: "cls-bsc-cs-2",
+        class_id: "cls-sem-3-ba-general",
         roll_no: "112A011",
         name: "Test Student",
         faculty_name: "Prof. R. Das",
@@ -550,7 +550,7 @@ describe("Dexie IndexedDB Layer (9 Tables, Seeding, Idempotent Upsert, Locks)", 
     // Reusing archived roll number is permitted
     const reused = await addStudent(
       {
-        class_id: "cls-bsc-cs-2",
+        class_id: "cls-sem-3-ba-general",
         roll_no: "112A011",
         name: "Replacement Student",
         faculty_name: "Prof. R. Das",
@@ -607,13 +607,21 @@ describe("Dexie IndexedDB Layer (9 Tables, Seeding, Idempotent Upsert, Locks)", 
 
   it("exports and restores full JSON backup cleanly", async () => {
     const payload = await exportFullBackupJson(testDb);
-    expect(payload.schema_version).toBe(1);
+    expect(payload.schema_version).toBe(2);
     expect(payload.data.students).toHaveLength(15);
+    expect((payload.data.subject_enrollments ?? []).length).toBeGreaterThan(0);
+    expect((payload.data.timetable_slots ?? []).length).toBeGreaterThan(0);
 
     const restoredDb = new CollegeAttendanceDB(`restore_${Math.random().toString(36).slice(2)}`);
     await importFullBackupJson(JSON.stringify(payload), restoredDb);
     expect(await restoredDb.students.count()).toBe(15);
     expect(await restoredDb.subjects.count()).toBe(4);
+    expect(await restoredDb.subject_enrollments.count()).toBe(
+      (payload.data.subject_enrollments ?? []).length
+    );
+    expect(await restoredDb.timetable_slots.count()).toBe(
+      (payload.data.timetable_slots ?? []).length
+    );
     expect(await restoredDb.attendance_sessions.count()).toBe(
       await testDb.attendance_sessions.count()
     );
@@ -918,7 +926,9 @@ describe("Production Clean Start, Bidirectional Sync & Conflict Resolution", () 
       payload.data.semesters.length +
       payload.data.classes.length +
       payload.data.subjects.length +
+      (payload.data.subject_enrollments?.length ?? 0) +
       payload.data.periods.length +
+      (payload.data.timetable_slots?.length ?? 0) +
       payload.data.students.length +
       payload.data.attendance_sessions.length +
       payload.data.attendance_records.length +
@@ -930,15 +940,15 @@ describe("Production Clean Start, Bidirectional Sync & Conflict Resolution", () 
 describe("Hardening Verification Suite (Period Absentees, Paginated Sync, Quick Add, Monthly Date Grid, PDF)", () => {
   it("groups buildDailyAbsenteesReport separately by period in period mode with period sort order", () => {
     const sample = buildSampleDataset("2026-12-13");
-    // Pick dayIdx 1 where B.A Sem III has P1 (subj-cs-301), P2 (subj-cs-302), and P3 (subj-cs-303e)
+    // Pick dayIdx 1 where B.A Sem III has P1 (subj-eco-301), P2 (subj-his-302), and P3 (subj-soc-303e)
     const targetDate = sample.attendance_sessions[0]!.date;
     const daySessions = sample.attendance_sessions.filter((s) => s.date === targetDate);
     // Ensure a student is absent across two different periods on the same day
-    const s1 = daySessions.find((s) => s.class_id === "cls-bsc-cs-2" && s.period_id === "per-1")!;
+    const s1 = daySessions.find((s) => s.class_id === "cls-sem-3-ba-general" && s.period_id === "per-1")!;
     const p2Sess = {
       ...s1,
-      id: makeDeterministicSessionId(targetDate, "cls-bsc-cs-2", "subj-cs-302", "per-2"),
-      subject_id: "subj-cs-302",
+      id: makeDeterministicSessionId(targetDate, "cls-sem-3-ba-general", "subj-his-302", "per-2"),
+      subject_id: "subj-his-302",
       period_id: "per-2",
     };
     const extraRecords: AttendanceRecord[] = [
@@ -977,12 +987,12 @@ describe("Hardening Verification Suite (Period Absentees, Paginated Sync, Quick 
 
     expect(divyaKeys).toEqual([
       {
-        key: "per-1__cls-bsc-cs-2__stu-112A004",
+        key: "per-1__cls-sem-3-ba-general__stu-112A004",
         title: "P1 (09:00–09:50)",
         subjects: ["Microeconomics"],
       },
       {
-        key: "per-2__cls-bsc-cs-2__stu-112A004",
+        key: "per-2__cls-sem-3-ba-general__stu-112A004",
         title: "P2 (10:00–10:50)",
         subjects: ["Indian History"],
       },
@@ -1809,7 +1819,7 @@ describe("Performance Hardening Suite (Overlap Skip, Reference Equality, Paralle
       {
         date: "2026-12-13",
         semester_id: "sem-3",
-        class_id: "cls-bsc-cs-2",
+        class_id: "cls-sem-3-ba-general",
         subject_id: "subj-1",
         period_id: "per-1",
         faculty_name: "Prof. R. Das",
@@ -2326,7 +2336,7 @@ describe("Archived Student Permanent Deletion & Offline Tombstones", () => {
       await seedDatabaseWithSample(testDb, "2026-12-10");
       const activeStudent = await addStudent(
         {
-          class_id: "cls-bsc-cs-2",
+          class_id: "cls-sem-3-ba-general",
           roll_no: "999ERR1",
           name: "Mistake Entry",
           faculty_name: "Vice Principal",
@@ -2424,7 +2434,7 @@ describe("Archived Student Permanent Deletion & Offline Tombstones", () => {
       await seedDatabaseWithSample(testDb, "2026-12-10");
       const victim = await addStudent(
         {
-          class_id: "cls-bsc-cs-2",
+          class_id: "cls-sem-3-ba-general",
           roll_no: "999DEL1",
           name: "Duplicate Student",
           faculty_name: "Teacher",
@@ -2483,7 +2493,7 @@ describe("Archived Student Permanent Deletion & Offline Tombstones", () => {
       await seedDatabaseWithSample(testDb, "2026-12-10");
       const stu = await addStudent(
         {
-          class_id: "cls-bsc-cs-2",
+          class_id: "cls-sem-3-ba-general",
           roll_no: "999RPC1",
           name: "Typo Name",
           faculty_name: "Vice Principal",
@@ -2575,7 +2585,7 @@ describe("Archived Student Permanent Deletion & Offline Tombstones", () => {
       // Queued local student delete routes through RPC in pushPendingQueue
       const queuedStu = await addStudent(
         {
-          class_id: "cls-bsc-cs-2",
+          class_id: "cls-sem-3-ba-general",
           roll_no: "999QUE1",
           name: "Queued Typo",
           faculty_name: "Vice Principal",

@@ -3,15 +3,24 @@
 import { useMemo, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { RotateCcw, Trash2 } from "lucide-react";
-import { formatTimeStampShort } from "@/lib/date-utils";
-import { db, setMasterItemArchived, setStudentArchived } from "@/lib/db";
+import { getDayOfWeekLabel } from "@/lib/academic";
+import { formatShortDate, formatTimeStampShort } from "@/lib/date-utils";
+import {
+  db,
+  setAttendanceSessionArchived,
+  setMasterItemArchived,
+  setStudentArchived,
+  setTimetableSlotArchived,
+} from "@/lib/db";
 import { deleteArchivedStudentWithSync } from "@/lib/sync";
 import type {
+  AttendanceSessionRecord,
   ClassRecord,
   PeriodRecord,
   SemesterRecord,
   StudentRecord,
   SubjectRecord,
+  TimetableSlotRecord,
 } from "@/lib/types";
 import { ArchiveIcon } from "../Icons";
 
@@ -20,6 +29,7 @@ interface ManageArchivedTabProps {
   classes: ClassRecord[];
   subjects: SubjectRecord[];
   periods: PeriodRecord[];
+  timetableSlots: TimetableSlotRecord[];
   students: StudentRecord[];
   facultyName: string;
   canDeleteArchived: boolean;
@@ -33,6 +43,7 @@ export function ManageArchivedTab({
   classes,
   subjects,
   periods,
+  timetableSlots,
   students,
   facultyName,
   canDeleteArchived,
@@ -64,6 +75,20 @@ export function ManageArchivedTab({
     () => periods.filter((p) => p.is_archived),
     [periods]
   );
+  const archivedTimetable = useMemo(
+    () => timetableSlots.filter((t) => t.is_archived),
+    [timetableSlots]
+  );
+
+  const archivedSessions = useLiveQuery(
+    async (): Promise<AttendanceSessionRecord[]> => {
+      const all = await db.attendance_sessions.toArray();
+      return all
+        .filter((s) => s.is_archived)
+        .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    },
+    []
+  );
 
   const archivedStudentIdsKey = archivedStudents
     .map((s) => s.id)
@@ -92,14 +117,26 @@ export function ManageArchivedTab({
     []
   );
 
+  const semMap = new Map(semesters.map((s) => [s.id, s.name]));
+  const classById = new Map(classes.map((c) => [c.id, c]));
+  const subjectMap = new Map(subjects.map((s) => [s.id, s.name]));
+  const periodMap = new Map(periods.map((p) => [p.id, p.name]));
+
+  const formatClassWithSem = (classId: string) => {
+    const cls = classById.get(classId);
+    if (!cls) return "Class";
+    const sem = semMap.get(cls.semester_id);
+    return sem ? `${sem} • ${cls.name}` : cls.name;
+  };
+
   const totalCount =
     archivedStudents.length +
     archivedSubjects.length +
     archivedClasses.length +
     archivedSemesters.length +
-    archivedPeriods.length;
-
-  const classMap = new Map(classes.map((c) => [c.id, c.name]));
+    archivedPeriods.length +
+    archivedTimetable.length +
+    (archivedSessions?.length ?? 0);
 
   const handleRestoreStudent = async (stu: StudentRecord) => {
     try {
@@ -156,6 +193,20 @@ export function ManageArchivedTab({
     }
   };
 
+  const handleRestoreSession = async (sess: AttendanceSessionRecord) => {
+    try {
+      await setAttendanceSessionArchived(sess.id, false, facultyName);
+      onFeedback(
+        `Restored register for ${formatClassWithSem(sess.class_id)} • ${periodMap.get(sess.period_id) ?? "P"} (${formatShortDate(sess.date)}).`
+      );
+    } catch (err) {
+      onFeedback(
+        err instanceof Error ? err.message : "Could not restore session.",
+        true
+      );
+    }
+  };
+
   if (totalCount === 0 && (tombstones?.length ?? 0) === 0) {
     return (
       <div className="flex-1 bg-white px-4 py-12 text-center">
@@ -164,7 +215,7 @@ export function ManageArchivedTab({
           Recently Archived is empty.
         </p>
         <p className="text-[12.5px] text-[#64748B] mt-1">
-          Soft-archived students, subjects, classes, semesters, and periods appear here for 1-tap restore. Historical monthly reports always retain archived students automatically.
+          Soft-archived students, registers, subjects, classes, semesters, periods, and timetable slots appear here for 1-tap restore. Historical monthly reports always retain archived students automatically.
         </p>
       </div>
     );
@@ -172,6 +223,39 @@ export function ManageArchivedTab({
 
   return (
     <div className="flex-1 bg-white divide-y divide-[#E5E9F0]">
+      {archivedSessions && archivedSessions.length > 0 && (
+        <section>
+          <div className="px-4 py-2 bg-[#F6F8FB] hairline-b text-[11px] font-bold uppercase tracking-[0.06em] text-[#475569]">
+            Archived Attendance Registers ({archivedSessions.length})
+          </div>
+          {archivedSessions.map((sess) => (
+            <div
+              key={sess.id}
+              className="px-4 py-3 hairline-b flex items-center justify-between gap-3"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="text-[14px] font-semibold text-[#1A2233] truncate">
+                  {formatShortDate(sess.date)} • {periodMap.get(sess.period_id) ?? "P"} •{" "}
+                  {subjectMap.get(sess.subject_id) ?? "Subject"}
+                </div>
+                <div className="text-[12px] text-[#64748B] truncate">
+                  {formatClassWithSem(sess.class_id)} • Archived by {sess.updated_by}{" "}
+                  {formatTimeStampShort(sess.updated_at)}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleRestoreSession(sess)}
+                className="utility-chip shrink-0"
+              >
+                <RotateCcw className="w-3.5 h-3.5 text-[#103778]" />
+                <span>Restore</span>
+              </button>
+            </div>
+          ))}
+        </section>
+      )}
+
       {archivedStudents.length > 0 && (
         <section>
           <div className="px-4 py-2 bg-[#F6F8FB] hairline-b text-[11px] font-bold uppercase tracking-[0.06em] text-[#475569]">
@@ -196,7 +280,7 @@ export function ManageArchivedTab({
                       {stu.name}
                     </div>
                     <div className="text-[12px] text-[#64748B] tabular-mono">
-                      {stu.roll_no} • {classMap.get(stu.class_id) ?? "Class"} •{" "}
+                      {stu.roll_no} • {formatClassWithSem(stu.class_id)} •{" "}
                       <span className="font-sans">
                         Archived by {stu.updated_by}{" "}
                         {formatTimeStampShort(stu.updated_at)}
@@ -253,9 +337,7 @@ export function ManageArchivedTab({
                     <p className="text-[12px] text-[#1A2233] leading-[1.45]">
                       This permanently deletes{" "}
                       <strong>{stu.name}</strong> (
-                      <span className="tabular-mono">{stu.roll_no}</span>) from
-                      this device and the college cloud, and records a deletion
-                      tombstone so offline devices drop it on their next sync.
+                      <span className="tabular-mono">{stu.roll_no}</span>) and their custom subject enrollments from this device and the college cloud, and records a deletion tombstone so offline devices drop it on their next sync.
                     </p>
 
                     {blockedOffline && (
@@ -331,7 +413,7 @@ export function ManageArchivedTab({
                 </div>
                 <div className="text-[12px] text-[#64748B]">
                   {subj.code ? `${subj.code} • ` : ""}
-                  Archived by {subj.updated_by}
+                  {formatClassWithSem(subj.class_id)} • Archived by {subj.updated_by}
                 </div>
               </div>
               <button
@@ -359,7 +441,9 @@ export function ManageArchivedTab({
             >
               <div className="min-w-0 flex-1">
                 <div className="text-[14px] font-semibold text-[#1A2233] truncate">
-                  {cls.name}
+                  {semMap.get(cls.semester_id)
+                    ? `${semMap.get(cls.semester_id)} • ${cls.name}`
+                    : cls.name}
                 </div>
                 <div className="text-[12px] text-[#64748B]">
                   Archived by {cls.updated_by}
@@ -431,6 +515,51 @@ export function ManageArchivedTab({
               <button
                 type="button"
                 onClick={() => handleRestoreList("periods", per.id, per.name)}
+                className="utility-chip shrink-0"
+              >
+                <RotateCcw className="w-3.5 h-3.5 text-[#103778]" />
+                <span>Restore</span>
+              </button>
+            </div>
+          ))}
+        </section>
+      )}
+
+      {archivedTimetable.length > 0 && (
+        <section>
+          <div className="px-4 py-2 bg-[#F6F8FB] hairline-b text-[11px] font-bold uppercase tracking-[0.06em] text-[#475569]">
+            Archived Timetable Slots ({archivedTimetable.length})
+          </div>
+          {archivedTimetable.map((slot) => (
+            <div
+              key={slot.id}
+              className="px-4 py-3 hairline-b flex items-center justify-between gap-3"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="text-[14px] font-semibold text-[#1A2233] truncate">
+                  {getDayOfWeekLabel(slot.day_of_week, true)} •{" "}
+                  {periodMap.get(slot.period_id) ?? "P"} •{" "}
+                  {subjectMap.get(slot.subject_id) ?? "Subject"}
+                </div>
+                <div className="text-[12px] text-[#64748B]">
+                  {formatClassWithSem(slot.class_id)} • Archived by {slot.updated_by}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await setTimetableSlotArchived(slot.id, false, facultyName);
+                    onFeedback("Restored timetable slot.");
+                  } catch (err) {
+                    onFeedback(
+                      err instanceof Error
+                        ? err.message
+                        : "Could not restore timetable slot.",
+                      true
+                    );
+                  }
+                }}
                 className="utility-chip shrink-0"
               >
                 <RotateCcw className="w-3.5 h-3.5 text-[#103778]" />

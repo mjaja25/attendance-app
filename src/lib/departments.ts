@@ -46,3 +46,33 @@ export function isValidPhoneNumber(raw: string): boolean {
   const digits = cleaned.replace(/\D/g, "");
   return digits.length >= 7 && digits.length <= 15;
 }
+
+const CACHED_DEPARTMENTS_KEY = "mtc_attendance_departments_cache_v1";
+
+export function cacheSharedDepartmentNames(names: readonly string[]): void {
+  if (typeof window === "undefined") return;
+  const unique = Array.from(
+    new Set(names.map((n) => n.trim()).filter((n) => n.length > 0))
+  );
+  if (unique.length === 0) return;
+  try {
+    window.localStorage.setItem(CACHED_DEPARTMENTS_KEY, JSON.stringify(unique));
+  } catch {
+    // Ignore storage quota failures
+  }
+}
+
+export function getCachedDepartmentNames(): string[] {
+  if (typeof window === "undefined") return [...DEFAULT_DEPARTMENTS];
+  try {
+    const raw = window.localStorage.getItem(CACHED_DEPARTMENTS_KEY);
+    if (!raw) return [...DEFAULT_DEPARTMENTS];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+    }
+  } catch {
+    // Ignore malformed cache
+  }
+  return [...DEFAULT_DEPARTMENTS];
+}

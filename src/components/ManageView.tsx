@@ -10,7 +10,9 @@ import type {
   PeriodRecord,
   SemesterRecord,
   StudentRecord,
+  SubjectEnrollmentRecord,
   SubjectRecord,
+  TimetableSlotRecord,
 } from "@/lib/types";
 import { AppShell } from "./AppShell";
 import { useInstitutionSettings } from "./FacultyModal";
@@ -18,7 +20,7 @@ import { BulkCsvIcon } from "./Icons";
 import { BulkCsvModal } from "./manage/BulkCsvModal";
 import { ManageArchivedTab } from "./manage/ManageArchivedTab";
 import { ManageCollegeTab } from "./manage/ManageCollegeTab";
-import { ManageListsTab } from "./manage/ManageListsTab";
+import { ManageListsTab, type ListCategory } from "./manage/ManageListsTab";
 import { ManageStudentsTab } from "./manage/ManageStudentsTab";
 import { useAppBootstrap } from "./useAppBootstrap";
 
@@ -27,7 +29,9 @@ type ManageSubTab = "students" | "lists" | "archived" | "college";
 const EMPTY_SEMESTERS: SemesterRecord[] = [];
 const EMPTY_CLASSES: ClassRecord[] = [];
 const EMPTY_SUBJECTS: SubjectRecord[] = [];
+const EMPTY_ENROLLMENTS: SubjectEnrollmentRecord[] = [];
 const EMPTY_PERIODS: PeriodRecord[] = [];
+const EMPTY_TIMETABLE: TimetableSlotRecord[] = [];
 const EMPTY_STUDENTS: StudentRecord[] = [];
 
 const SUB_TABS: Array<{ id: ManageSubTab; label: string }> = [
@@ -41,10 +45,13 @@ export function ManageView() {
   const { ready, isOnline, authState, swUpdateReady, applySwUpdate, refreshAuthState } =
     useAppBootstrap();
   const settings = useInstitutionSettings();
+  const actorName = authState.user?.displayName || settings.faculty_name || "Faculty";
 
   const [activeSubTab, setActiveSubTab] = useState<ManageSubTab>("students");
   const [selectedSemId, setSelectedSemId] = useState<string>("");
   const [selectedClassId, setSelectedClassId] = useState<string>("");
+  const [initialListCategory, setInitialListCategory] =
+    useState<ListCategory>("subjects");
   const [bulkModalOpen, setBulkModalOpen] = useState(false);
   const [addStudentModalOpen, setAddStudentModalOpen] = useState(false);
   const [facultyModalOpen, setFacultyModalOpen] = useState(false);
@@ -54,29 +61,52 @@ export function ManageView() {
     undoAction?: () => Promise<void>;
   } | null>(null);
 
-  // Sync optional ?tab=lists|college|archived query param on client mount
+  // Sync optional ?tab=lists|college|archived&list=subjects|classes|semesters|periods|timetable&sem=...&class=... query params
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const tab = params.get("tab");
-    if (tab === "lists" || tab === "archived" || tab === "college" || tab === "students") {
+    if (
+      tab === "lists" ||
+      tab === "archived" ||
+      tab === "college" ||
+      tab === "students"
+    ) {
       setActiveSubTab(tab);
     }
+    const list = params.get("list");
+    if (
+      list === "semesters" ||
+      list === "classes" ||
+      list === "subjects" ||
+      list === "periods" ||
+      list === "timetable"
+    ) {
+      setInitialListCategory(list);
+    }
+    const sem = params.get("sem");
+    if (sem) setSelectedSemId(sem);
+    const cls = params.get("class");
+    if (cls) setSelectedClassId(cls);
   }, []);
 
   const manageData = useLiveQuery(
     async (): Promise<AllMasterListsSnapshot> => {
-      const [sems, clss, subjs, pers, stus] = await Promise.all([
+      const [sems, clss, subjs, enrs, pers, tts, stus] = await Promise.all([
         db.semesters.toArray(),
         db.classes.toArray(),
         db.subjects.toArray(),
+        db.subject_enrollments.toArray(),
         db.periods.toArray(),
+        db.timetable_slots.toArray(),
         db.students.toArray(),
       ]);
       const snapshot: AllMasterListsSnapshot = {
         semesters: sems.sort((a, b) => a.sort_order - b.sort_order),
         classes: clss.sort((a, b) => a.sort_order - b.sort_order),
         subjects: subjs.sort((a, b) => a.sort_order - b.sort_order),
+        subjectEnrollments: enrs,
         periods: pers.sort((a, b) => a.sort_order - b.sort_order),
+        timetableSlots: tts,
         students: stus,
       };
       viewCache.manageMaster = snapshot;
@@ -89,7 +119,9 @@ export function ManageView() {
   const allSemesters = manageData?.semesters ?? EMPTY_SEMESTERS;
   const allClasses = manageData?.classes ?? EMPTY_CLASSES;
   const allSubjects = manageData?.subjects ?? EMPTY_SUBJECTS;
+  const allEnrollments = manageData?.subjectEnrollments ?? EMPTY_ENROLLMENTS;
   const allPeriods = manageData?.periods ?? EMPTY_PERIODS;
+  const allTimetableSlots = manageData?.timetableSlots ?? EMPTY_TIMETABLE;
   const allStudents = manageData?.students ?? EMPTY_STUDENTS;
 
   const activeSemesters = useMemo(
@@ -107,6 +139,10 @@ export function ManageView() {
   const activePeriods = useMemo(
     () => allPeriods.filter((p) => !p.is_archived),
     [allPeriods]
+  );
+  const activeTimetableSlots = useMemo(
+    () => allTimetableSlots.filter((t) => !t.is_archived),
+    [allTimetableSlots]
   );
 
   const effectiveSemId = useMemo(() => {
@@ -223,12 +259,14 @@ export function ManageView() {
         <ManageStudentsTab
           semesters={activeSemesters}
           classes={activeClasses}
+          subjects={activeSubjects}
+          enrollments={allEnrollments}
           students={allStudents}
           selectedSemId={effectiveSemId}
           onSelectSemId={setSelectedSemId}
           selectedClassId={effectiveClassId}
           onSelectClassId={setSelectedClassId}
-          facultyName={settings.faculty_name || "Faculty"}
+          facultyName={actorName}
           addModalOpen={addStudentModalOpen}
           onOpenAddModal={() => setAddStudentModalOpen(true)}
           onCloseAddModal={() => setAddStudentModalOpen(false)}
@@ -239,9 +277,15 @@ export function ManageView() {
           semesters={activeSemesters}
           classes={activeClasses}
           subjects={activeSubjects}
+          enrollments={allEnrollments}
           periods={activePeriods}
+          timetableSlots={activeTimetableSlots}
           students={allStudents}
-          facultyName={settings.faculty_name || "Faculty"}
+          facultyName={actorName}
+          currentUserId={authState.user?.id}
+          initialCategory={initialListCategory}
+          initialSemId={selectedSemId}
+          initialClassId={selectedClassId}
           onFeedback={showFeedback}
         />
       ) : activeSubTab === "archived" ? (
@@ -250,8 +294,9 @@ export function ManageView() {
           classes={allClasses}
           subjects={allSubjects}
           periods={allPeriods}
+          timetableSlots={allTimetableSlots}
           students={allStudents}
-          facultyName={authState.user?.displayName || settings.faculty_name || "Faculty"}
+          facultyName={actorName}
           canDeleteArchived={
             authState.user?.role === "admin" || authState.user?.role === "hod"
           }
@@ -273,7 +318,7 @@ export function ManageView() {
         classes={activeClasses}
         students={allStudents}
         defaultClassId={effectiveClassId}
-        facultyName={settings.faculty_name || "Faculty"}
+        facultyName={actorName}
         onImported={(count, className) =>
           showFeedback(`Imported ${count} students into ${className}.`)
         }

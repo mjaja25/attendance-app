@@ -270,7 +270,7 @@ create policy "departments_select_active"
   on public.departments
   for select
   to authenticated
-  using ((select private.is_active_faculty()) or (select private.is_admin_faculty()));
+  using ((select private.is_active_faculty()));
 
 drop policy if exists "departments_admin_insert" on public.departments;
 create policy "departments_admin_insert"
@@ -481,6 +481,8 @@ create table if not exists public.classes (
   id text primary key,
   semester_id text not null references public.semesters(id) on delete cascade,
   name text not null,
+  department_name text not null default '',
+  stream text not null default '' check (stream in ('', 'general', 'honours')),
   sort_order integer not null default 0,
   is_archived boolean not null default false,
   created_at timestamptz not null default now(),
@@ -488,6 +490,44 @@ create table if not exists public.classes (
   server_updated_at timestamptz not null default now(),
   updated_by text not null default 'Faculty'
 );
+
+alter table public.classes add column if not exists department_name text not null default '';
+alter table public.classes add column if not exists stream text not null default '';
+
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_constraint
+    where conname = 'classes_stream_check'
+      and conrelid = 'public.classes'::regclass
+  ) then
+    alter table public.classes
+      add constraint classes_stream_check
+      check (stream in ('', 'general', 'honours'));
+  end if;
+end $$;
+
+update public.classes
+set
+  stream = case
+    when lower(name) like '%hons%' or lower(name) like '%honours%' then 'honours'
+    else 'general'
+  end
+where stream = '';
+
+update public.classes
+set department_name = case
+  when lower(name) like '%english%' then 'Department of English'
+  when lower(name) like '%economics%' then 'Department of Economics'
+  when lower(name) like '%history%' then 'Department of History'
+  when lower(name) like '%political science%' or lower(name) like '%pol. sci%' or lower(name) like '%pol science%' then 'Department of Political Science'
+  when lower(name) like '%education%' then 'Department of Education'
+  when lower(name) like '%sociology%' then 'Department of Sociology'
+  else ''
+end
+where department_name = ''
+  and (lower(name) like '%hons%' or lower(name) like '%honours%');
 
 create unique index if not exists idx_classes_active_name_unique
   on public.classes (semester_id, lower(trim(name)))
@@ -499,6 +539,11 @@ create table if not exists public.subjects (
   class_id text not null references public.classes(id) on delete cascade,
   name text not null,
   code text not null default '',
+  department_name text not null default '',
+  paper_type text not null default 'core' check (paper_type in ('core', 'minor', 'elective', 'aec', 'sec', 'vac', 'mdc')),
+  enrollment_mode text not null default 'class' check (enrollment_mode in ('class', 'custom')),
+  assigned_faculty_name text not null default '',
+  assigned_faculty_user_id uuid references public.faculty_profiles(id) on delete set null,
   is_elective boolean not null default false,
   elective_student_ids jsonb not null default '[]'::jsonb,
   sort_order integer not null default 0,
@@ -509,9 +554,54 @@ create table if not exists public.subjects (
   updated_by text not null default 'Faculty'
 );
 
+alter table public.subjects add column if not exists department_name text not null default '';
+alter table public.subjects add column if not exists paper_type text not null default 'core';
+alter table public.subjects add column if not exists enrollment_mode text not null default 'class';
+alter table public.subjects add column if not exists assigned_faculty_name text not null default '';
+alter table public.subjects add column if not exists assigned_faculty_user_id uuid references public.faculty_profiles(id) on delete set null;
+
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_constraint
+    where conname = 'subjects_paper_type_check'
+      and conrelid = 'public.subjects'::regclass
+  ) then
+    alter table public.subjects
+      add constraint subjects_paper_type_check
+      check (paper_type in ('core', 'minor', 'elective', 'aec', 'sec', 'vac', 'mdc'));
+  end if;
+
+  if not exists (
+    select 1
+    from pg_constraint
+    where conname = 'subjects_enrollment_mode_check'
+      and conrelid = 'public.subjects'::regclass
+  ) then
+    alter table public.subjects
+      add constraint subjects_enrollment_mode_check
+      check (enrollment_mode in ('class', 'custom'));
+  end if;
+end $$;
+
+update public.subjects
+set
+  enrollment_mode = 'custom',
+  paper_type = case when paper_type = 'core' then 'elective' else paper_type end
+where is_elective = true
+  and enrollment_mode <> 'custom';
+
 create unique index if not exists idx_subjects_active_name_unique
   on public.subjects (class_id, lower(trim(name)))
   where is_archived = false;
+
+create index if not exists idx_subjects_paper_type
+  on public.subjects (paper_type, enrollment_mode);
+
+create index if not exists idx_subjects_assigned_faculty_user
+  on public.subjects (assigned_faculty_user_id)
+  where assigned_faculty_user_id is not null;
 
 create table if not exists public.periods (
   id text primary key,
@@ -529,6 +619,27 @@ create unique index if not exists idx_periods_active_name_unique
   on public.periods (lower(trim(name)))
   where is_archived = false;
 
+create table if not exists public.timetable_slots (
+  id text primary key,
+  day_of_week smallint not null check (day_of_week between 1 and 6),
+  semester_id text not null references public.semesters(id) on delete cascade,
+  class_id text not null references public.classes(id) on delete cascade,
+  subject_id text not null references public.subjects(id) on delete cascade,
+  period_id text not null references public.periods(id) on delete cascade,
+  faculty_name text not null default '',
+  faculty_user_id uuid references public.faculty_profiles(id) on delete set null,
+  room text not null default '',
+  is_archived boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  server_updated_at timestamptz not null default now(),
+  updated_by text not null default 'Faculty'
+);
+
+create unique index if not exists idx_timetable_slots_active_natural_unique
+  on public.timetable_slots (day_of_week, period_id, class_id, subject_id)
+  where is_archived = false;
+
 create table if not exists public.students (
   id text primary key,
   class_id text not null references public.classes(id) on delete cascade,
@@ -544,6 +655,42 @@ create table if not exists public.students (
 create unique index if not exists idx_students_active_roll_unique
   on public.students (class_id, upper(trim(roll_no)))
   where is_archived = false;
+
+create table if not exists public.subject_enrollments (
+  id text primary key,
+  subject_id text not null references public.subjects(id) on delete cascade,
+  student_id text not null references public.students(id) on delete cascade,
+  is_archived boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  server_updated_at timestamptz not null default now(),
+  updated_by text not null default 'Faculty',
+  unique (subject_id, student_id)
+);
+
+-- Backfill normalized enrollments from legacy subjects.elective_student_ids (ignoring orphan IDs)
+insert into public.subject_enrollments (
+  id, subject_id, student_id, is_archived, created_at, updated_at, updated_by
+)
+select
+  'enr__' || s.id || '__' || elem.student_id,
+  s.id,
+  elem.student_id,
+  false,
+  s.created_at,
+  s.updated_at,
+  s.updated_by
+from public.subjects s
+cross join lateral jsonb_array_elements_text(
+  case
+    when jsonb_typeof(s.elective_student_ids) = 'array' then s.elective_student_ids
+    else '[]'::jsonb
+  end
+) as elem(student_id)
+inner join public.students st on st.id = elem.student_id
+where s.is_elective = true
+  and jsonb_typeof(s.elective_student_ids) = 'array'
+on conflict (subject_id, student_id) do nothing;
 
 create table if not exists public.attendance_sessions (
   id text primary key,
@@ -587,10 +734,30 @@ create table if not exists public.locked_months (
   server_updated_at timestamptz not null default now()
 );
 
+do $$
+begin
+  if not exists (
+    select 1
+    from public.locked_months
+    group by month, class_id
+    having count(*) > 1
+  ) then
+    create unique index if not exists idx_locked_months_month_class_unique
+      on public.locked_months (month, class_id);
+  end if;
+end $$;
+
 -- Foreign key, query & incremental delta-sync indexes
 create index if not exists idx_classes_semester on public.classes (semester_id);
 create index if not exists idx_subjects_semester on public.subjects (semester_id);
 create index if not exists idx_subjects_class on public.subjects (class_id);
+create index if not exists idx_subject_enrollments_subject on public.subject_enrollments (subject_id, is_archived);
+create index if not exists idx_subject_enrollments_student on public.subject_enrollments (student_id);
+create index if not exists idx_timetable_slots_semester on public.timetable_slots (semester_id);
+create index if not exists idx_timetable_slots_class_day on public.timetable_slots (class_id, day_of_week);
+create index if not exists idx_timetable_slots_subject on public.timetable_slots (subject_id);
+create index if not exists idx_timetable_slots_period on public.timetable_slots (period_id);
+create index if not exists idx_timetable_slots_faculty_user on public.timetable_slots (faculty_user_id) where faculty_user_id is not null;
 create index if not exists idx_sessions_date_class on public.attendance_sessions (date, class_id);
 create index if not exists idx_sessions_class on public.attendance_sessions (class_id);
 create index if not exists idx_sessions_semester on public.attendance_sessions (semester_id);
@@ -603,7 +770,9 @@ create index if not exists idx_students_class on public.students (class_id);
 create index if not exists idx_semesters_updated on public.semesters (updated_at);
 create index if not exists idx_classes_updated on public.classes (updated_at);
 create index if not exists idx_subjects_updated on public.subjects (updated_at);
+create index if not exists idx_subject_enrollments_updated on public.subject_enrollments (updated_at);
 create index if not exists idx_periods_updated on public.periods (updated_at);
+create index if not exists idx_timetable_slots_updated on public.timetable_slots (updated_at);
 create index if not exists idx_students_updated on public.students (updated_at);
 create index if not exists idx_sessions_updated on public.attendance_sessions (updated_at);
 create index if not exists idx_records_updated on public.attendance_records (updated_at);
@@ -709,7 +878,10 @@ begin
   from public.faculty_profiles fp
   where fp.id = (select auth.uid());
 
-  -- Clean up references inside elective subject rosters
+  -- Clean up normalized subject enrollments and legacy elective subject rosters
+  delete from public.subject_enrollments se
+  where se.student_id = stu.id;
+
   update public.subjects s
   set
     elective_student_ids = coalesce((
@@ -719,7 +891,8 @@ begin
     ), '[]'::jsonb),
     updated_at = now(),
     updated_by = actor_name
-  where s.elective_student_ids ? stu.id;
+  where jsonb_typeof(s.elective_student_ids) = 'array'
+    and s.elective_student_ids ? stu.id;
 
   insert into public.deletion_tombstones (
     id, table_name, record_id, deleted_by, deleted_at
@@ -746,14 +919,16 @@ $$;
 revoke all on function public.delete_archived_student_permanently(text, text) from public, anon;
 grant execute on function public.delete_archived_student_permanently(text, text) to authenticated;
 
--- Strict Row Level Security + server_updated_at triggers/indexes across all 8 synced tables
+-- Strict Row Level Security + server_updated_at triggers/indexes across all 10 synced tables
 -- Note: direct DELETE on public.students is revoked; permanent deletion runs exclusively via RPC above.
+-- Offline-first month locks are enforced at write time in client DB; server keeps sync open so pre-lock
+-- offline work is never silently stranded in sync_queue.
 do $$
 declare
   tbl text;
 begin
   foreach tbl in array array[
-    'semesters', 'classes', 'subjects', 'periods',
+    'semesters', 'classes', 'subjects', 'subject_enrollments', 'periods', 'timetable_slots',
     'students', 'attendance_sessions', 'attendance_records', 'locked_months'
   ] loop
     execute format('alter table public.%I add column if not exists server_updated_at timestamptz not null default now();', tbl);
@@ -780,6 +955,48 @@ begin
     end if;
   end loop;
 end $$;
+
+-- Read-only security-invoker audit view surfacing multi-device (date, class, period) conflicts
+-- (both whole-class collisions and overlapping custom-enrollment student records)
+create or replace view public.v_active_period_conflicts
+with (security_invoker = true) as
+select
+  a.date,
+  a.class_id,
+  a.period_id,
+  count(*)::integer as session_count,
+  array_agg(a.id order by a.updated_at desc) as session_ids,
+  array_agg(s.name order by a.updated_at desc) as subject_names,
+  array_agg(a.faculty_name order by a.updated_at desc) as faculty_names
+from public.attendance_sessions a
+join public.subjects s on s.id = a.subject_id
+where a.is_archived = false
+group by a.date, a.class_id, a.period_id
+having count(*) > 1
+   and (
+     bool_or(s.enrollment_mode = 'class')
+     or exists (
+       select 1
+       from public.attendance_sessions a1
+       join public.attendance_records r1 on r1.session_id = a1.id
+       join public.attendance_sessions a2
+         on a2.date = a1.date
+        and a2.class_id = a1.class_id
+        and a2.period_id = a1.period_id
+        and a2.is_archived = false
+        and a2.id > a1.id
+       join public.attendance_records r2
+         on r2.session_id = a2.id
+        and r2.student_id = r1.student_id
+       where a1.is_archived = false
+         and a1.date = a.date
+         and a1.class_id = a.class_id
+         and a1.period_id = a.period_id
+     )
+   );
+
+revoke all on public.v_active_period_conflicts from public, anon;
+grant select on public.v_active_period_conflicts to authenticated;
 
 -- 3. Lightweight Keep-Alive Heartbeat RPC (prevents 7-day Supabase free-tier pausing)
 create or replace function public.keepalive()
@@ -814,6 +1031,14 @@ declare
     'B.A General', 'English (Hons)', 'Economics (Hons)',
     'History (Hons)', 'Political Science (Hons)', 'Education (Hons)', 'Sociology (Hons)'
   ];
+  cls_depts text[] := array[
+    '', 'Department of English', 'Department of Economics',
+    'Department of History', 'Department of Political Science', 'Department of Education', 'Department of Sociology'
+  ];
+  cls_streams text[] := array[
+    'general', 'honours', 'honours',
+    'honours', 'honours', 'honours', 'honours'
+  ];
   i integer;
   j integer;
   baseline timestamptz := '2025-01-01T00:00:00.000Z';
@@ -824,8 +1049,21 @@ begin
     on conflict (id) do nothing;
 
     for j in 1..array_length(cls_slugs, 1) loop
-      insert into public.classes (id, semester_id, name, sort_order, is_archived, created_at, updated_at, updated_by)
-      values ('cls-sem-' || i || '-' || cls_slugs[j], 'sem-' || i, cls_names[j], j, false, baseline, baseline, 'System')
+      insert into public.classes (
+        id, semester_id, name, department_name, stream, sort_order, is_archived, created_at, updated_at, updated_by
+      )
+      values (
+        'cls-sem-' || i || '-' || cls_slugs[j],
+        'sem-' || i,
+        cls_names[j],
+        cls_depts[j],
+        cls_streams[j],
+        j,
+        false,
+        baseline,
+        baseline,
+        'System'
+      )
       on conflict (id) do nothing;
     end loop;
   end loop;

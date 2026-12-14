@@ -1,3 +1,10 @@
+import {
+  getClassDisplayLabel,
+  getSubjectEnrollmentMode,
+  getSubjectPaperType,
+  isWholeClassSubject,
+  resolveEnrolledStudentIdsForSubject,
+} from "./academic";
 import type {
   AbsenteesGroupItem,
   AttendanceRecord,
@@ -6,10 +13,15 @@ import type {
   AttendanceSummary,
   ClassRecord,
   DailyAbsenteesGrouped,
+  MonthlyPaperScope,
   MonthlyStudentSummary,
+  MonthlySubjectBreakdownItem,
   ParsedBulkStudentRow,
   PeriodRecord,
+  PeriodSessionConflict,
+  SemesterRecord,
   StudentRecord,
+  SubjectEnrollmentRecord,
   SubjectRecord,
 } from "./types";
 
@@ -145,6 +157,13 @@ export function formatPercentage(summary: Pick<AttendanceSummary, "held" | "perc
   return `${summary.percentage.toFixed(1)}%`;
 }
 
+export function formatPercentageOrDash(
+  summary: Pick<AttendanceSummary, "held" | "percentage">
+): string {
+  if (summary.held === 0) return "—";
+  return `${summary.percentage.toFixed(1)}%`;
+}
+
 export function getMonogramInitial(name: string): string {
   const trimmed = name.trim();
   if (!trimmed) return "?";
@@ -248,25 +267,59 @@ export function hasUnsavedRegisterChanges(params: {
 
 /**
  * Resolves students to show in Daily Roll Call:
- * - Filters active students in the selected class.
- * - If Subject has Elective custom subset enabled, filters to enrolled student IDs.
- * - When editing a saved session, retains any archived student who already has a record in that session.
+ * - For whole-class subjects (`enrollment_mode === "class"`): active students in the selected class.
+ * - For custom-enrollment subjects (`enrollment_mode === "custom"` / legacy `is_elective`):
+ *   active enrolled students from `subject_enrollments` (or legacy `elective_student_ids`),
+ *   drawing across classes when `allStudents` is provided (NEP/CBCS cross-class pools).
+ * - When editing a saved session, always retains any archived/unenrolled/transferred student
+ *   who already has a record in that session so historical records are never hidden.
  */
 export function getEffectiveStudentsForSession(params: {
   allClassStudents: readonly StudentRecord[];
+  allStudents?: readonly StudentRecord[];
   subject?: SubjectRecord | null;
+  enrollments?: readonly SubjectEnrollmentRecord[];
   existingRecords?: readonly AttendanceRecord[];
 }): StudentRecord[] {
-  const { allClassStudents, subject, existingRecords = [] } = params;
+  const {
+    allClassStudents,
+    allStudents,
+    subject,
+    enrollments,
+    existingRecords = [],
+  } = params;
   const existingIds = new Set(existingRecords.map((r) => r.student_id));
-  const electiveSet =
-    subject?.is_elective ? new Set(subject.elective_student_ids) : null;
+  const enrollmentMode = getSubjectEnrollmentMode(subject);
+  const customEnrolledSet =
+    subject && enrollmentMode === "custom"
+      ? new Set(resolveEnrolledStudentIdsForSubject(subject, enrollments))
+      : null;
 
-  const filtered = allClassStudents.filter((student) => {
+  const candidatePoolMap = new Map<string, StudentRecord>();
+  const basePool =
+    customEnrolledSet && allStudents ? allStudents : allClassStudents;
+  for (const st of basePool) {
+    candidatePoolMap.set(st.id, st);
+  }
+  for (const st of allClassStudents) {
+    if (!candidatePoolMap.has(st.id)) candidatePoolMap.set(st.id, st);
+  }
+  if (allStudents) {
+    for (const st of allStudents) {
+      if (existingIds.has(st.id) && !candidatePoolMap.has(st.id)) {
+        candidatePoolMap.set(st.id, st);
+      }
+    }
+  }
+
+  const filtered = Array.from(candidatePoolMap.values()).filter((student) => {
     if (existingIds.has(student.id)) return true;
     if (student.is_archived) return false;
-    if (electiveSet) {
-      return electiveSet.has(student.id);
+    if (customEnrolledSet) {
+      return customEnrolledSet.has(student.id);
+    }
+    if (subject) {
+      return student.class_id === subject.class_id;
     }
     return true;
   });
@@ -275,9 +328,333 @@ export function getEffectiveStudentsForSession(params: {
 }
 
 /**
- * Builds Monthly Consolidation rows with strict historical archived-student retention:
- * - Includes active students belonging to the class (or elective subset).
- * - Also retains archived students if they have >= 1 attendance record in the period's sessions.
+ * Detects same-day, same-class, same-period scheduling conflicts across different subjects.
+ * - Whole-class + any other subject in the same (date, class, period) -> blocking conflict.
+ * - Two custom-enrollment subjects with overlapping students -> blocking conflict.
+ * - Two custom-enrollment subjects with disjoint student rosters -> parallel allowed (info only).
+ */
+export function detectPeriodSessionConflicts(params: {
+  date: string;
+  classId: string;
+  subjectId: string;
+  periodId: string;
+  targetStudentIds: readonly string[];
+  sameDaySessions: readonly AttendanceSessionRecord[];
+  subjects: readonly SubjectRecord[];
+  recordsBySessionId: ReadonlyMap<string, readonly AttendanceRecord[]>;
+  enrollments?: readonly SubjectEnrollmentRecord[];
+}): PeriodSessionConflict[] {
+  const {
+    date,
+    classId,
+    subjectId,
+    periodId,
+    targetStudentIds,
+    sameDaySessions,
+    subjects,
+    recordsBySessionId,
+    enrollments,
+  } = params;
+
+  const subjectById = new Map(subjects.map((s) => [s.id, s]));
+  const targetSubject = subjectById.get(subjectId) ?? null;
+  const targetMode = getSubjectEnrollmentMode(targetSubject);
+  const targetStudentSet = new Set(targetStudentIds);
+
+  const conflicts: PeriodSessionConflict[] = [];
+
+  for (const sess of sameDaySessions) {
+    if (sess.is_archived) continue;
+    if (
+      sess.date !== date ||
+      sess.class_id !== classId ||
+      sess.period_id !== periodId ||
+      sess.subject_id === subjectId
+    ) {
+      continue;
+    }
+
+    const otherSubject = subjectById.get(sess.subject_id) ?? null;
+    const otherMode = getSubjectEnrollmentMode(otherSubject);
+    const otherName = otherSubject?.name ?? "Another subject";
+    const otherCode = otherSubject?.code?.trim() ?? "";
+    const otherLabel = otherCode ? `${otherName} (${otherCode})` : otherName;
+
+    if (targetMode === "class" || otherMode === "class") {
+      conflicts.push({
+        session: sess,
+        subjectName: otherName,
+        subjectCode: otherCode,
+        enrollmentMode: otherMode,
+        kind: "blocking_whole_class",
+        overlappingStudentIds: [],
+        message: `This period already has a saved register for ${otherLabel} by ${sess.faculty_name || "Faculty"}.`,
+      });
+      continue;
+    }
+
+    const otherRecords = recordsBySessionId.get(sess.id) ?? [];
+    const otherStudentIds = new Set<string>(
+      otherRecords.length > 0
+        ? otherRecords.map((r) => r.student_id)
+        : otherSubject
+          ? resolveEnrolledStudentIdsForSubject(otherSubject, enrollments)
+          : []
+    );
+
+    const overlap: string[] = [];
+    for (const sid of targetStudentSet) {
+      if (otherStudentIds.has(sid)) {
+        overlap.push(sid);
+      }
+    }
+
+    if (overlap.length > 0) {
+      conflicts.push({
+        session: sess,
+        subjectName: otherName,
+        subjectCode: otherCode,
+        enrollmentMode: otherMode,
+        kind: "blocking_student_overlap",
+        overlappingStudentIds: overlap,
+        message: `${overlap.length} enrolled ${overlap.length === 1 ? "student is" : "students are"} already marked in ${otherLabel} for this same period (${sess.faculty_name || "Faculty"}).`,
+      });
+    } else {
+      conflicts.push({
+        session: sess,
+        subjectName: otherName,
+        subjectCode: otherCode,
+        enrollmentMode: otherMode,
+        kind: "parallel_allowed",
+        overlappingStudentIds: [],
+        message: `Parallel elective slot alongside ${otherLabel} (no student overlap).`,
+      });
+    }
+  }
+
+  return conflicts;
+}
+
+/**
+ * Finds conflicting active sessions synced onto the same (date, class_id, period_id).
+ */
+export function detectDayScheduleConflicts(params: {
+  sessions: readonly AttendanceSessionRecord[];
+  subjects: readonly SubjectRecord[];
+  records: readonly AttendanceRecord[];
+  enrollments?: readonly SubjectEnrollmentRecord[];
+}): Array<{
+  key: string;
+  date: string;
+  classId: string;
+  periodId: string;
+  sessions: AttendanceSessionRecord[];
+  reason: string;
+}> {
+  const { sessions, subjects, records, enrollments } = params;
+  const active = sessions.filter((s) => !s.is_archived);
+  const bySlot = new Map<string, AttendanceSessionRecord[]>();
+  for (const s of active) {
+    const key = `${s.date}__${s.class_id}__${s.period_id}`;
+    const bucket = bySlot.get(key) ?? [];
+    bucket.push(s);
+    bySlot.set(key, bucket);
+  }
+
+  const subjectById = new Map(subjects.map((s) => [s.id, s]));
+  const recordsBySession = new Map<string, AttendanceRecord[]>();
+  for (const r of records) {
+    const bucket = recordsBySession.get(r.session_id) ?? [];
+    bucket.push(r);
+    recordsBySession.set(r.session_id, bucket);
+  }
+
+  const found: Array<{
+    key: string;
+    date: string;
+    classId: string;
+    periodId: string;
+    sessions: AttendanceSessionRecord[];
+    reason: string;
+  }> = [];
+
+  for (const [key, slotSessions] of bySlot.entries()) {
+    if (slotSessions.length < 2) continue;
+    const hasWholeClass = slotSessions.some(
+      (s) => getSubjectEnrollmentMode(subjectById.get(s.subject_id)) === "class"
+    );
+    if (hasWholeClass) {
+      const names = slotSessions
+        .map((s) => subjectById.get(s.subject_id)?.name ?? "Unknown")
+        .join(" vs ");
+      found.push({
+        key,
+        date: slotSessions[0]!.date,
+        classId: slotSessions[0]!.class_id,
+        periodId: slotSessions[0]!.period_id,
+        sessions: slotSessions,
+        reason: `Multiple registers recorded for the same period: ${names}`,
+      });
+      continue;
+    }
+
+    // Check student overlap across parallel custom sessions
+    const seenStudent = new Set<string>();
+    let hasOverlap = false;
+    for (const sess of slotSessions) {
+      const sessRecs = recordsBySession.get(sess.id) ?? [];
+      const ids =
+        sessRecs.length > 0
+          ? sessRecs.map((r) => r.student_id)
+          : (() => {
+              const subj = subjectById.get(sess.subject_id);
+              return subj
+                ? resolveEnrolledStudentIdsForSubject(subj, enrollments)
+                : [];
+            })();
+      for (const id of ids) {
+        if (seenStudent.has(id)) {
+          hasOverlap = true;
+          break;
+        }
+        seenStudent.add(id);
+      }
+      if (hasOverlap) break;
+    }
+
+    if (hasOverlap) {
+      const names = slotSessions
+        .map((s) => subjectById.get(s.subject_id)?.name ?? "Unknown")
+        .join(" vs ");
+      found.push({
+        key,
+        date: slotSessions[0]!.date,
+        classId: slotSessions[0]!.class_id,
+        periodId: slotSessions[0]!.period_id,
+        sessions: slotSessions,
+        reason: `Overlapping students marked in same period: ${names}`,
+      });
+    }
+  }
+
+  return found;
+}
+
+export interface CopyPreviousPeriodCandidate {
+  session: AttendanceSessionRecord;
+  periodName: string;
+  subjectName: string;
+  subjectCode: string;
+  matchedCount: number;
+  totalEffective: number;
+  isPartialCoverage: boolean;
+  isSameSubject: boolean;
+  absentCount: number;
+  leaveCount: number;
+  records: AttendanceRecord[];
+}
+
+/**
+ * Ranks earlier same-day sessions for Copy Previous Period:
+ * 1. Exact same subject (double period / continuation)
+ * 2. Full roster coverage (avoids silently pretending a 6-student elective covers 40 students)
+ * 3. Closest preceding period sort_order, then latest updated_at
+ */
+export function rankCopyPreviousPeriodCandidate(params: {
+  targetDate: string;
+  targetClassId: string;
+  targetSubjectId: string;
+  targetPeriod: Pick<PeriodRecord, "id" | "sort_order">;
+  effectiveStudentIds: readonly string[];
+  sameDaySessions: readonly AttendanceSessionRecord[];
+  periods: readonly PeriodRecord[];
+  subjects: readonly SubjectRecord[];
+  recordsBySessionId: ReadonlyMap<string, readonly AttendanceRecord[]>;
+}): CopyPreviousPeriodCandidate | null {
+  const {
+    targetDate,
+    targetClassId,
+    targetSubjectId,
+    targetPeriod,
+    effectiveStudentIds,
+    sameDaySessions,
+    periods,
+    subjects,
+    recordsBySessionId,
+  } = params;
+
+  if (effectiveStudentIds.length === 0) return null;
+
+  const perMap = new Map(periods.map((p) => [p.id, p]));
+  const subMap = new Map(subjects.map((s) => [s.id, s]));
+  const effectiveSet = new Set(effectiveStudentIds);
+
+  const candidates: CopyPreviousPeriodCandidate[] = [];
+
+  for (const sess of sameDaySessions) {
+    if (
+      sess.is_archived ||
+      sess.date !== targetDate ||
+      sess.class_id !== targetClassId ||
+      sess.period_id === targetPeriod.id
+    ) {
+      continue;
+    }
+    const per = perMap.get(sess.period_id);
+    if (!per || per.sort_order >= targetPeriod.sort_order) continue;
+
+    const recs = recordsBySessionId.get(sess.id) ?? [];
+    if (recs.length === 0) continue;
+
+    let matchedCount = 0;
+    let absentCount = 0;
+    let leaveCount = 0;
+    for (const r of recs) {
+      if (!effectiveSet.has(r.student_id)) continue;
+      matchedCount++;
+      if (r.status === "A") absentCount++;
+      else if (r.status === "L") leaveCount++;
+    }
+    if (matchedCount === 0) continue;
+
+    const subj = subMap.get(sess.subject_id);
+    candidates.push({
+      session: sess,
+      periodName: per.name,
+      subjectName: subj?.name ?? "Unknown Subject",
+      subjectCode: subj?.code?.trim() ?? "",
+      matchedCount,
+      totalEffective: effectiveStudentIds.length,
+      isPartialCoverage: matchedCount < effectiveStudentIds.length,
+      isSameSubject: sess.subject_id === targetSubjectId,
+      absentCount,
+      leaveCount,
+      records: [...recs],
+    });
+  }
+
+  if (candidates.length === 0) return null;
+
+  candidates.sort((a, b) => {
+    if (a.isSameSubject !== b.isSameSubject) return a.isSameSubject ? -1 : 1;
+    if (a.isPartialCoverage !== b.isPartialCoverage) {
+      return a.isPartialCoverage ? 1 : -1;
+    }
+    if (a.matchedCount !== b.matchedCount) return b.matchedCount - a.matchedCount;
+    const orderDiff =
+      (perMap.get(b.session.period_id)?.sort_order ?? -1) -
+      (perMap.get(a.session.period_id)?.sort_order ?? -1);
+    if (orderDiff !== 0) return orderDiff;
+    return b.session.updated_at.localeCompare(a.session.updated_at);
+  });
+
+  return candidates[0] ?? null;
+}
+
+/**
+ * Builds Monthly Consolidation rows with strict historical archived-student retention,
+ * optional Core vs Custom paper scoping, cross-class enrollment support, and per-subject
+ * breakdown on every student row.
  */
 export function buildMonthlyConsolidation(params: {
   students: readonly StudentRecord[];
@@ -285,33 +662,115 @@ export function buildMonthlyConsolidation(params: {
   sessions: readonly AttendanceSessionRecord[];
   records: readonly AttendanceRecord[];
   subject?: SubjectRecord | null;
+  subjects?: readonly SubjectRecord[];
+  enrollments?: readonly SubjectEnrollmentRecord[];
+  paperScope?: MonthlyPaperScope;
 }): MonthlyStudentSummary[] {
-  const { students, classId, sessions, records, subject } = params;
-  const sessionIds = new Set(sessions.map((s) => s.id));
+  const {
+    students,
+    classId,
+    sessions,
+    records,
+    subject,
+    subjects,
+    enrollments,
+    paperScope = "all",
+  } = params;
+
+  const subjectById = new Map<string, SubjectRecord>();
+  if (subjects) {
+    for (const s of subjects) subjectById.set(s.id, s);
+  }
+  if (subject) {
+    subjectById.set(subject.id, subject);
+  }
+
+  const scopedSessions = sessions.filter((sess) => {
+    if (sess.is_archived) return false;
+    if (subject) {
+      return sess.subject_id === subject.id;
+    }
+    if (paperScope === "all") return true;
+    const sessSubj = subjectById.get(sess.subject_id);
+    if (!sessSubj) return paperScope === "core";
+    const isWholeClass = isWholeClassSubject(sessSubj);
+    return paperScope === "core" ? isWholeClass : !isWholeClass;
+  });
+
+  const sessionById = new Map(scopedSessions.map((s) => [s.id, s]));
+  const studentById = new Map(students.map((s) => [s.id, s]));
 
   // Map student_id -> { session_id -> status }
   const studentStatusMap = new Map<string, Record<string, AttendanceStatus>>();
+  const studentBySubjectCounts = new Map<
+    string,
+    Map<string, { present: number; absent: number; leave: number }>
+  >();
+
   for (const record of records) {
-    if (!sessionIds.has(record.session_id)) continue;
+    const sess = sessionById.get(record.session_id);
+    if (!sess) continue;
+    if (!subject) {
+      const recStudent = studentById.get(record.student_id);
+      if (
+        recStudent &&
+        recStudent.class_id !== classId &&
+        sess.class_id !== classId
+      ) {
+        continue;
+      }
+    }
     let mapForStudent = studentStatusMap.get(record.student_id);
     if (!mapForStudent) {
       mapForStudent = {};
       studentStatusMap.set(record.student_id, mapForStudent);
     }
     mapForStudent[record.session_id] = record.status;
+
+    let perSubj = studentBySubjectCounts.get(record.student_id);
+    if (!perSubj) {
+      perSubj = new Map();
+      studentBySubjectCounts.set(record.student_id, perSubj);
+    }
+    let counts = perSubj.get(sess.subject_id);
+    if (!counts) {
+      counts = { present: 0, absent: 0, leave: 0 };
+      perSubj.set(sess.subject_id, counts);
+    }
+    if (record.status === "P") counts.present++;
+    else if (record.status === "A") counts.absent++;
+    else if (record.status === "L") counts.leave++;
   }
 
-  const electiveSet =
-    subject?.is_elective ? new Set(subject.elective_student_ids) : null;
+  const enrollmentMode = getSubjectEnrollmentMode(subject);
+  const customEnrolledSet =
+    subject && enrollmentMode === "custom"
+      ? new Set(resolveEnrolledStudentIdsForSubject(subject, enrollments))
+      : null;
 
   const eligibleStudents = students.filter((student) => {
     const hasHistoricalRecord = studentStatusMap.has(student.id);
-    if (hasHistoricalRecord) return true;
-    if (student.class_id !== classId) return false;
-    if (student.is_archived) return false;
-    if (electiveSet) {
-      return electiveSet.has(student.id);
+    if (subject) {
+      if (hasHistoricalRecord) return true;
+      if (student.is_archived) return false;
+      if (customEnrolledSet) {
+        return customEnrolledSet.has(student.id);
+      }
+      return student.class_id === (subject.class_id || classId);
     }
+
+    if (student.class_id !== classId) {
+      // Only include out-of-class students if they have a record inside THIS class's own sessions
+      if (!hasHistoricalRecord) return false;
+      const stuSessions = studentStatusMap.get(student.id);
+      if (!stuSessions) return false;
+      return Object.keys(stuSessions).some(
+        (sid) => sessionById.get(sid)?.class_id === classId
+      );
+    }
+
+    if (hasHistoricalRecord) return true;
+    if (student.is_archived) return false;
     return true;
   });
 
@@ -322,16 +781,57 @@ export function buildMonthlyConsolidation(params: {
     const statuses = Object.values(bySessionId);
     const summary = calculateSummaryFromStatuses(statuses);
 
+    const perSubjMap = studentBySubjectCounts.get(student.id);
+    const bySubject: MonthlySubjectBreakdownItem[] = [];
+    const coreCounts = { present: 0, absent: 0, leave: 0 };
+    const customCounts = { present: 0, absent: 0, leave: 0 };
+
+    if (perSubjMap) {
+      for (const [subjId, counts] of perSubjMap.entries()) {
+        const subjRec = subjectById.get(subjId);
+        const subjSummary = calculateAttendanceSummary(counts);
+        const mode = getSubjectEnrollmentMode(subjRec);
+        const pType = getSubjectPaperType(subjRec);
+        bySubject.push({
+          subjectId: subjId,
+          subjectName: subjRec?.name ?? "Unknown Subject",
+          subjectCode: subjRec?.code ?? "",
+          paperType: pType,
+          enrollmentMode: mode,
+          ...subjSummary,
+        });
+        if (isWholeClassSubject(subjRec)) {
+          coreCounts.present += counts.present;
+          coreCounts.absent += counts.absent;
+          coreCounts.leave += counts.leave;
+        } else {
+          customCounts.present += counts.present;
+          customCounts.absent += counts.absent;
+          customCounts.leave += counts.leave;
+        }
+      }
+      bySubject.sort((a, b) => {
+        const aOrder = subjectById.get(a.subjectId)?.sort_order ?? 999;
+        const bOrder = subjectById.get(b.subjectId)?.sort_order ?? 999;
+        if (aOrder !== bOrder) return aOrder - bOrder;
+        return a.subjectName.localeCompare(b.subjectName);
+      });
+    }
+
     return {
       student,
       ...summary,
       bySessionId,
+      bySubject,
+      coreSummary: calculateAttendanceSummary(coreCounts),
+      customSummary: calculateAttendanceSummary(customCounts),
     };
   });
 }
 
 /**
  * Aggregates Absent (A) and On Leave (L) lists for Daily Absentees view and PDF.
+ * Preserves Leave (L) remarks and disambiguates identical class names across semesters.
  */
 export function buildDailyAbsenteesReport(params: {
   mode: "class" | "period";
@@ -341,13 +841,31 @@ export function buildDailyAbsenteesReport(params: {
   classes: readonly ClassRecord[];
   subjects: readonly SubjectRecord[];
   periods: readonly PeriodRecord[];
+  semesters?: readonly SemesterRecord[];
+  includeSemesterInClassLabel?: boolean;
 }): DailyAbsenteesGrouped {
-  const { mode, sessions, records, students, classes, subjects, periods } = params;
+  const {
+    mode,
+    sessions,
+    records,
+    students,
+    classes,
+    subjects,
+    periods,
+    semesters,
+    includeSemesterInClassLabel = false,
+  } = params;
 
   const studentById = new Map(students.map((s) => [s.id, s]));
   const classById = new Map(classes.map((c) => [c.id, c]));
   const subjectById = new Map(subjects.map((sub) => [sub.id, sub]));
   const periodById = new Map(periods.map((p) => [p.id, p]));
+  const semNameById = semesters
+    ? new Map(semesters.map((s) => [s.id, s.name]))
+    : undefined;
+  const semOrderById = semesters
+    ? new Map(semesters.map((s) => [s.id, s.sort_order]))
+    : undefined;
   const sessionById = new Map(sessions.map((s) => [s.id, s]));
 
   const buildForStatus = (targetStatus: "A" | "L"): AbsenteesGroupItem[] => {
@@ -357,7 +875,9 @@ export function buildDailyAbsenteesReport(params: {
         student: StudentRecord;
         periodOrders: Map<string, number>;
         subjects: Set<string>;
+        leaveNotes: Set<string>;
         classLabel: string;
+        semesterLabel: string;
         groupKey: string;
         groupTitle: string;
         sectionKey: string;
@@ -376,8 +896,14 @@ export function buildDailyAbsenteesReport(params: {
       const subj = subjectById.get(session.subject_id);
       const period = periodById.get(session.period_id);
 
-      const classLabel = cls?.name ?? "Unknown Class";
-      const classOrder = cls?.sort_order ?? 999;
+      const semesterLabel = semNameById?.get(session.semester_id) ?? "";
+      const semOrder = semOrderById?.get(session.semester_id) ?? 0;
+      const classLabel = getClassDisplayLabel(
+        cls,
+        semNameById,
+        includeSemesterInClassLabel
+      );
+      const classOrder = semOrder * 1000 + (cls?.sort_order ?? 999);
       const periodLabel = period?.name ?? "P?";
       const periodOrder = period?.sort_order ?? 999;
       const subjectLabel = subj?.name ?? "Unknown Subject";
@@ -400,7 +926,9 @@ export function buildDailyAbsenteesReport(params: {
           student,
           periodOrders: new Map(),
           subjects: new Set(),
+          leaveNotes: new Set(),
           classLabel,
+          semesterLabel,
           groupKey,
           groupTitle,
           sectionKey,
@@ -411,6 +939,10 @@ export function buildDailyAbsenteesReport(params: {
 
       entry.periodOrders.set(periodLabel, periodOrder);
       entry.subjects.add(subjectLabel);
+      if (targetStatus === "L") {
+        const trimmed = (rec.note ?? "").trim();
+        if (trimmed) entry.leaveNotes.add(trimmed);
+      }
     }
 
     const items: AbsenteesGroupItem[] = Array.from(grouped.values()).map((entry) => {
@@ -422,7 +954,9 @@ export function buildDailyAbsenteesReport(params: {
         student: entry.student,
         periodLabels: sortedPeriods,
         subjectLabels: Array.from(entry.subjects),
+        leaveNotes: Array.from(entry.leaveNotes),
         classLabel: entry.classLabel,
+        semesterLabel: entry.semesterLabel,
         groupKey: entry.groupKey,
         groupTitle: entry.groupTitle,
         sectionKey: entry.sectionKey,
@@ -499,8 +1033,12 @@ export function formatWhatsAppAbsenteesText(params: {
   } else {
     leaveList.forEach((item, idx) => {
       const periods = item.periodLabels.join(", ");
+      const notes =
+        item.leaveNotes && item.leaveNotes.length > 0
+          ? ` • ${item.leaveNotes.join(", ")}`
+          : "";
       lines.push(
-        `${idx + 1}. ${item.student.roll_no} — ${item.student.name} [${item.classLabel} | ${periods}]`
+        `${idx + 1}. ${item.student.roll_no} — ${item.student.name} [${item.classLabel} | ${periods}${notes}]`
       );
     });
   }

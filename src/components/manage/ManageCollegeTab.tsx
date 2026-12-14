@@ -22,7 +22,10 @@ import {
   seedStarterMasterData,
 } from "@/lib/db";
 import { fetchSharedDepartments, type SharedDepartment } from "@/lib/admin";
-import { buildDepartmentOptions } from "@/lib/departments";
+import {
+  buildDepartmentOptions,
+  cacheSharedDepartmentNames,
+} from "@/lib/departments";
 import {
   DEFAULT_INSTITUTION_SETTINGS,
   updateInstitutionSettings,
@@ -90,7 +93,12 @@ export function ManageCollegeTab({
 
   useEffect(() => {
     if (authState.user) {
-      void fetchSharedDepartments().then(setSharedDepartments);
+      void fetchSharedDepartments().then((list) => {
+        setSharedDepartments(list);
+        if (list.length > 0) {
+          cacheSharedDepartmentNames(list.map((d) => d.name));
+        }
+      });
     } else {
       setSharedDepartments([]);
     }
@@ -462,7 +470,7 @@ export function ManageCollegeTab({
           Local JSON Backup & Restore
         </div>
         <p className="text-[12.5px] text-[#64748B]">
-          Export all semesters, classes, subjects, students, and attendance records as a portable JSON file, or restore a previous backup offline.
+          Export all semesters, classes, subjects, enrollments, timetable slots, students, and attendance records as a portable JSON file, or restore a previous backup (v1 or v2) offline.
         </p>
         <div className="flex flex-wrap gap-2 pt-1">
           <button

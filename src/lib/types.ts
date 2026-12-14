@@ -3,6 +3,20 @@ export type AttendanceStatus = "P" | "A" | "L";
 export type FacultyRole = "faculty" | "hod" | "admin";
 export type AccountStatus = "pending" | "approved" | "deactivated";
 
+export type SubjectPaperType =
+  | "core"
+  | "minor"
+  | "elective"
+  | "aec"
+  | "sec"
+  | "vac"
+  | "mdc";
+
+export type EnrollmentMode = "class" | "custom";
+export type ClassStream = "general" | "honours";
+export type DayOfWeek = 1 | 2 | 3 | 4 | 5 | 6;
+export type MonthlyPaperScope = "all" | "core" | "custom";
+
 export interface SemesterRecord {
   id: string;
   name: string;
@@ -17,6 +31,8 @@ export interface ClassRecord {
   id: string;
   semester_id: string;
   name: string;
+  department_name?: string;
+  stream?: ClassStream;
   sort_order: number;
   is_archived: boolean;
   created_at: string;
@@ -30,9 +46,40 @@ export interface SubjectRecord {
   class_id: string;
   name: string;
   code: string;
+  department_name?: string;
+  paper_type?: SubjectPaperType;
+  enrollment_mode?: EnrollmentMode;
+  assigned_faculty_name?: string;
+  assigned_faculty_user_id?: string;
   is_elective: boolean;
   elective_student_ids: string[];
   sort_order: number;
+  is_archived: boolean;
+  created_at: string;
+  updated_at: string;
+  updated_by: string;
+}
+
+export interface SubjectEnrollmentRecord {
+  id: string; // deterministic: `enr__${subject_id}__${student_id}`
+  subject_id: string;
+  student_id: string;
+  is_archived: boolean;
+  created_at: string;
+  updated_at: string;
+  updated_by: string;
+}
+
+export interface TimetableSlotRecord {
+  id: string; // deterministic: `tt__d${day_of_week}__${period_id}__${class_id}__${subject_id}`
+  day_of_week: DayOfWeek;
+  semester_id: string;
+  class_id: string;
+  subject_id: string;
+  period_id: string;
+  faculty_name: string;
+  faculty_user_id?: string;
+  room?: string;
   is_archived: boolean;
   created_at: string;
   updated_at: string;
@@ -99,7 +146,9 @@ export type SyncableTableName =
   | "semesters"
   | "classes"
   | "subjects"
+  | "subject_enrollments"
   | "periods"
+  | "timetable_slots"
   | "students"
   | "attendance_sessions"
   | "attendance_records"
@@ -150,7 +199,9 @@ export interface RemoteSyncSnapshot {
   semesters?: SemesterRecord[];
   classes?: ClassRecord[];
   subjects?: SubjectRecord[];
+  subject_enrollments?: SubjectEnrollmentRecord[];
   periods?: PeriodRecord[];
+  timetable_slots?: TimetableSlotRecord[];
   students?: StudentRecord[];
   attendance_sessions?: AttendanceSessionRecord[];
   attendance_records?: AttendanceRecord[];
@@ -168,20 +219,43 @@ export interface AttendanceSummary {
   isShortage: boolean;
 }
 
+export interface MonthlySubjectBreakdownItem extends AttendanceSummary {
+  subjectId: string;
+  subjectName: string;
+  subjectCode: string;
+  paperType: SubjectPaperType;
+  enrollmentMode: EnrollmentMode;
+}
+
 export interface MonthlyStudentSummary extends AttendanceSummary {
   student: StudentRecord;
   bySessionId: Record<string, AttendanceStatus>;
+  bySubject?: MonthlySubjectBreakdownItem[];
+  coreSummary?: AttendanceSummary;
+  customSummary?: AttendanceSummary;
 }
 
 export interface AbsenteesGroupItem {
   student: StudentRecord;
   periodLabels: string[];
   subjectLabels: string[];
+  leaveNotes?: string[];
   classLabel: string;
+  semesterLabel?: string;
   groupKey: string;
   groupTitle: string;
   sectionKey?: string;
   sectionOrder?: number;
+}
+
+export interface PeriodSessionConflict {
+  session: AttendanceSessionRecord;
+  subjectName: string;
+  subjectCode: string;
+  enrollmentMode: EnrollmentMode;
+  kind: "blocking_whole_class" | "blocking_student_overlap" | "parallel_allowed";
+  overlappingStudentIds: string[];
+  message: string;
 }
 
 export interface DailyAbsenteesGrouped {

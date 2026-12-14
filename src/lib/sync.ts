@@ -20,9 +20,11 @@ import type {
   RemoteSyncSnapshot,
   SemesterRecord,
   StudentRecord,
+  SubjectEnrollmentRecord,
   SubjectRecord,
   SyncQueueItem,
   SyncableTableName,
+  TimetableSlotRecord,
 } from "./types";
 
 const TABLE_DEPENDENCY_ORDER: Record<SyncableTableName, number> = {
@@ -30,10 +32,12 @@ const TABLE_DEPENDENCY_ORDER: Record<SyncableTableName, number> = {
   classes: 2,
   subjects: 3,
   periods: 4,
-  students: 5,
-  attendance_sessions: 6,
-  attendance_records: 7,
-  locked_months: 8,
+  timetable_slots: 5,
+  students: 6,
+  subject_enrollments: 7,
+  attendance_sessions: 8,
+  attendance_records: 9,
+  locked_months: 10,
 };
 
 const SYNC_TABLES: SyncableTableName[] = [
@@ -41,11 +45,19 @@ const SYNC_TABLES: SyncableTableName[] = [
   "classes",
   "subjects",
   "periods",
+  "timetable_slots",
   "students",
+  "subject_enrollments",
   "attendance_sessions",
   "attendance_records",
   "locked_months",
 ];
+
+// Tables introduced after v1 that may be absent until the forward migration is applied.
+const OPTIONAL_MIGRATION_TABLES = new Set<SyncableTableName>([
+  "subject_enrollments",
+  "timetable_slots",
+]);
 
 let cachedClientKey = "";
 let cachedClient: SupabaseClient | null = null;
@@ -616,7 +628,7 @@ function sanitizeSyncPayload(payload: Record<string, unknown>): Record<string, u
   return copy;
 }
 
-function isMissingTombstoneTableError(err: { code?: string; message?: string }): boolean {
+function isMissingRemoteTableError(err: { code?: string; message?: string }): boolean {
   const code = (err.code ?? "").toUpperCase();
   const msg = (err.message ?? "").toLowerCase();
   return (
@@ -626,6 +638,8 @@ function isMissingTombstoneTableError(err: { code?: string; message?: string }):
     msg.includes("could not find the table")
   );
 }
+
+const isMissingTombstoneTableError = isMissingRemoteTableError;
 
 function parseReturnedTombstone(
   rpcData: unknown,
@@ -937,6 +951,12 @@ export async function pullFromSupabase(
 
           const { data, error } = await query;
           if (error) {
+            if (
+              OPTIONAL_MIGRATION_TABLES.has(tableName) &&
+              isMissingRemoteTableError(error)
+            ) {
+              return { tableName, rows: [] as Record<string, unknown>[], maxTs: null };
+            }
             throw new Error(`Failed pulling ${tableName}: ${error.message}`);
           }
           if (!data || data.length === 0) break;
@@ -1028,8 +1048,12 @@ export async function pullFromSupabase(
       snapshot.classes = rows as unknown as ClassRecord[];
     else if (tableName === "subjects")
       snapshot.subjects = rows as unknown as SubjectRecord[];
+    else if (tableName === "subject_enrollments")
+      snapshot.subject_enrollments = rows as unknown as SubjectEnrollmentRecord[];
     else if (tableName === "periods")
       snapshot.periods = rows as unknown as PeriodRecord[];
+    else if (tableName === "timetable_slots")
+      snapshot.timetable_slots = rows as unknown as TimetableSlotRecord[];
     else if (tableName === "students")
       snapshot.students = rows as unknown as StudentRecord[];
     else if (tableName === "attendance_sessions")

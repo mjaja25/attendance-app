@@ -2,9 +2,10 @@
 
 import { useMemo, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
-import { Check, ChevronDown, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, X } from "lucide-react";
 import {
   buildDailyAbsenteesReport,
+  detectDayScheduleConflicts,
   formatWhatsAppAbsenteesText,
   getMonogramInitial,
 } from "@/lib/attendance-math";
@@ -20,6 +21,7 @@ import type {
   PeriodRecord,
   SemesterRecord,
   StudentRecord,
+  SubjectEnrollmentRecord,
   SubjectRecord,
 } from "@/lib/types";
 import { AppShell } from "./AppShell";
@@ -31,6 +33,7 @@ import { useAppBootstrap } from "./useAppBootstrap";
 const EMPTY_SEMESTERS: SemesterRecord[] = [];
 const EMPTY_CLASSES: ClassRecord[] = [];
 const EMPTY_SUBJECTS: SubjectRecord[] = [];
+const EMPTY_ENROLLMENTS: SubjectEnrollmentRecord[] = [];
 const EMPTY_PERIODS: PeriodRecord[] = [];
 const EMPTY_STUDENTS: StudentRecord[] = [];
 const EMPTY_SESSIONS: AttendanceSessionRecord[] = [];
@@ -77,18 +80,21 @@ export function AbsenteesView() {
 
   const masterData = useLiveQuery(
     async () => {
-      const [rawSems, rawClasses, rawSubjects, rawPeriods] = await Promise.all([
-        db.semesters.toArray(),
-        db.classes.toArray(),
-        db.subjects.toArray(),
-        db.periods.toArray(),
-      ]);
+      const [rawSems, rawClasses, rawSubjects, rawEnrollments, rawPeriods] =
+        await Promise.all([
+          db.semesters.toArray(),
+          db.classes.toArray(),
+          db.subjects.toArray(),
+          db.subject_enrollments.toArray(),
+          db.periods.toArray(),
+        ]);
       const snapshot = {
         semesters: rawSems
           .filter((r) => !r.is_archived)
           .sort((a, b) => a.sort_order - b.sort_order),
         allClasses: rawClasses.sort((a, b) => a.sort_order - b.sort_order),
         subjects: rawSubjects,
+        subjectEnrollments: rawEnrollments,
         periods: rawPeriods
           .filter((r) => !r.is_archived)
           .sort((a, b) => a.sort_order - b.sort_order),
@@ -103,6 +109,7 @@ export function AbsenteesView() {
   const semesters = masterData?.semesters ?? EMPTY_SEMESTERS;
   const allClasses = masterData?.allClasses ?? EMPTY_CLASSES;
   const subjects = masterData?.subjects ?? EMPTY_SUBJECTS;
+  const subjectEnrollments = masterData?.subjectEnrollments ?? EMPTY_ENROLLMENTS;
   const periods = masterData?.periods ?? EMPTY_PERIODS;
 
   const activeSemesterIds = useMemo(
@@ -170,9 +177,12 @@ export function AbsenteesView() {
     viewCache.absenteesDay ?? undefined
   );
 
-  const sessionsOnDate = dayData?.sessionsOnDate ?? EMPTY_SESSIONS;
-  const recordsOnDate = dayData?.recordsOnDate ?? EMPTY_RECORDS;
-  const students = dayData?.studentsOnDate ?? EMPTY_STUDENTS;
+  const sessionsOnDate =
+    dayData?.date === selectedDate ? dayData.sessionsOnDate : EMPTY_SESSIONS;
+  const recordsOnDate =
+    dayData?.date === selectedDate ? dayData.recordsOnDate : EMPTY_RECORDS;
+  const students =
+    dayData?.date === selectedDate ? dayData.studentsOnDate : EMPTY_STUDENTS;
 
   const filteredClassesForSem = useMemo(() => {
     if (selectedSemId === "ALL") return activeClasses;
@@ -187,6 +197,12 @@ export function AbsenteesView() {
     return "ALL";
   }, [filteredClassesForSem, selectedClassId]);
 
+  const semNameById = useMemo(
+    () => new Map(semesters.map((s) => [s.id, s.name])),
+    [semesters]
+  );
+
+  // Independent combined filtering: Sem + Class + Period apply regardless of Class-wise vs Period-wise grouping
   const filteredSessions = useMemo(() => {
     return sessionsOnDate.filter((s) => {
       if (selectedSemId === "ALL") {
@@ -197,14 +213,11 @@ export function AbsenteesView() {
         return false;
       }
 
-      if (groupMode === "class") {
-        if (activeClassId !== "ALL" && s.class_id !== activeClassId) {
-          return false;
-        }
-      } else {
-        if (selectedPeriodId !== "ALL" && s.period_id !== selectedPeriodId) {
-          return false;
-        }
+      if (activeClassId !== "ALL" && s.class_id !== activeClassId) {
+        return false;
+      }
+      if (selectedPeriodId !== "ALL" && s.period_id !== selectedPeriodId) {
+        return false;
       }
       return true;
     });
@@ -213,10 +226,20 @@ export function AbsenteesView() {
     selectedSemId,
     semesters.length,
     activeSemesterIds,
-    groupMode,
     activeClassId,
     selectedPeriodId,
   ]);
+
+  const scheduleConflicts = useMemo(
+    () =>
+      detectDayScheduleConflicts({
+        sessions: filteredSessions,
+        subjects,
+        records: recordsOnDate,
+        enrollments: subjectEnrollments,
+      }),
+    [filteredSessions, subjects, recordsOnDate, subjectEnrollments]
+  );
 
   const report = useMemo(
     () =>
@@ -228,6 +251,8 @@ export function AbsenteesView() {
         classes: allClasses,
         subjects,
         periods,
+        semesters,
+        includeSemesterInClassLabel: selectedSemId === "ALL",
       }),
     [
       groupMode,
@@ -237,6 +262,8 @@ export function AbsenteesView() {
       allClasses,
       subjects,
       periods,
+      semesters,
+      selectedSemId,
     ]
   );
 
@@ -254,26 +281,24 @@ export function AbsenteesView() {
       selectedSemId === "ALL"
         ? "All Semesters"
         : semesters.find((s) => s.id === selectedSemId)?.name ?? "Semester";
-    if (groupMode === "class") {
-      const clsName =
-        activeClassId === "ALL"
-          ? "All Classes"
-          : activeClasses.find((c) => c.id === activeClassId)?.name ?? "Class";
-      return `${semName} • ${clsName} (Class-wise)`;
-    }
+    const clsName =
+      activeClassId === "ALL"
+        ? "All Classes"
+        : activeClasses.find((c) => c.id === activeClassId)?.name ?? "Class";
     const perName =
       selectedPeriodId === "ALL"
         ? "All Periods"
         : periods.find((p) => p.id === selectedPeriodId)?.name ?? "Period";
-    return `${semName} • ${perName} (Period-wise)`;
+    const groupingLabel = groupMode === "class" ? "Class-wise" : "Period-wise";
+    return `${semName} • ${clsName} • ${perName} (${groupingLabel})`;
   }, [
     selectedSemId,
     semesters,
-    groupMode,
     activeClassId,
     activeClasses,
     selectedPeriodId,
     periods,
+    groupMode,
   ]);
 
   const handleCopyWhatsApp = async () => {
@@ -354,7 +379,9 @@ export function AbsenteesView() {
                   ? item.subjectLabels.length > 0
                     ? `${item.student.roll_no} • ${item.subjectLabels.join(", ")}`
                     : item.student.roll_no
-                  : `${item.student.roll_no} • ${item.classLabel}`;
+                  : item.subjectLabels.length > 0
+                    ? `${item.student.roll_no} • ${item.subjectLabels.join(", ")}`
+                    : `${item.student.roll_no} • ${item.classLabel}`;
 
             return (
               <div
@@ -378,6 +405,20 @@ export function AbsenteesView() {
                     <div className="text-[12px] text-[#64748B] font-sans tabular-nums mt-0.5 truncate">
                       {subtitle}
                     </div>
+                    {kind === "L" &&
+                      item.leaveNotes &&
+                      item.leaveNotes.length > 0 && (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {item.leaveNotes.map((note) => (
+                            <span
+                              key={note}
+                              className="inline-flex items-center px-1.5 py-0.5 rounded-[4px] bg-[#FEF5E7] border border-[#F5D0A9] text-[10.5px] font-semibold text-[#B45309]"
+                            >
+                              {note}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                   </div>
                 </div>
 
@@ -426,9 +467,9 @@ export function AbsenteesView() {
         </button>
       }
     >
-      {/* Borderless Inline Filter Strip: Date | Sem | Class (or Period) */}
-      <InlineFilterStrip>
-        <div className="inline-filter-slot flex-[1.0]">
+      {/* Borderless Combined Inline Filter Strip: Date | Sem | Class | Period */}
+      <InlineFilterStrip className="monthly-filter-strip">
+        <div className="inline-filter-slot col-span-6 md:flex-[0.95]">
           <div className="flex items-center justify-between gap-1 mb-[2px]">
             <label
               htmlFor="absentees-date-input"
@@ -472,7 +513,8 @@ export function AbsenteesView() {
         <InlineSelectSlot
           label="Sem"
           value={selectedSemId}
-          minWidthClass="flex-[0.9]"
+          minWidthClass="md:flex-[0.8]"
+          slotClassName="col-span-6"
           options={[
             { value: "ALL", label: "All Sem" },
             ...semesters.map((s) => ({ value: s.id, label: s.name })),
@@ -483,42 +525,51 @@ export function AbsenteesView() {
           }}
         />
 
-        {groupMode === "class" ? (
-          <InlineSelectSlot
-            label="Class"
-            value={activeClassId}
-            minWidthClass="flex-[1.2]"
-            options={[
-              { value: "ALL", label: "All Classes" },
-              ...filteredClassesForSem.map((c) => ({
+        <InlineSelectSlot
+          label="Class"
+          value={activeClassId}
+          minWidthClass="md:flex-[1.3]"
+          slotClassName="monthly-row2-first col-span-7"
+          options={[
+            { value: "ALL", label: "All Classes" },
+            ...filteredClassesForSem.map((c) => {
+              const semLabel =
+                selectedSemId === "ALL" ? semNameById.get(c.semester_id) : "";
+              return {
                 value: c.id,
-                label: c.name,
-              })),
-            ]}
-            onChange={(val) => setSelectedClassId(val)}
-          />
-        ) : (
-          <InlineSelectSlot
-            label="Period"
-            value={selectedPeriodId}
-            minWidthClass="flex-[1.2]"
-            options={[
-              { value: "ALL", label: "All Periods" },
-              ...periods.map((p) => ({
-                value: p.id,
-                label: p.time_label ? `${p.name} (${p.time_label})` : p.name,
-              })),
-            ]}
-            onChange={(val) => setSelectedPeriodId(val)}
-          />
-        )}
+                label: semLabel ? `${semLabel} • ${c.name}` : c.name,
+              };
+            }),
+          ]}
+          onChange={(val) => setSelectedClassId(val)}
+        />
+
+        <InlineSelectSlot
+          label="Period"
+          value={selectedPeriodId}
+          minWidthClass="md:flex-[0.95]"
+          slotClassName="monthly-row2-second col-span-5"
+          options={[
+            { value: "ALL", label: "All Periods" },
+            ...periods.map((p) => ({
+              value: p.id,
+              label: p.time_label ? `${p.name} (${p.time_label})` : p.name,
+            })),
+          ]}
+          displayValue={
+            selectedPeriodId === "ALL"
+              ? "All Periods"
+              : periods.find((p) => p.id === selectedPeriodId)?.name ?? "Period"
+          }
+          onChange={(val) => setSelectedPeriodId(val)}
+        />
       </InlineFilterStrip>
 
-      {/* Sub-bar: Session count + Inline Segmented Control (Class-wise | Period-wise) */}
+      {/* Sub-bar: Session count + Display Grouping Toggle (Class-wise | Period-wise) */}
       <div className="px-4 py-2 bg-white hairline-b flex items-center justify-between gap-2 text-[12px] text-[#64748B]">
         <span className="tabular-mono">
           {filteredSessions.length}{" "}
-          {filteredSessions.length === 1 ? "session" : "sessions"}
+          {filteredSessions.length === 1 ? "session" : "sessions"} saved
         </span>
 
         <div
@@ -551,6 +602,37 @@ export function AbsenteesView() {
         </div>
       </div>
 
+      {/* Multi-device sync period conflict alert */}
+      {scheduleConflicts.length > 0 && (
+        <div
+          role="alert"
+          className="px-4 py-2 bg-[#FEF5E7] text-[#B45309] hairline-b space-y-1 text-[12px]"
+        >
+          {scheduleConflicts.map((c) => {
+            const cls = allClasses.find((x) => x.id === c.classId);
+            const semName =
+              selectedSemId === "ALL" && cls
+                ? semNameById.get(cls.semester_id)
+                : "";
+            const clsLabel = cls
+              ? semName
+                ? `${semName} • ${cls.name}`
+                : cls.name
+              : "Class";
+            const per = periods.find((x) => x.id === c.periodId);
+            return (
+              <div key={c.key} className="flex items-start gap-1.5 font-medium">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>
+                  Schedule conflict ({clsLabel} • {per?.name ?? "Period"}):{" "}
+                  {c.reason}. Archive the extra session in Roll Call.
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {exportError && (
         <div
           role="alert"
@@ -574,15 +656,15 @@ export function AbsenteesView() {
           <div className="px-4 py-10 text-center text-[13px] text-[#64748B]">
             Loading daily absentees...
           </div>
-        ) : !masterData || !dayData ? (
+        ) : !masterData || !dayData || dayData.date !== selectedDate ? (
           <div className="min-h-[160px]" aria-hidden="true" />
         ) : filteredSessions.length === 0 ? (
           <div className="px-4 py-12 text-center">
             <p className="text-[14px] font-semibold text-[#1A2233]">
-              No attendance registers saved for {formatLongDate(selectedDate)}.
+              No attendance registers saved for this selection.
             </p>
             <p className="text-[12.5px] text-[#64748B] mt-1">
-              Choose another date or record attendance on the Roll Call tab.
+              {formatLongDate(selectedDate)} has no submitted register matching this filter. Record attendance in Roll Call or widen Class / Period above.
             </p>
           </div>
         ) : (
@@ -594,7 +676,14 @@ export function AbsenteesView() {
                   id="absent-section-heading"
                   className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#C93636]"
                 >
-                  ABSENT (A) — {report.absentItems.length}
+                  {(() => {
+                    const uniqueAbsent = new Set(
+                      report.absentItems.map((i) => i.student.id)
+                    ).size;
+                    return report.absentItems.length > uniqueAbsent
+                      ? `ABSENT (A) — ${uniqueAbsent} ${uniqueAbsent === 1 ? "STUDENT" : "STUDENTS"} (${report.absentItems.length} ENTRIES)`
+                      : `ABSENT (A) — ${uniqueAbsent}`;
+                  })()}
                 </h2>
               </div>
 
@@ -620,7 +709,14 @@ export function AbsenteesView() {
                   id="leave-section-heading"
                   className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#B45309]"
                 >
-                  ON LEAVE (L, COUNTED PRESENT) — {report.leaveItems.length}
+                  {(() => {
+                    const uniqueLeave = new Set(
+                      report.leaveItems.map((i) => i.student.id)
+                    ).size;
+                    return report.leaveItems.length > uniqueLeave
+                      ? `ON LEAVE (L, COUNTED PRESENT) — ${uniqueLeave} (${report.leaveItems.length} ENTRIES)`
+                      : `ON LEAVE (L, COUNTED PRESENT) — ${uniqueLeave}`;
+                  })()}
                 </h2>
               </div>
 
