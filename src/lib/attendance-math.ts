@@ -467,14 +467,16 @@ export function formatWhatsAppAbsenteesText(params: {
       ? `${uniqueLeaveCount} ${uniqueLeaveCount === 1 ? "Student" : "Students"}, ${leaveList.length} Entries`
       : String(uniqueLeaveCount);
 
-  const lines: string[] = [
-    `*${collegeName}*`,
-    `${departmentName}`,
+  const lines: string[] = [`*${collegeName}*`];
+  if (departmentName.trim()) {
+    lines.push(departmentName.trim());
+  }
+  lines.push(
     `*Daily Attendance Notice — ${date}*`,
     `Scope: ${scopeLabel}`,
     "",
-    `*ABSENT (A) — ${absentCountLabel}*`,
-  ];
+    `*ABSENT (A) — ${absentCountLabel}*`
+  );
 
   if (absentList.length === 0) {
     lines.push("None (0 absent)");

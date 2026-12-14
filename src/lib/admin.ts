@@ -23,6 +23,15 @@ export interface ApprovedFacultyEmail {
   created_at: string;
 }
 
+export interface SharedDepartment {
+  id: string;
+  name: string;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+  created_by: string;
+}
+
 export type AdminPortalLoadResult =
   | { status: "unconfigured" }
   | { status: "unauthenticated" }
@@ -41,6 +50,7 @@ export type AdminPortalLoadResult =
       currentUser: CloudAuthUser;
       profiles: AdminFacultyProfile[];
       allowlist: ApprovedFacultyEmail[];
+      departments: SharedDepartment[];
     };
 
 export function normalizeApprovedEmail(raw: string): string {
@@ -125,7 +135,7 @@ export async function fetchAdminPortalData(
     };
   }
 
-  const [profilesRes, allowlistRes] = await Promise.all([
+  const [profilesRes, allowlistRes, departmentsRes] = await Promise.all([
     client
       .from("faculty_profiles")
       .select("id, email, display_name, department_name, role, is_active, created_at, updated_at")
@@ -135,6 +145,11 @@ export async function fetchAdminPortalData(
       .from("approved_faculty_emails")
       .select("email, department_name, role, notes, added_by, created_at")
       .order("created_at", { ascending: false }),
+    client
+      .from("departments")
+      .select("id, name, sort_order, created_at, updated_at, created_by")
+      .order("sort_order", { ascending: true })
+      .order("name", { ascending: true }),
   ]);
 
   if (profilesRes.error) {
@@ -143,6 +158,11 @@ export async function fetchAdminPortalData(
   if (allowlistRes.error) {
     throw new Error(
       `Could not load pre-approved email list: ${allowlistRes.error.message}. Re-run supabase/schema.sql if you haven't yet.`
+    );
+  }
+  if (departmentsRes.error) {
+    throw new Error(
+      `Could not load shared departments: ${departmentsRes.error.message}. Re-run supabase/schema.sql if you haven't yet.`
     );
   }
 
@@ -156,6 +176,7 @@ export async function fetchAdminPortalData(
     },
     profiles: (profilesRes.data ?? []) as AdminFacultyProfile[],
     allowlist: (allowlistRes.data ?? []) as ApprovedFacultyEmail[],
+    departments: (departmentsRes.data ?? []) as SharedDepartment[],
   };
 }
 
@@ -256,6 +277,105 @@ export async function removeApprovedFacultyEmail(
     .delete()
     .eq("email", normalized);
 
+  if (error) {
+    throw new Error(error.message);
+  }
+}
+
+export async function fetchSharedDepartments(
+  clientOverride?: SupabaseClient
+): Promise<SharedDepartment[]> {
+  const client = clientOverride ?? getSupabaseClient();
+  if (!client) return [];
+
+  const { data: sessionData } = await client.auth.getSession();
+  if (!sessionData.session?.user) return [];
+
+  const { data, error } = await client
+    .from("departments")
+    .select("id, name, sort_order, created_at, updated_at, created_by")
+    .order("sort_order", { ascending: true })
+    .order("name", { ascending: true });
+
+  if (error) {
+    return [];
+  }
+  return (data ?? []) as SharedDepartment[];
+}
+
+function makeDepartmentId(name: string): string {
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+  return `dept-${slug || "item"}-${Date.now().toString(36).slice(-4)}`;
+}
+
+export async function addSharedDepartment(
+  params: {
+    name: string;
+    created_by: string;
+    existing: readonly SharedDepartment[];
+  },
+  clientOverride?: SupabaseClient
+): Promise<SharedDepartment> {
+  const client = clientOverride ?? getSupabaseClient();
+  if (!client) {
+    throw new Error("Supabase is not configured.");
+  }
+
+  const trimmed = params.name.trim();
+  if (!trimmed) {
+    throw new Error("Enter a department name.");
+  }
+  const duplicate = params.existing.some(
+    (d) => d.name.trim().toLowerCase() === trimmed.toLowerCase()
+  );
+  if (duplicate) {
+    throw new Error(`"${trimmed}" is already in the shared departments list.`);
+  }
+
+  const maxSort = params.existing.reduce(
+    (max, d) => (d.sort_order > max ? d.sort_order : max),
+    0
+  );
+  const nowIso = new Date().toISOString();
+  const payload = {
+    id: makeDepartmentId(trimmed),
+    name: trimmed,
+    sort_order: maxSort + 1,
+    created_at: nowIso,
+    updated_at: nowIso,
+    created_by: params.created_by.trim() || "Admin",
+  };
+
+  const { data, error } = await client
+    .from("departments")
+    .insert(payload)
+    .select("id, name, sort_order, created_at, updated_at, created_by")
+    .single();
+
+  if (error) {
+    if (error.message.toLowerCase().includes("duplicate")) {
+      throw new Error(`"${trimmed}" is already in the shared departments list.`);
+    }
+    throw new Error(error.message);
+  }
+  return data as SharedDepartment;
+}
+
+export async function removeSharedDepartment(
+  id: string,
+  clientOverride?: SupabaseClient
+): Promise<void> {
+  const client = clientOverride ?? getSupabaseClient();
+  if (!client) {
+    throw new Error("Supabase is not configured.");
+  }
+
+  const { error } = await client.from("departments").delete().eq("id", id);
   if (error) {
     throw new Error(error.message);
   }

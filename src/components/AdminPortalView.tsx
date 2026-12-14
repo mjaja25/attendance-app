@@ -15,27 +15,39 @@ import {
 } from "lucide-react";
 import {
   addApprovedFacultyEmail,
+  addSharedDepartment,
   canMutateAdminStatus,
   fetchAdminPortalData,
   normalizeApprovedEmail,
   removeApprovedFacultyEmail,
+  removeSharedDepartment,
   updateFacultyAccount,
   type AdminFacultyProfile,
   type AdminPortalLoadResult,
   type FacultyRole,
 } from "@/lib/admin";
-import { COLLEGE_DEPARTMENT_PRESETS } from "@/lib/settings";
 import { signInFaculty, signOutFaculty } from "@/lib/sync";
 import { AppShell } from "./AppShell";
 import { useAppBootstrap } from "./useAppBootstrap";
 
-type AdminTab = "requests" | "faculty" | "allowlist";
+type AdminTab = "requests" | "faculty" | "allowlist" | "departments";
 
 const ROLE_OPTIONS: Array<{ value: FacultyRole; label: string }> = [
   { value: "faculty", label: "Faculty" },
   { value: "hod", label: "HOD" },
   { value: "admin", label: "Admin" },
 ];
+
+function buildDepartmentOptions(
+  sharedNames: readonly string[],
+  currentValue: string
+): string[] {
+  const trimmed = currentValue.trim();
+  if (trimmed && !sharedNames.includes(trimmed)) {
+    return [trimmed, ...sharedNames];
+  }
+  return [...sharedNames];
+}
 
 export function AdminPortalView() {
   const { swUpdateReady, applySwUpdate, refreshAuthState } = useAppBootstrap();
@@ -65,10 +77,14 @@ export function AdminPortalView() {
 
   // Allowlist form
   const [allowEmail, setAllowEmail] = useState("");
-  const [allowDept, setAllowDept] = useState<string>(COLLEGE_DEPARTMENT_PRESETS[0]);
+  const [allowDept, setAllowDept] = useState("");
   const [allowRole, setAllowRole] = useState<FacultyRole>("faculty");
   const [allowNote, setAllowNote] = useState("");
   const [allowBusy, setAllowBusy] = useState(false);
+
+  // Shared Departments form
+  const [newDeptName, setNewDeptName] = useState("");
+  const [deptBusy, setDeptBusy] = useState(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -112,6 +128,14 @@ export function AdminPortalView() {
   const allowlist = useMemo(
     () => (portalState?.status === "ok" ? portalState.allowlist : []),
     [portalState]
+  );
+  const departments = useMemo(
+    () => (portalState?.status === "ok" ? portalState.departments : []),
+    [portalState]
+  );
+  const departmentNames = useMemo(
+    () => departments.map((d) => d.name),
+    [departments]
   );
 
   const pendingProfiles = useMemo(
@@ -264,10 +288,57 @@ export function AdminPortalView() {
     }
   };
 
+  const handleAddDepartment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (portalState?.status !== "ok") return;
+    setDeptBusy(true);
+    setFeedback(null);
+    try {
+      const created = await addSharedDepartment({
+        name: newDeptName,
+        created_by: portalState.currentUser.displayName,
+        existing: departments,
+      });
+      setNewDeptName("");
+      setFeedback({
+        text: `Added "${created.name}" to shared departments.`,
+      });
+      await loadData();
+    } catch (err) {
+      setFeedback({
+        text: err instanceof Error ? err.message : "Could not add department.",
+        isError: true,
+      });
+    } finally {
+      setDeptBusy(false);
+    }
+  };
+
+  const handleRemoveDepartment = async (id: string, name: string) => {
+    setBusyId(`dept:${id}`);
+    setFeedback(null);
+    try {
+      await removeSharedDepartment(id);
+      if (allowDept === name) {
+        setAllowDept("");
+      }
+      setFeedback({ text: `Removed "${name}" from shared departments.` });
+      await loadData();
+    } catch (err) {
+      setFeedback({
+        text: err instanceof Error ? err.message : "Could not remove department.",
+        isError: true,
+      });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const subTabs: Array<{ id: AdminTab; label: string }> = [
     { id: "requests", label: `Requests (${pendingProfiles.length})` },
     { id: "faculty", label: `Faculty (${activeProfiles.length})` },
     { id: "allowlist", label: `Allowlist (${allowlist.length})` },
+    { id: "departments", label: `Depts (${departments.length})` },
   ];
 
   const isAuthorizedAdmin = portalState?.status === "ok";
@@ -511,11 +582,10 @@ export function AdminPortalView() {
                   const selectedRole = draftRoleById[profile.id] ?? profile.role;
                   const selectedDept =
                     draftDeptById[profile.id] ?? profile.department_name;
-                  const deptOptions = (
-                    COLLEGE_DEPARTMENT_PRESETS as readonly string[]
-                  ).includes(selectedDept)
-                    ? [...COLLEGE_DEPARTMENT_PRESETS]
-                    : [selectedDept, ...COLLEGE_DEPARTMENT_PRESETS].filter(Boolean);
+                  const deptOptions = buildDepartmentOptions(
+                    departmentNames,
+                    selectedDept
+                  );
                   const isBusyRow = busyId === profile.id;
 
                   return (
@@ -549,6 +619,7 @@ export function AdminPortalView() {
                           }
                           className="flex-1 min-w-[160px] h-9 px-2 text-[16px] md:text-[12.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233]"
                         >
+                          <option value="">No department</option>
                           {deptOptions.map((dept) => (
                             <option key={dept} value={dept}>
                               {dept}
@@ -603,13 +674,10 @@ export function AdminPortalView() {
                 );
                 const canChangeRoleTo = (nextRole: FacultyRole) =>
                   canMutateAdminStatus(profiles, profile.id, nextRole, true);
-                const deptOptions = (
-                  COLLEGE_DEPARTMENT_PRESETS as readonly string[]
-                ).includes(profile.department_name)
-                  ? [...COLLEGE_DEPARTMENT_PRESETS]
-                  : [profile.department_name, ...COLLEGE_DEPARTMENT_PRESETS].filter(
-                      Boolean
-                    );
+                const deptOptions = buildDepartmentOptions(
+                  departmentNames,
+                  profile.department_name
+                );
                 const isBusyRow = busyId === profile.id;
 
                 return (
@@ -650,6 +718,7 @@ export function AdminPortalView() {
                         }
                         className="flex-1 min-w-[160px] h-9 px-2 text-[16px] md:text-[12.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233]"
                       >
+                        <option value="">No department</option>
                         {deptOptions.map((dept) => (
                           <option key={dept} value={dept}>
                             {dept}
@@ -700,7 +769,7 @@ export function AdminPortalView() {
                 );
               })}
             </div>
-          ) : (
+          ) : activeTab === "allowlist" ? (
             <div className="flex-1 flex flex-col">
               <form
                 onSubmit={handleAddAllowlist}
@@ -730,13 +799,27 @@ export function AdminPortalView() {
                     onChange={(e) => setAllowDept(e.target.value)}
                     className="w-full h-10 px-2.5 text-[16px] md:text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233]"
                   >
-                    {COLLEGE_DEPARTMENT_PRESETS.map((dept) => (
+                    <option value="">No department (optional)</option>
+                    {departmentNames.map((dept) => (
                       <option key={dept} value={dept}>
                         {dept}
                       </option>
                     ))}
                   </select>
                 </div>
+
+                {departments.length === 0 && (
+                  <p className="text-[11.5px] text-[#64748B]">
+                    No shared departments yet.{" "}
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("departments")}
+                      className="font-semibold text-[#103778] hover:underline cursor-pointer"
+                    >
+                      Add departments in Depts →
+                    </button>
+                  </p>
+                )}
 
                 <div className="flex flex-wrap gap-2">
                   <select
@@ -825,6 +908,79 @@ export function AdminPortalView() {
                           disabled={isBusyRow}
                           onClick={() => void handleRemoveAllowlist(item.email)}
                           aria-label={`Remove ${item.email} from allowlist`}
+                          className="w-9 h-9 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#C93636] cursor-pointer disabled:opacity-40 shrink-0"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="flex-1 flex flex-col">
+              <form
+                onSubmit={handleAddDepartment}
+                className="p-4 hairline-b space-y-2.5 bg-white"
+              >
+                <div className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#103778]">
+                  Shared College Departments
+                </div>
+                <p className="text-[12px] text-[#64748B] leading-[1.45]">
+                  This list starts empty and is shared globally across all active faculty dropdowns. Removing a department removes it from dropdowns without altering existing faculty records.
+                </p>
+
+                <div className="flex gap-2">
+                  <input
+                    id="shared-department-input"
+                    type="text"
+                    required
+                    value={newDeptName}
+                    onChange={(e) => setNewDeptName(e.target.value)}
+                    placeholder="e.g. Department of English"
+                    className="flex-1 min-w-0 h-10 px-3 text-[16px] md:text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={deptBusy}
+                    className="h-10 px-3.5 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 shrink-0"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Add</span>
+                  </button>
+                </div>
+              </form>
+
+              {departments.length === 0 ? (
+                <div className="px-4 py-10 text-center text-[12.5px] text-[#64748B]">
+                  No departments added yet. Add a department above to share it across the college.
+                </div>
+              ) : (
+                <div>
+                  {departments.map((dept) => {
+                    const isBusyRow = busyId === `dept:${dept.id}`;
+                    return (
+                      <div
+                        key={dept.id}
+                        className="register-row px-4 py-3 hairline-b flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[13.5px] font-semibold text-[#1A2233] truncate">
+                            {dept.name}
+                          </div>
+                          <div className="text-[12px] text-[#64748B] mt-0.5 truncate">
+                            Added by {dept.created_by}
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={isBusyRow}
+                          onClick={() =>
+                            void handleRemoveDepartment(dept.id, dept.name)
+                          }
+                          aria-label={`Remove ${dept.name} from shared departments`}
                           className="w-9 h-9 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#C93636] cursor-pointer disabled:opacity-40 shrink-0"
                         >
                           <Trash2 className="w-4 h-4" />

@@ -14,7 +14,6 @@ import {
   refreshLiveCloudProfile,
   signInFaculty,
   signOutFaculty,
-  signUpFaculty,
   syncBidirectional,
   type CloudAuthState,
 } from "@/lib/sync";
@@ -48,10 +47,8 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
     configured: false,
     user: null,
   });
-  const [authMode, setAuthMode] = useState<"signin" | "signup">("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [displayName, setDisplayName] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authInfo, setAuthInfo] = useState<string | null>(null);
@@ -79,6 +76,14 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
     onClose();
   };
 
+  const handleRemoveProfile = (name: string) => {
+    const nextProfiles = settings.faculty_profiles.filter((p) => p !== name);
+    updateInstitutionSettings({
+      faculty_profiles: nextProfiles,
+      faculty_name: settings.faculty_name === name ? "" : settings.faculty_name,
+    });
+  };
+
   const handleAddCustom = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = customFaculty.trim();
@@ -88,39 +93,18 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
     onClose();
   };
 
-  const handleCloudAuthSubmit = async (e: React.FormEvent) => {
+  const handleCloudSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
     setAuthInfo(null);
     setAuthBusy(true);
     try {
-      if (authMode === "signin") {
-        await signInFaculty(email, password);
-        setPassword("");
-        const next = await getCloudAuthState();
-        setAuthState(next);
-        onAuthChanged?.();
-        onClose();
-      } else {
-        const res = await signUpFaculty(email, password, displayName);
-        setPassword("");
-        if (res.needsEmailConfirmation) {
-          setAuthInfo(
-            "Verification email sent. Pre-approved emails activate right after confirming; others appear in the Admin Portal for approval."
-          );
-          setAuthMode("signin");
-        } else if (res.pendingApproval) {
-          setAuthInfo(
-            "Account request submitted. Waiting for approval by the college administrator before you can sync."
-          );
-          setAuthMode("signin");
-        } else {
-          const next = await getCloudAuthState();
-          setAuthState(next);
-          onAuthChanged?.();
-          onClose();
-        }
-      }
+      await signInFaculty(email, password);
+      setPassword("");
+      const next = await getCloudAuthState();
+      setAuthState(next);
+      onAuthChanged?.();
+      onClose();
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : "Authentication failed.");
     } finally {
@@ -184,7 +168,9 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
                   : "Active Faculty Profile"}
               </h2>
               <p className="text-[12px] text-[#64748B] mt-0.5 truncate">
-                {settings.college_name} • {settings.department_name}
+                {settings.department_name
+                  ? `${settings.college_name} • ${settings.department_name}`
+                  : settings.college_name}
               </p>
             </div>
           </div>
@@ -252,37 +238,10 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
                 )}
               </div>
             ) : (
-              <form onSubmit={handleCloudAuthSubmit} className="space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#103778]">
-                    {authMode === "signin"
-                      ? "Faculty Cloud Sign In"
-                      : "Register Faculty Account"}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAuthMode((m) => (m === "signin" ? "signup" : "signin"));
-                      setAuthError(null);
-                    }}
-                    className="text-[11.5px] font-semibold text-[#103778] hover:underline cursor-pointer"
-                  >
-                    {authMode === "signin" ? "Create Account" : "Back to Sign In"}
-                  </button>
+              <form onSubmit={handleCloudSignIn} className="space-y-2.5">
+                <div className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#103778]">
+                  Faculty Cloud Sign In
                 </div>
-
-                {authMode === "signup" && (
-                  <input
-                    id="faculty-signup-name"
-                    name="display_name"
-                    type="text"
-                    required
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder="Full Name (e.g. Ms. A. Lotha)"
-                    className="w-full h-10 px-2.5 text-[16px] md:text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
-                  />
-                )}
 
                 <input
                   id="faculty-auth-email"
@@ -311,11 +270,7 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
                   disabled={authBusy}
                   className="w-full h-9 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold cursor-pointer disabled:opacity-60"
                 >
-                  {authBusy
-                    ? "Authenticating..."
-                    : authMode === "signin"
-                      ? "Sign In & Sync College Data"
-                      : "Create Faculty Account"}
+                  {authBusy ? "Authenticating..." : "Sign In & Sync College Data"}
                 </button>
               </form>
             )}
@@ -347,30 +302,43 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
               {settings.faculty_profiles.map((profile) => {
                 const isActive = profile === settings.faculty_name;
                 return (
-                  <button
+                  <div
                     key={profile}
-                    type="button"
-                    onClick={() => handleSelectProfile(profile)}
-                    className="w-full py-2 px-1 flex items-center justify-between text-left cursor-pointer hover:bg-[#F8FAFC] transition-colors duration-100"
+                    className="flex items-center justify-between gap-1 hover:bg-[#F8FAFC] transition-colors duration-100"
                   >
-                    <span className="flex items-center gap-2.5">
-                      <UserCheck
-                        className={`w-4 h-4 ${
-                          isActive ? "text-[#103778]" : "text-[#94A3B8]"
-                        }`}
-                      />
-                      <span
-                        className={`text-[13.5px] ${
-                          isActive
-                            ? "font-bold text-[#103778]"
-                            : "font-medium text-[#1A2233]"
-                        }`}
-                      >
-                        {profile}
+                    <button
+                      type="button"
+                      onClick={() => handleSelectProfile(profile)}
+                      className="flex-1 min-w-0 py-2 px-1 flex items-center justify-between text-left cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <UserCheck
+                          className={`w-4 h-4 shrink-0 ${
+                            isActive ? "text-[#103778]" : "text-[#94A3B8]"
+                          }`}
+                        />
+                        <span
+                          className={`text-[13.5px] truncate ${
+                            isActive
+                              ? "font-bold text-[#103778]"
+                              : "font-medium text-[#1A2233]"
+                          }`}
+                        >
+                          {profile}
+                        </span>
                       </span>
-                    </span>
-                    {isActive && <Check className="w-4 h-4 text-[#3CB381]" />}
-                  </button>
+                      {isActive && <Check className="w-4 h-4 text-[#3CB381] shrink-0" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveProfile(profile)}
+                      aria-label={`Remove ${profile}`}
+                      title={`Remove ${profile}`}
+                      className="w-8 h-8 inline-flex items-center justify-center rounded-[4px] text-[#94A3B8] hover:text-[#C93636] cursor-pointer shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 );
               })}
             </div>

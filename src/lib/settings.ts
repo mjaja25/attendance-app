@@ -3,38 +3,31 @@ import type { InstitutionSettings } from "./types";
 const SETTINGS_KEY = "mtc_attendance_settings_v1";
 const SEED_STATE_KEY = "mtc_attendance_seed_state_v1";
 
-const LEGACY_PLACEHOLDER_DEPARTMENT = "Department of Computer Science";
+const LEGACY_PLACEHOLDER_DEPARTMENTS = new Set([
+  "Department of Computer Science",
+  "Wokha, Nagaland • Estd. 1974",
+]);
 const LEGACY_PLACEHOLDER_PROFILES = [
   "Prof. R. Das",
   "Dr. M. Lotha",
   "Prof. K. Patton",
   "Dr. S. Jamir",
 ];
-
-export const COLLEGE_DEPARTMENT_PRESETS = [
-  "Wokha, Nagaland • Estd. 1974",
-  "Department of English",
-  "Department of Economics",
-  "Department of History",
-  "Department of Political Science",
-  "Department of Education",
-  "Department of Sociology",
-] as const;
+const LEGACY_PLACEHOLDER_PROFILE_SET = new Set(
+  LEGACY_PLACEHOLDER_PROFILES.map((name) => name.toLowerCase())
+);
 
 export const DEFAULT_INSTITUTION_SETTINGS: InstitutionSettings = {
   college_name: "Mount Tiyi College",
-  department_name: "Wokha, Nagaland • Estd. 1974",
+  department_name: "",
   faculty_name: "",
   faculty_profiles: [],
   supabase_url: "",
   supabase_anon_key: "",
 };
 
-function isLegacyDefaultProfiles(list: string[]): boolean {
-  return (
-    list.length === LEGACY_PLACEHOLDER_PROFILES.length &&
-    list.every((name, idx) => name === LEGACY_PLACEHOLDER_PROFILES[idx])
-  );
+function isLegacyPlaceholderProfile(name: string): boolean {
+  return LEGACY_PLACEHOLDER_PROFILE_SET.has(name.trim().toLowerCase());
 }
 
 const listeners = new Set<() => void>();
@@ -65,23 +58,21 @@ export function getInstitutionSettings(): InstitutionSettings {
           .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
           .map((x) => x.trim())
       : [];
-    const hadOnlyLegacyProfiles = isLegacyDefaultProfiles(rawProfiles);
-    const facultyProfiles = hadOnlyLegacyProfiles ? [] : rawProfiles;
+    const facultyProfiles = rawProfiles.filter(
+      (name) => !isLegacyPlaceholderProfile(name)
+    );
 
     const rawFacultyName =
       typeof parsed.faculty_name === "string" ? parsed.faculty_name.trim() : "";
     const resolvedFacultyName =
-      hadOnlyLegacyProfiles &&
-      LEGACY_PLACEHOLDER_PROFILES.includes(rawFacultyName) &&
-      !parsed.auth_email
+      isLegacyPlaceholderProfile(rawFacultyName) && !parsed.auth_email
         ? ""
         : rawFacultyName;
 
-    const rawDept = parsed.department_name?.trim();
-    const resolvedDept =
-      !rawDept || rawDept === LEGACY_PLACEHOLDER_DEPARTMENT
-        ? DEFAULT_INSTITUTION_SETTINGS.department_name
-        : rawDept;
+    const rawDept = parsed.department_name?.trim() ?? "";
+    const resolvedDept = LEGACY_PLACEHOLDER_DEPARTMENTS.has(rawDept)
+      ? ""
+      : rawDept;
 
     cachedParsedSettings = {
       college_name: parsed.college_name?.trim() || DEFAULT_INSTITUTION_SETTINGS.college_name,

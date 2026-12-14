@@ -195,12 +195,16 @@ function buildInstitutionHeader(params: {
               bold: true,
               color: COLOR_NAVY,
             },
-            {
-              text: settings.department_name,
-              fontSize: 9,
-              color: COLOR_MUTED,
-              margin: [0, 1, 0, 0],
-            },
+            ...(settings.department_name.trim()
+              ? [
+                  {
+                    text: settings.department_name.trim(),
+                    fontSize: 9,
+                    color: COLOR_MUTED,
+                    margin: [0, 1, 0, 0] as [number, number, number, number],
+                  },
+                ]
+              : []),
           ],
         },
         {

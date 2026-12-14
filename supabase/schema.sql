@@ -13,15 +13,16 @@ create table if not exists public.faculty_profiles (
   id uuid primary key references auth.users(id) on delete cascade,
   email text not null default '',
   display_name text not null,
-  department_name text not null default 'Wokha, Nagaland • Estd. 1974',
+  department_name text not null default '',
   role text not null default 'faculty' check (role in ('faculty', 'hod', 'admin')),
   is_active boolean not null default false,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
 
--- Ensure pre-existing deployments switch default for new inserts to pending (false)
+-- Ensure pre-existing deployments switch defaults for new inserts
 alter table public.faculty_profiles alter column is_active set default false;
+alter table public.faculty_profiles alter column department_name set default '';
 
 alter table public.faculty_profiles enable row level security;
 revoke all on public.faculty_profiles from public, anon;
@@ -146,6 +147,61 @@ create policy "approved_emails_admin_all"
   using ((select private.is_admin_faculty()))
   with check ((select private.is_admin_faculty()));
 
+-- 1c. Globally Shared Departments List (starts empty; managed by Admins via /admin -> Depts)
+create table if not exists public.departments (
+  id text primary key,
+  name text not null,
+  sort_order integer not null default 0,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  created_by text not null default 'Admin'
+);
+
+create unique index if not exists idx_departments_name_unique
+  on public.departments (lower(trim(name)));
+
+alter table public.departments enable row level security;
+revoke all on public.departments from public, anon;
+grant select, insert, update, delete on public.departments to authenticated;
+
+drop policy if exists "departments_select_active" on public.departments;
+create policy "departments_select_active"
+  on public.departments
+  for select
+  to authenticated
+  using ((select private.is_active_faculty()) or (select private.is_admin_faculty()));
+
+drop policy if exists "departments_admin_insert" on public.departments;
+create policy "departments_admin_insert"
+  on public.departments
+  for insert
+  to authenticated
+  with check ((select private.is_admin_faculty()));
+
+drop policy if exists "departments_admin_update" on public.departments;
+create policy "departments_admin_update"
+  on public.departments
+  for update
+  to authenticated
+  using ((select private.is_admin_faculty()))
+  with check ((select private.is_admin_faculty()));
+
+drop policy if exists "departments_admin_delete" on public.departments;
+create policy "departments_admin_delete"
+  on public.departments
+  for delete
+  to authenticated
+  using ((select private.is_admin_faculty()));
+
+-- Clean up any legacy non-department placeholder values from earlier builds
+update public.faculty_profiles
+set department_name = ''
+where department_name in ('Wokha, Nagaland • Estd. 1974', 'Department of Computer Science');
+
+update public.approved_faculty_emails
+set department_name = ''
+where department_name in ('Wokha, Nagaland • Estd. 1974', 'Department of Computer Science');
+
 drop policy if exists "faculty_profiles_select" on public.faculty_profiles;
 create policy "faculty_profiles_select"
   on public.faculty_profiles
@@ -198,7 +254,7 @@ declare
   allow_row public.approved_faculty_emails%rowtype;
   auto_activate boolean := false;
   assigned_role text := 'faculty';
-  assigned_dept text := 'Wokha, Nagaland • Estd. 1974';
+  assigned_dept text := '';
 begin
   -- Only auto-activate immediately when email ownership is already confirmed AND email is allowlisted
   if new.email_confirmed_at is not null and normalized_email <> '' then

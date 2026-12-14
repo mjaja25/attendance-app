@@ -36,18 +36,19 @@ import {
 } from "@/lib/db";
 import {
   addApprovedFacultyEmail,
+  addSharedDepartment,
   canMutateAdminStatus,
   fetchAdminPortalData,
   isValidEmailAddress,
   normalizeApprovedEmail,
+  removeSharedDepartment,
   updateFacultyAccount,
   type AdminFacultyProfile,
+  type SharedDepartment,
 } from "@/lib/admin";
 import {
   pullFromSupabase,
   pushPendingQueue,
-  resolveEmailRedirectTo,
-  signUpFaculty,
   sortAndDedupeSyncQueue,
 } from "@/lib/sync";
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -360,7 +361,7 @@ describe("Bulk CSV Parser & WhatsApp Formatting", () => {
     const msg = formatWhatsAppAbsenteesText({
       date: "2026-12-12",
       collegeName: "Mount Tiyi College",
-      departmentName: "Wokha, Nagaland • Estd. 1974",
+      departmentName: "",
       scopeLabel: "B.A Sem III",
       absentList: [
         {
@@ -383,6 +384,11 @@ describe("Bulk CSV Parser & WhatsApp Formatting", () => {
         },
       ],
     });
+    expect(msg).not.toContain("Wokha, Nagaland");
+    expect(msg).not.toContain("\n\nABSENT");
+    expect(msg).toContain(
+      "*Mount Tiyi College*\n*Daily Attendance Notice — 2026-12-12*\nScope: B.A Sem III"
+    );
     expect(msg).toContain("ABSENT (A) — 1 Student");
     expect(msg).toContain("112A004 — Divya Nair [B.A Sem III | P1, P2]");
     expect(msg).toContain("ON LEAVE (L) — Counted as Present (1)");
@@ -1450,54 +1456,6 @@ describe("Hardening Verification Suite (Period Absentees, Paginated Sync, Quick 
     expect(absPdfJson).toContain("P2 (10:00–10:50)");
   });
 
-  it("passes dynamic browser origin as emailRedirectTo in signUpFaculty", async () => {
-    expect(resolveEmailRedirectTo()).toBeUndefined();
-
-    const capturedOptions: Array<Record<string, unknown>> = [];
-    const mockAuthClient = {
-      auth: {
-        signUp: async (args: {
-          email: string;
-          password: string;
-          options?: Record<string, unknown>;
-        }) => {
-          capturedOptions.push(args.options ?? {});
-          return {
-            data: { user: null, session: null },
-            error: null,
-          };
-        },
-      },
-    } as unknown as SupabaseClient;
-
-    const prevWindow = (globalThis as { window?: unknown }).window;
-    (globalThis as { window?: { location: { origin: string } } }).window = {
-      location: { origin: "https://mt-tiyi-college-attendance.pages.dev" },
-    };
-
-    try {
-      expect(resolveEmailRedirectTo()).toBe(
-        "https://mt-tiyi-college-attendance.pages.dev/"
-      );
-      const res = await signUpFaculty(
-        "faculty@example.edu",
-        "secret123",
-        "Prof. Test",
-        mockAuthClient
-      );
-      expect(res.needsEmailConfirmation).toBe(true);
-      expect(capturedOptions[0]?.emailRedirectTo).toBe(
-        "https://mt-tiyi-college-attendance.pages.dev/"
-      );
-    } finally {
-      if (prevWindow === undefined) {
-        delete (globalThis as { window?: unknown }).window;
-      } else {
-        (globalThis as { window?: unknown }).window = prevWindow;
-      }
-    }
-  });
-
   it("embeds Mount Tiyi College crest header and centered page watermark across all 3 PDF templates", async () => {
     const sample = buildSampleDataset("2026-12-13");
     const firstSem = sample.semesters[0]!;
@@ -1590,14 +1548,9 @@ describe("Hardening Verification Suite (Period Absentees, Paginated Sync, Quick 
     expect(dailyBuf.subarray(0, 5).toString("ascii")).toBe("%PDF-");
   });
 
-  it("uses authentic Mount Tiyi College subtitle defaults, blank faculty list, and upgrades legacy placeholders", () => {
+  it("uses empty default department, blank faculty list, and clears legacy placeholder departments", () => {
     expect(DEFAULT_INSTITUTION_SETTINGS.college_name).toBe("Mount Tiyi College");
-    expect(DEFAULT_INSTITUTION_SETTINGS.department_name).toBe(
-      "Wokha, Nagaland • Estd. 1974"
-    );
-    expect(DEFAULT_INSTITUTION_SETTINGS.department_name).not.toContain(
-      "Computer Science"
-    );
+    expect(DEFAULT_INSTITUTION_SETTINGS.department_name).toBe("");
     expect(DEFAULT_INSTITUTION_SETTINGS.faculty_name).toBe("");
     expect(DEFAULT_INSTITUTION_SETTINGS.faculty_profiles).toEqual([]);
 
@@ -1626,7 +1579,7 @@ describe("Hardening Verification Suite (Period Absentees, Paginated Sync, Quick 
 
     try {
       const upgraded = getInstitutionSettings();
-      expect(upgraded.department_name).toBe("Wokha, Nagaland • Estd. 1974");
+      expect(upgraded.department_name).toBe("");
       expect(upgraded.faculty_name).toBe("");
       expect(upgraded.faculty_profiles).toEqual([]);
 
@@ -1634,9 +1587,28 @@ describe("Hardening Verification Suite (Period Absentees, Paginated Sync, Quick 
         "mtc_attendance_settings_v1",
         JSON.stringify({
           college_name: "Mount Tiyi College",
-          department_name: "Department of Political Science",
+          department_name: "Wokha, Nagaland • Estd. 1974",
           faculty_name: "Ms. Custom Faculty",
           faculty_profiles: ["Ms. Custom Faculty"],
+        })
+      );
+      const clearedTagline = getInstitutionSettings();
+      expect(clearedTagline.department_name).toBe("");
+      expect(clearedTagline.faculty_name).toBe("Ms. Custom Faculty");
+
+      store.set(
+        "mtc_attendance_settings_v1",
+        JSON.stringify({
+          college_name: "Mount Tiyi College",
+          department_name: "Department of Political Science",
+          faculty_name: "Ms. Custom Faculty",
+          faculty_profiles: [
+            "Prof. R. Das",
+            "Dr. M. Lotha",
+            "Prof. K. Patton",
+            "Dr. S. Jamir",
+            "Ms. Custom Faculty",
+          ],
         })
       );
       const custom = getInstitutionSettings();
@@ -1953,7 +1925,7 @@ describe("Built-in Admin Portal Helpers & Access Control", () => {
       id: "u-admin-1",
       email: "admin@example.com",
       display_name: "Principal",
-      department_name: "Wokha, Nagaland • Estd. 1974",
+      department_name: "",
       role: "admin",
       is_active: true,
       created_at: "2026-01-01T00:00:00.000Z",
@@ -1990,7 +1962,7 @@ describe("Built-in Admin Portal Helpers & Access Control", () => {
         id: "u-admin-2",
         email: "vp@example.com",
         display_name: "Vice Principal",
-        department_name: "Wokha, Nagaland • Estd. 1974",
+        department_name: "",
         role: "admin",
         is_active: true,
         created_at: "2026-01-03T00:00:00.000Z",
@@ -2002,9 +1974,11 @@ describe("Built-in Admin Portal Helpers & Access Control", () => {
   });
 
   it("enforces live admin verification in fetchAdminPortalData and blocks unsafe updates", async () => {
+    const deletedRows: Array<{ table: string; col: string; val: string }> = [];
     const makeMockClient = (opts: {
       user: { id: string; email: string } | null;
       ownProfile: AdminFacultyProfile | null;
+      departments?: SharedDepartment[];
     }) =>
       ({
         auth: {
@@ -2029,6 +2003,8 @@ describe("Built-in Admin Portal Helpers & Access Control", () => {
               then: (resolve: (val: { data: unknown[]; error: null }) => void) => {
                 if (table === "faculty_profiles") {
                   resolve({ data: baseProfiles, error: null });
+                } else if (table === "departments") {
+                  resolve({ data: opts.departments ?? [], error: null });
                 } else {
                   resolve({
                     data: [
@@ -2048,6 +2024,18 @@ describe("Built-in Admin Portal Helpers & Access Control", () => {
             };
             return chain;
           },
+          insert: (payload: Record<string, unknown>) => ({
+            select: () => ({
+              single: async () => ({
+                data: {
+                  ...payload,
+                  created_at: "2026-01-04T00:00:00.000Z",
+                  updated_at: "2026-01-04T00:00:00.000Z",
+                },
+                error: null,
+              }),
+            }),
+          }),
           upsert: (payload: Record<string, unknown>) => ({
             select: () => ({
               single: async () => ({
@@ -2058,6 +2046,12 @@ describe("Built-in Admin Portal Helpers & Access Control", () => {
           }),
           update: () => ({
             eq: async () => ({ error: null }),
+          }),
+          delete: () => ({
+            eq: async (col: string, val: string) => {
+              deletedRows.push({ table, col, val });
+              return { error: null };
+            },
           }),
         }),
       }) as unknown as SupabaseClient;
@@ -2085,6 +2079,7 @@ describe("Built-in Admin Portal Helpers & Access Control", () => {
     if (okRes.status === "ok") {
       expect(okRes.profiles).toHaveLength(2);
       expect(okRes.allowlist).toHaveLength(1);
+      expect(okRes.departments).toEqual([]);
     }
 
     await expect(
@@ -2093,7 +2088,7 @@ describe("Built-in Admin Portal Helpers & Access Control", () => {
           id: "u-admin-1",
           role: "faculty",
           is_active: false,
-          department_name: "Wokha, Nagaland • Estd. 1974",
+          department_name: "",
         },
         baseProfiles,
         makeMockClient({ user: { id: "u-admin-1", email: "admin@example.com" }, ownProfile: baseProfiles[0]! })
@@ -2124,5 +2119,46 @@ describe("Built-in Admin Portal Helpers & Access Control", () => {
     );
     expect(added.email).toBe("new.teacher@gmail.com");
     expect(added.role).toBe("hod");
+
+    const adminClient = makeMockClient({
+      user: { id: "u-admin-1", email: "admin@example.com" },
+      ownProfile: baseProfiles[0]!,
+    });
+
+    await expect(
+      addSharedDepartment(
+        { name: "   ", created_by: "Principal", existing: [] },
+        adminClient
+      )
+    ).rejects.toThrow("Enter a department name.");
+
+    const createdDept = await addSharedDepartment(
+      {
+        name: "  Department of English  ",
+        created_by: "Principal",
+        existing: [],
+      },
+      adminClient
+    );
+    expect(createdDept.name).toBe("Department of English");
+    expect(createdDept.sort_order).toBe(1);
+
+    await expect(
+      addSharedDepartment(
+        {
+          name: "department of english",
+          created_by: "Principal",
+          existing: [createdDept],
+        },
+        adminClient
+      )
+    ).rejects.toThrow("already in the shared departments list");
+
+    await removeSharedDepartment(createdDept.id, adminClient);
+    expect(deletedRows).toContainEqual({
+      table: "departments",
+      col: "id",
+      val: createdDept.id,
+    });
   });
 });

@@ -119,13 +119,6 @@ export function getSupabaseClient(): SupabaseClient | null {
   return cachedClient;
 }
 
-export function resolveEmailRedirectTo(): string | undefined {
-  if (typeof window === "undefined") return undefined;
-  const origin = window.location?.origin?.trim();
-  if (!origin || origin === "null") return undefined;
-  return `${origin}/`;
-}
-
 export async function getCloudAuthState(): Promise<CloudAuthState> {
   const client = getSupabaseClient();
   if (!client) {
@@ -327,84 +320,6 @@ export async function signInFaculty(
     displayName: profile.displayName,
     role: profile.role,
   };
-}
-
-export async function signUpFaculty(
-  email: string,
-  password: string,
-  displayName: string,
-  clientOverride?: SupabaseClient
-): Promise<{
-  needsEmailConfirmation: boolean;
-  pendingApproval: boolean;
-  user: CloudAuthUser | null;
-}> {
-  const client = clientOverride ?? getSupabaseClient();
-  if (!client) {
-    throw new Error("Supabase URL and Anon Key are not configured.");
-  }
-
-  const cleanName = displayName.trim();
-  const cleanEmail = email.trim().toLowerCase();
-  if (!cleanName || !cleanEmail || password.length < 6) {
-    throw new Error("Provide Display Name, Email, and a password (6+ characters).");
-  }
-
-  const emailRedirectTo = resolveEmailRedirectTo();
-  const { data, error } = await client.auth.signUp({
-    email: cleanEmail,
-    password,
-    options: {
-      data: { display_name: cleanName },
-      ...(emailRedirectTo ? { emailRedirectTo } : {}),
-    },
-  });
-  if (error) {
-    throw new Error(error.message);
-  }
-
-  if (!data.session || !data.user) {
-    return { needsEmailConfirmation: true, pendingApproval: true, user: null };
-  }
-
-  try {
-    const profile = await ensureAndLoadFacultyProfile(
-      client,
-      data.user.id,
-      cleanEmail,
-      cleanName
-    );
-    updateInstitutionSettings({
-      faculty_name: profile.displayName,
-      department_name: profile.departmentName ?? getInstitutionSettings().department_name,
-      auth_email: cleanEmail,
-      auth_role: profile.role,
-    });
-    void syncBidirectional().catch(() => undefined);
-
-    return {
-      needsEmailConfirmation: false,
-      pendingApproval: false,
-      user: {
-        id: data.user.id,
-        email: cleanEmail,
-        displayName: profile.displayName,
-        role: profile.role,
-      },
-    };
-  } catch (err) {
-    if (
-      err instanceof Error &&
-      err.message.toLowerCase().includes("pending approval")
-    ) {
-      return {
-        needsEmailConfirmation: false,
-        pendingApproval: true,
-        user: null,
-      };
-    }
-    throw err;
-  }
 }
 
 export async function signOutFaculty(): Promise<void> {

@@ -20,8 +20,8 @@ import {
   seedDatabaseWithSample,
   seedStarterMasterData,
 } from "@/lib/db";
+import { fetchSharedDepartments, type SharedDepartment } from "@/lib/admin";
 import {
-  COLLEGE_DEPARTMENT_PRESETS,
   DEFAULT_INSTITUTION_SETTINGS,
   updateInstitutionSettings,
 } from "@/lib/settings";
@@ -58,9 +58,17 @@ export function ManageCollegeTab({
     configured: false,
     user: null,
   });
+  const [sharedDepartments, setSharedDepartments] = useState<SharedDepartment[]>([]);
 
   useEffect(() => {
-    void getCloudAuthState().then(setAuthState);
+    void getCloudAuthState().then((st) => {
+      setAuthState(st);
+      if (st.user) {
+        void fetchSharedDepartments().then(setSharedDepartments);
+      } else {
+        setSharedDepartments([]);
+      }
+    });
   }, [settings.auth_email, settings.supabase_url, settings.supabase_anon_key]);
 
   const pendingCount =
@@ -73,8 +81,7 @@ export function ManageCollegeTab({
     e.preventDefault();
     updateInstitutionSettings({
       college_name: collegeName.trim() || DEFAULT_INSTITUTION_SETTINGS.college_name,
-      department_name:
-        departmentName.trim() || DEFAULT_INSTITUTION_SETTINGS.department_name,
+      department_name: departmentName.trim(),
       faculty_name: facultyName.trim(),
       supabase_url: supabaseUrl.trim(),
       supabase_anon_key: supabaseAnonKey.trim(),
@@ -161,9 +168,11 @@ export function ManageCollegeTab({
             <div className="text-[13.5px] font-bold text-[#103778] truncate">
               {settings.college_name}
             </div>
-            <div className="text-[12px] text-[#64748B] truncate">
-              {settings.department_name}
-            </div>
+            {settings.department_name && (
+              <div className="text-[12px] text-[#64748B] truncate">
+                {settings.department_name}
+              </div>
+            )}
           </div>
         </div>
 
@@ -186,47 +195,47 @@ export function ManageCollegeTab({
           </div>
           <div>
             <label className="block text-[12px] font-semibold text-[#475569] mb-1">
-              Department / Institutional Subtitle
+              Department (Optional)
             </label>
             <input
               type="text"
               value={departmentName}
               onChange={(e) => setDepartmentName(e.target.value)}
-              placeholder="e.g. Department of Political Science"
+              placeholder="Optional — leave blank or pick below"
               className="w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
             />
           </div>
         </div>
 
-        <div>
-          <label
-            htmlFor="dept-preset-select"
-            className="block text-[12px] font-semibold text-[#475569] mb-1"
-          >
-            Quick Department Preset
-          </label>
-          <select
-            id="dept-preset-select"
-            value={
-              (COLLEGE_DEPARTMENT_PRESETS as readonly string[]).includes(
-                departmentName
-              )
-                ? departmentName
-                : ""
-            }
-            onChange={(e) => {
-              if (e.target.value) setDepartmentName(e.target.value);
-            }}
-            className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
-          >
-            <option value="">Custom subtitle...</option>
-            {COLLEGE_DEPARTMENT_PRESETS.map((preset) => (
-              <option key={preset} value={preset}>
-                {preset}
-              </option>
-            ))}
-          </select>
-        </div>
+        {sharedDepartments.length > 0 && (
+          <div>
+            <label
+              htmlFor="shared-dept-select"
+              className="block text-[12px] font-semibold text-[#475569] mb-1"
+            >
+              Shared Departments
+            </label>
+            <select
+              id="shared-dept-select"
+              value={
+                sharedDepartments.some((d) => d.name === departmentName)
+                  ? departmentName
+                  : ""
+              }
+              onChange={(e) => {
+                setDepartmentName(e.target.value);
+              }}
+              className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+            >
+              <option value="">No department selected</option>
+              {sharedDepartments.map((dept) => (
+                <option key={dept.id} value={dept.name}>
+                  {dept.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         <div>
           <label className="block text-[12px] font-semibold text-[#475569] mb-1">
