@@ -42,12 +42,18 @@ export function ManageStudentsTab({
   const [editingStudent, setEditingStudent] = useState<StudentRecord | null>(null);
   const [formRoll, setFormRoll] = useState("");
   const [formName, setFormName] = useState("");
+  const [formSemId, setFormSemId] = useState("");
   const [formClassId, setFormClassId] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
 
   const classesForSem = useMemo(
     () => classes.filter((c) => c.semester_id === selectedSemId),
     [classes, selectedSemId]
+  );
+
+  const formClassesForSem = useMemo(
+    () => classes.filter((c) => c.semester_id === formSemId),
+    [classes, formSemId]
   );
 
   const activeStudentsInClass = useMemo(() => {
@@ -70,10 +76,23 @@ export function ManageStudentsTab({
   const activeClass = classes.find((c) => c.id === selectedClassId);
 
   const openEditModal = (student: StudentRecord) => {
+    const studentClass = classes.find((c) => c.id === student.class_id);
     setEditingStudent(student);
     setFormRoll(student.roll_no);
     setFormName(student.name);
+    setFormSemId(studentClass?.semester_id ?? selectedSemId);
     setFormClassId(student.class_id);
+    setFormError(null);
+  };
+
+  const handleFormSemChange = (nextSemId: string) => {
+    setFormSemId(nextSemId);
+    const nextClasses = classes.filter((c) => c.semester_id === nextSemId);
+    const currentClassName = classes.find((c) => c.id === formClassId)?.name;
+    const sameNameMatch = currentClassName
+      ? nextClasses.find((c) => c.name === currentClassName)
+      : undefined;
+    setFormClassId(sameNameMatch?.id ?? nextClasses[0]?.id ?? "");
     setFormError(null);
   };
 
@@ -82,15 +101,30 @@ export function ManageStudentsTab({
     setFormError(null);
     try {
       if (editingStudent) {
+        const targetClass = formClassesForSem.find((c) => c.id === formClassId);
+        if (!targetClass) {
+          setFormError("Select a class for the chosen semester.");
+          return;
+        }
         const updated = await updateStudent({
           id: editingStudent.id,
           roll_no: formRoll,
           name: formName,
-          class_id: formClassId || editingStudent.class_id,
+          class_id: targetClass.id,
           faculty_name: facultyName,
         });
+        const moved = targetClass.id !== editingStudent.class_id;
+        const targetSem = moved
+          ? semesters.find((s) => s.id === targetClass.semester_id)
+          : undefined;
         setEditingStudent(null);
-        onFeedback(`Updated ${updated.roll_no} — ${updated.name}.`);
+        onFeedback(
+          moved
+            ? `Moved ${updated.roll_no} — ${updated.name} to ${
+                targetSem ? `${targetSem.name} • ` : ""
+              }${targetClass.name}.`
+            : `Updated ${updated.roll_no} — ${updated.name}.`
+        );
       } else {
         if (!selectedClassId) return;
         const created = await addStudent({
@@ -223,7 +257,7 @@ export function ManageStudentsTab({
                     type="button"
                     onClick={() => openEditModal(student)}
                     aria-label={`Edit ${student.name}`}
-                    title="Edit name, roll number, or class"
+                    title="Edit semester, class, roll number, or name"
                     className="w-11 h-11 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#103778] hover:bg-[#F6F8FB] cursor-pointer"
                   >
                     <Pencil className="w-4 h-4" />
@@ -308,22 +342,61 @@ export function ManageStudentsTab({
 
             <form onSubmit={handleSaveModal} className="pt-3 space-y-3">
               {editingStudent && (
-                <div>
-                  <label className="block text-[12px] font-semibold text-[#475569] mb-1">
-                    Class
-                  </label>
-                  <select
-                    value={formClassId}
-                    onChange={(e) => setFormClassId(e.target.value)}
-                    className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] font-medium border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
-                  >
-                    {classes.map((cls) => (
-                      <option key={cls.id} value={cls.id}>
-                        {cls.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                <>
+                  <div>
+                    <label
+                      htmlFor="edit-student-semester"
+                      className="block text-[12px] font-semibold text-[#475569] mb-1"
+                    >
+                      Semester
+                    </label>
+                    <select
+                      id="edit-student-semester"
+                      value={formSemId}
+                      onChange={(e) => handleFormSemChange(e.target.value)}
+                      className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] font-medium border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+                    >
+                      {semesters.length === 0 ? (
+                        <option value="">No semesters available</option>
+                      ) : (
+                        semesters.map((sem) => (
+                          <option key={sem.id} value={sem.id}>
+                            {sem.name}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="edit-student-class"
+                      className="block text-[12px] font-semibold text-[#475569] mb-1"
+                    >
+                      Class
+                    </label>
+                    <select
+                      id="edit-student-class"
+                      value={formClassId}
+                      disabled={formClassesForSem.length === 0}
+                      onChange={(e) => {
+                        setFormClassId(e.target.value);
+                        setFormError(null);
+                      }}
+                      className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] font-medium border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778] disabled:bg-[#F6F8FB] disabled:text-[#64748B]"
+                    >
+                      {formClassesForSem.length === 0 ? (
+                        <option value="">No classes in this semester</option>
+                      ) : (
+                        formClassesForSem.map((cls) => (
+                          <option key={cls.id} value={cls.id}>
+                            {cls.name}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+                </>
               )}
 
               <div>

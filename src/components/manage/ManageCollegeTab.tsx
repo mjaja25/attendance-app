@@ -57,9 +57,24 @@ export function ManageCollegeTab({
   const [confirmClear, setConfirmClear] = useState(false);
   const [sharedDepartments, setSharedDepartments] = useState<SharedDepartment[]>([]);
 
+  const isInstitutionLocked =
+    Boolean(authState.user) && authState.user?.role !== "admin";
+
   useEffect(() => {
     setFacultyName(authState.user?.displayName || settings.faculty_name);
   }, [authState.user?.displayName, settings.faculty_name]);
+
+  useEffect(() => {
+    if (isInstitutionLocked) {
+      setCollegeName(settings.college_name);
+      setDepartmentName(authState.user?.departmentName || settings.department_name);
+    }
+  }, [
+    isInstitutionLocked,
+    settings.college_name,
+    settings.department_name,
+    authState.user?.departmentName,
+  ]);
 
   useEffect(() => {
     if (authState.user) {
@@ -85,8 +100,12 @@ export function ManageCollegeTab({
   const handleSaveSettings = (e: React.FormEvent) => {
     e.preventDefault();
     updateInstitutionSettings({
-      college_name: collegeName.trim() || DEFAULT_INSTITUTION_SETTINGS.college_name,
-      department_name: departmentName.trim(),
+      college_name: isInstitutionLocked
+        ? settings.college_name
+        : collegeName.trim() || DEFAULT_INSTITUTION_SETTINGS.college_name,
+      department_name: isInstitutionLocked
+        ? authState.user?.departmentName || settings.department_name
+        : departmentName.trim(),
       faculty_name: authState.user?.displayName || facultyName.trim(),
       supabase_url: supabaseUrl.trim(),
       supabase_anon_key: supabaseAnonKey.trim(),
@@ -188,14 +207,27 @@ export function ManageCollegeTab({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
-            <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+            <label
+              htmlFor="college-name-input"
+              className="block text-[12px] font-semibold text-[#475569] mb-1"
+            >
               College Name
             </label>
             <input
+              id="college-name-input"
               type="text"
+              readOnly={isInstitutionLocked}
+              aria-readonly={isInstitutionLocked || undefined}
               value={collegeName}
-              onChange={(e) => setCollegeName(e.target.value)}
-              className="w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+              onChange={(e) => {
+                if (isInstitutionLocked) return;
+                setCollegeName(e.target.value);
+              }}
+              className={`w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] focus:outline-none focus:border-[#103778] ${
+                isInstitutionLocked
+                  ? "bg-[#F6F8FB] text-[#475569] cursor-not-allowed"
+                  : "bg-white text-[#1A2233]"
+              }`}
             />
           </div>
           <div>
@@ -207,11 +239,13 @@ export function ManageCollegeTab({
             </label>
             <select
               id="shared-dept-select"
+              disabled={isInstitutionLocked}
               value={departmentName}
               onChange={(e) => {
+                if (isInstitutionLocked) return;
                 setDepartmentName(e.target.value);
               }}
-              className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+              className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778] disabled:bg-[#F6F8FB] disabled:text-[#475569] disabled:cursor-not-allowed disabled:opacity-100"
             >
               <option value="">No department selected</option>
               {departmentOptions.map((dept) => (
@@ -222,6 +256,11 @@ export function ManageCollegeTab({
             </select>
           </div>
         </div>
+        {isInstitutionLocked && (
+          <p className="text-[11.5px] text-[#64748B] -mt-1.5">
+            College name and department are managed by your Admin.
+          </p>
+        )}
 
         <div>
           <label className="block text-[12px] font-semibold text-[#475569] mb-1">

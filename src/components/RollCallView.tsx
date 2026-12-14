@@ -54,7 +54,7 @@ import type {
 } from "@/lib/types";
 import { AppShell } from "./AppShell";
 import { useInstitutionSettings } from "./FacultyModal";
-import { CalendarIcon, LockMonthIcon, PdfExportIcon } from "./Icons";
+import { LockMonthIcon, PdfExportIcon } from "./Icons";
 import { InlineFilterStrip, InlineSelectSlot } from "./InlineFilterStrip";
 import { SyncStatusChip } from "./SyncStatusChip";
 import { useAppBootstrap } from "./useAppBootstrap";
@@ -1113,8 +1113,8 @@ export function RollCallView() {
         <InlineSelectSlot
           label="Sem"
           value={activeSemId}
-          minWidthClass="sm:flex-[0.8]"
-          slotClassName="sm:order-1"
+          minWidthClass="sm:flex-[0.75]"
+          slotClassName="col-span-4 sm:order-1"
           options={semesters.map((s) => ({ value: s.id, label: s.name }))}
           onChange={(val) =>
             guardSwitch("switch Semester", () => {
@@ -1127,8 +1127,8 @@ export function RollCallView() {
         <InlineSelectSlot
           label="Class"
           value={activeClassId}
-          minWidthClass="sm:flex-[1.15]"
-          slotClassName="sm:order-2"
+          minWidthClass="sm:flex-[1.1]"
+          slotClassName="col-span-5 sm:order-2"
           options={classesForSem.map((c) => ({ value: c.id, label: c.name }))}
           onChange={(val) =>
             guardSwitch("switch Class", () => {
@@ -1140,8 +1140,8 @@ export function RollCallView() {
         <InlineSelectSlot
           label="Period"
           value={activePeriodId}
-          minWidthClass="sm:flex-[0.68]"
-          slotClassName="sm:order-4"
+          minWidthClass="sm:flex-[0.6]"
+          slotClassName="col-span-3 sm:order-4"
           options={periods.map((p) => ({
             value: p.id,
             label: p.time_label ? `${p.name} (${p.time_label})` : p.name,
@@ -1156,8 +1156,8 @@ export function RollCallView() {
         <InlineSelectSlot
           label="Subject"
           value={activeSubjectId}
-          minWidthClass="sm:flex-[1.35]"
-          slotClassName="inline-filter-slot-full-mobile sm:order-3"
+          minWidthClass="sm:flex-[1.25]"
+          slotClassName="rollcall-row2-first col-span-8 sm:order-3"
           options={subjectsForClass.map((s) => ({
             value: s.id,
             label: s.name,
@@ -1168,21 +1168,69 @@ export function RollCallView() {
             })
           }
         />
+        <div className="inline-filter-slot rollcall-row2-second col-span-4 sm:flex-[0.9] sm:order-5">
+          <div className="flex items-center justify-between gap-1 mb-[2px] min-h-[13.2px]">
+            <label
+              htmlFor="rollcall-date-input"
+              className="inline-filter-label"
+              style={{ marginBottom: 0 }}
+            >
+              Date
+            </label>
+            {selectedDate !== todayDate && (
+              <button
+                type="button"
+                onClick={() =>
+                  guardSwitch("switch to Today", () => {
+                    setSelectedDate(getTodayLocalDate());
+                  })
+                }
+                className="px-1.5 py-[1px] rounded-[3px] border border-[#CBD5E1] bg-[#F6F8FB] hover:bg-white text-[10px] font-bold text-[#103778] leading-none shrink-0 cursor-pointer whitespace-nowrap"
+              >
+                Today
+              </button>
+            )}
+          </div>
+          <div className="relative flex items-center min-w-0 cursor-pointer">
+            <span className="text-[13px] sm:text-[13.5px] font-bold text-[#1A2233] leading-[1.3] truncate pr-3.5 font-sans tabular-nums pointer-events-none">
+              {formatShortDate(selectedDate)}
+            </span>
+            <ChevronDown
+              className="w-3 h-3 text-[#64748B] shrink-0 absolute right-0 pointer-events-none"
+              strokeWidth={2.5}
+            />
+            <input
+              id="rollcall-date-input"
+              name="rollcall_date"
+              type="date"
+              aria-label="Attendance date"
+              value={selectedDate}
+              onChange={(e) => {
+                const nextDate = e.target.value;
+                if (!nextDate) return;
+                guardSwitch("switch Date", () => {
+                  setSelectedDate(nextDate);
+                });
+              }}
+              className="absolute inset-0 w-full h-full opacity-0 text-[16px] cursor-pointer"
+            />
+          </div>
+        </div>
       </InlineFilterStrip>
 
-      {/* Inline Live Tally & Date Strip */}
-      <div className="px-3 sm:px-4 py-2 sm:py-2.5 bg-white flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-2">
-        <div className="flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[11.5px] sm:text-[12.5px] text-[#1A2233] tabular-mono min-w-0">
+      {/* Inline Live Tally & Search Strip */}
+      <div className="px-3 sm:px-4 py-2 sm:py-2.5 bg-white flex items-center justify-between gap-2">
+        <div className="flex items-center flex-wrap gap-x-2.5 sm:gap-x-1.5 gap-y-0.5 text-[11.5px] sm:text-[12.5px] text-[#1A2233] tabular-mono min-w-0">
           <span className="font-semibold whitespace-nowrap">
             Total {effectiveStudents.length}
           </span>
           <span className="inline-flex items-center gap-1 font-medium whitespace-nowrap">
-            <span className="text-[#CBD5E1]">•</span>
+            <span className="hidden sm:inline text-[#CBD5E1]">•</span>
             <span className="w-[5px] h-[5px] sm:w-[6px] sm:h-[6px] rounded-full bg-[#3CB381]" />
             P {liveTally.present}
           </span>
           <span className="inline-flex items-center gap-1 whitespace-nowrap">
-            <span className="text-[#CBD5E1]">•</span>
+            <span className="hidden sm:inline text-[#CBD5E1]">•</span>
             <button
               type="button"
               aria-pressed={statusFilter === "A"}
@@ -1201,7 +1249,7 @@ export function RollCallView() {
             </button>
           </span>
           <span className="inline-flex items-center gap-1 whitespace-nowrap">
-            <span className="text-[#CBD5E1]">•</span>
+            <span className="hidden sm:inline text-[#CBD5E1]">•</span>
             <button
               type="button"
               aria-pressed={statusFilter === "L"}
@@ -1220,7 +1268,7 @@ export function RollCallView() {
             </button>
           </span>
           <span className="inline-flex items-center gap-1 font-bold whitespace-nowrap">
-            <span className="text-[#CBD5E1]">•</span>
+            <span className="hidden sm:inline text-[#CBD5E1]">•</span>
             <span
               style={{
                 color: liveTally.isShortage ? "#C93636" : "#1E7E57",
@@ -1233,61 +1281,20 @@ export function RollCallView() {
           </span>
         </div>
 
-        <div className="flex items-center justify-end gap-1.5 shrink-0">
-          {selectedDate !== todayDate && (
-            <button
-              type="button"
-              onClick={() =>
-                guardSwitch("switch to Today", () => {
-                  setSelectedDate(getTodayLocalDate());
-                })
-              }
-              className="h-[30px] px-2 rounded-[4px] border border-[#CBD5E1] bg-[#F6F8FB] hover:bg-white text-[11px] font-bold text-[#103778] shrink-0 cursor-pointer whitespace-nowrap"
-            >
-              Today
-            </button>
-          )}
-
-          {/* Compact Outlined Date Trigger backed by native date input */}
-          <label
-            htmlFor="rollcall-date-input"
-            className="relative h-[30px] px-2 sm:px-2.5 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] inline-flex items-center gap-1 text-[12px] font-semibold text-[#1A2233] font-sans tabular-nums cursor-pointer"
-          >
-            <CalendarIcon duotone={false} className="w-3.5 h-3.5 text-[#475569] shrink-0" />
-            <span>{formatShortDate(selectedDate)}</span>
-            <ChevronDown className="w-3 h-3 text-[#64748B] shrink-0" />
-            <input
-              id="rollcall-date-input"
-              name="rollcall_date"
-              type="date"
-              aria-label="Attendance date"
-              value={selectedDate}
-              onChange={(e) => {
-                const nextDate = e.target.value;
-                if (!nextDate) return;
-                guardSwitch("switch Date", () => {
-                  setSelectedDate(nextDate);
-                });
-              }}
-              className="absolute inset-0 w-full h-full opacity-0 text-[16px] cursor-pointer"
-            />
-          </label>
-
-          {/* Expandable Search & Quick Actions Trigger */}
-          <button
-            type="button"
-            onClick={() => setToolsOpen((v) => !v)}
-            aria-expanded={toolsOpen}
-            aria-label="Toggle student search and quick tools"
-            className={`w-[30px] h-[30px] rounded-[4px] border inline-flex items-center justify-center cursor-pointer transition-colors duration-100 ${
-              toolsOpen
-                ? "border-[#103778] bg-[#F6F8FB] text-[#103778]"
-                : "border-[#E5E9F0] bg-[#F6F8FB] text-[#475569] hover:border-[#CBD5E1]"
-            }`}
-          >
-            <Search className="w-3.5 h-3.5" />
-          </button>
-        </div>
+        {/* Expandable Search & Quick Actions Trigger */}
+        <button
+          type="button"
+          onClick={() => setToolsOpen((v) => !v)}
+          aria-expanded={toolsOpen}
+          aria-label="Toggle student search and quick tools"
+          className={`w-[30px] h-[30px] shrink-0 rounded-[4px] border inline-flex items-center justify-center cursor-pointer transition-colors duration-100 ${
+            toolsOpen
+              ? "border-[#103778] bg-[#F6F8FB] text-[#103778]"
+              : "border-[#E5E9F0] bg-[#F6F8FB] text-[#475569] hover:border-[#CBD5E1]"
+          }`}
+        >
+          <Search className="w-3.5 h-3.5" />
+        </button>
       </div>
 
       {/* 3px Live Turnout Segmented Hairline (zero layout shift) */}

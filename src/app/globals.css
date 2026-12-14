@@ -278,7 +278,7 @@ body {
 /* Roll Call 2-row responsive filter strip on mobile (< 640px) */
 .rollcall-filter-strip {
   display: grid;
-  grid-template-columns: 0.9fr 1.35fr 0.75fr;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
   width: 100%;
   border-bottom: 1px solid var(--border-hairline);
   background-color: var(--surface-page);
@@ -290,6 +290,18 @@ body {
     display: flex;
     align-items: stretch;
     padding: 8px 8px;
+  }
+}
+
+@media (max-width: 639px) {
+  .rollcall-row2-first,
+  .rollcall-row2-second {
+    border-top: 1px solid var(--border-hairline);
+    margin-top: 6px;
+    padding-top: 8px;
+  }
+  .rollcall-row2-first::before {
+    display: none !important;
   }
 }
 
