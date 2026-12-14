@@ -1,5 +1,8 @@
 export type AttendanceStatus = "P" | "A" | "L";
 
+export type FacultyRole = "faculty" | "hod" | "admin";
+export type AccountStatus = "pending" | "approved" | "deactivated";
+
 export interface SemesterRecord {
   id: string;
   name: string;
@@ -126,8 +129,12 @@ export interface InstitutionSettings {
   supabase_anon_key: string;
   last_synced_at?: string;
   last_pulled_at?: string;
+  auth_user_id?: string;
   auth_email?: string;
-  auth_role?: string;
+  auth_phone?: string;
+  auth_department?: string;
+  auth_role?: FacultyRole;
+  auth_status?: AccountStatus;
 }
 
 export interface RemoteSyncSnapshot {

@@ -16,6 +16,7 @@ const eslintConfig = [
       "out/**",
       "node_modules/**",
       "public/sw.js",
+      "supabase/functions/**",
       "next-env.d.ts",
     ],
   },

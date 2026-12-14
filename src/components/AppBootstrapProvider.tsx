@@ -21,6 +21,7 @@ import {
   type CloudAuthState,
   type SyncRunResult,
 } from "@/lib/sync";
+import { AuthGate } from "./AuthGate";
 
 const FOCUS_SYNC_COOLDOWN_MS = 15_000;
 const MUTATION_SYNC_DEBOUNCE_MS = 2_000;
@@ -32,7 +33,8 @@ export interface AppBootstrapContextValue {
   isSyncing: boolean;
   swUpdateReady: boolean;
   applySwUpdate: () => void;
-  refreshAuthState: () => Promise<void>;
+  refreshAuthState: (options?: { force?: boolean }) => Promise<CloudAuthState>;
+  applyAuthState: (next: CloudAuthState) => void;
   triggerSyncNow: () => Promise<SyncRunResult>;
 }
 
@@ -43,6 +45,7 @@ export function AppBootstrapProvider({ children }: { children: ReactNode }) {
   const [isOnline, setIsOnline] = useState(true);
   const [authState, setAuthState] = useState<CloudAuthState>({
     configured: false,
+    status: "unconfigured",
     user: null,
   });
   const [isSyncing, setIsSyncing] = useState<boolean>(() => getIsSyncing());
@@ -50,14 +53,32 @@ export function AppBootstrapProvider({ children }: { children: ReactNode }) {
 
   const waitingWorkerRef = useRef<ServiceWorker | null>(null);
   const lastSyncAttemptRef = useRef<number>(0);
+  const authStatusRef = useRef<CloudAuthState["status"]>("unconfigured");
 
-  const refreshAuthState = useCallback(async () => {
-    const state = await getCloudAuthState();
-    setAuthState(state);
+  useEffect(() => {
+    authStatusRef.current = authState.status;
+  }, [authState.status]);
+
+  const applyAuthState = useCallback((next: CloudAuthState) => {
+    authStatusRef.current = next.status;
+    setAuthState(next);
+    if (next.status === "approved" && next.user) {
+      void ensureSeeded().catch(() => undefined);
+    }
   }, []);
+
+  const refreshAuthState = useCallback(
+    async (options?: { force?: boolean }): Promise<CloudAuthState> => {
+      const state = await getCloudAuthState({ forceRefresh: options?.force });
+      applyAuthState(state);
+      return state;
+    },
+    [applyAuthState]
+  );
 
   const triggerBackgroundSync = useCallback(async (force = false) => {
     if (typeof navigator !== "undefined" && !navigator.onLine) return;
+    if (authStatusRef.current !== "approved") return;
     const now = Date.now();
     if (!force && now - lastSyncAttemptRef.current < FOCUS_SYNC_COOLDOWN_MS) {
       return;
@@ -74,21 +95,38 @@ export function AppBootstrapProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let active = true;
     let mutationTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastAuthCheck = 0;
 
     setIsOnline(typeof navigator !== "undefined" ? navigator.onLine : true);
 
+    const checkAuthOnFocus = (force = false) => {
+      if (typeof navigator !== "undefined" && !navigator.onLine) return;
+      const now = Date.now();
+      if (!force && now - lastAuthCheck < FOCUS_SYNC_COOLDOWN_MS) return;
+      lastAuthCheck = now;
+      void getCloudAuthState({ forceRefresh: true })
+        .then((st) => {
+          if (!active) return;
+          applyAuthState(st);
+          if (st.status === "approved" && st.user) {
+            void triggerBackgroundSync(force);
+          }
+        })
+        .catch(() => undefined);
+    };
+
     const handleOnline = () => {
       setIsOnline(true);
-      void triggerBackgroundSync(true);
+      checkAuthOnFocus(true);
     };
     const handleOffline = () => setIsOnline(false);
     const handleVisibility = () => {
       if (document.visibilityState === "visible") {
-        void triggerBackgroundSync(false);
+        checkAuthOnFocus(false);
       }
     };
     const handleFocus = () => {
-      void triggerBackgroundSync(false);
+      checkAuthOnFocus(false);
     };
 
     window.addEventListener("online", handleOnline);
@@ -135,13 +173,17 @@ export function AppBootstrapProvider({ children }: { children: ReactNode }) {
     });
 
     const client = getSupabaseClient();
-    const authSub = client?.auth.onAuthStateChange(() => {
-      void getCloudAuthState().then((st) => {
-        if (active) setAuthState(st);
-        if (st.user) {
-          void triggerBackgroundSync(true);
-        }
-      });
+    const authSub = client?.auth.onAuthStateChange((event) => {
+      if (event === "INITIAL_SESSION") return;
+      void getCloudAuthState({ forceRefresh: event === "SIGNED_IN" || event === "USER_UPDATED" })
+        .then((st) => {
+          if (!active) return;
+          applyAuthState(st);
+          if (st.status === "approved" && st.user) {
+            void triggerBackgroundSync(true);
+          }
+        })
+        .catch(() => undefined);
     });
 
     const unsubMutations = subscribeLocalMutations(() => {
@@ -152,14 +194,15 @@ export function AppBootstrapProvider({ children }: { children: ReactNode }) {
       }, MUTATION_SYNC_DEBOUNCE_MS);
     });
 
-    Promise.all([ensureSeeded(), getCloudAuthState()])
-      .then(([, auth]) => {
+    getCloudAuthState({ forceRefresh: true })
+      .then(async (auth) => {
         if (!active) return;
-        setAuthState(auth);
-        setReady(true);
-        if (auth.user) {
+        applyAuthState(auth);
+        if (auth.status === "approved" && auth.user) {
+          await ensureSeeded().catch(() => undefined);
           void triggerBackgroundSync(true);
         }
+        if (active) setReady(true);
       })
       .catch(() => {
         if (active) setReady(true);
@@ -176,7 +219,7 @@ export function AppBootstrapProvider({ children }: { children: ReactNode }) {
       authSub?.data.subscription.unsubscribe();
       unsubMutations();
     };
-  }, [triggerBackgroundSync]);
+  }, [applyAuthState, triggerBackgroundSync]);
 
   const applySwUpdate = useCallback(() => {
     const worker = waitingWorkerRef.current;
@@ -196,6 +239,7 @@ export function AppBootstrapProvider({ children }: { children: ReactNode }) {
       swUpdateReady,
       applySwUpdate,
       refreshAuthState,
+      applyAuthState,
       triggerSyncNow,
     }),
     [
@@ -206,13 +250,14 @@ export function AppBootstrapProvider({ children }: { children: ReactNode }) {
       swUpdateReady,
       applySwUpdate,
       refreshAuthState,
+      applyAuthState,
       triggerSyncNow,
     ]
   );
 
   return (
     <AppBootstrapContext.Provider value={value}>
-      {children}
+      <AuthGate>{children}</AuthGate>
     </AppBootstrapContext.Provider>
   );
 }

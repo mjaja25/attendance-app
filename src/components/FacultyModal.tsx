@@ -3,14 +3,14 @@
 import { useEffect, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
-import { Check, LogOut, RefreshCw, ShieldCheck, UserCheck, X } from "lucide-react";
+import { LogOut, RefreshCw, ShieldCheck, X } from "lucide-react";
 import {
   getInstitutionSettings,
   subscribeSettings,
-  updateInstitutionSettings,
 } from "@/lib/settings";
 import {
   getCloudAuthState,
+  getUnsyncedQueueCount,
   refreshLiveCloudProfile,
   signInFaculty,
   signOutFaculty,
@@ -18,6 +18,7 @@ import {
   type CloudAuthState,
 } from "@/lib/sync";
 import type { InstitutionSettings } from "@/lib/types";
+import { useAppBootstrap } from "./useAppBootstrap";
 
 export function useInstitutionSettings(): InstitutionSettings {
   const [settings, setSettings] = useState<InstitutionSettings>(() =>
@@ -42,9 +43,10 @@ interface FacultyModalProps {
 
 export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps) {
   const settings = useInstitutionSettings();
-  const [customFaculty, setCustomFaculty] = useState("");
+  const { applyAuthState, refreshAuthState } = useAppBootstrap();
   const [authState, setAuthState] = useState<CloudAuthState>({
     configured: false,
+    status: "unconfigured",
     user: null,
   });
   const [email, setEmail] = useState("");
@@ -52,46 +54,34 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authInfo, setAuthInfo] = useState<string | null>(null);
+  const [confirmSignOutCount, setConfirmSignOutCount] = useState<number | null>(
+    null
+  );
 
   useEffect(() => {
     if (!open) return;
     setAuthError(null);
     setAuthInfo(null);
+    setConfirmSignOutCount(null);
     void getCloudAuthState().then((st) => {
       setAuthState(st);
       if (st.user && (typeof navigator === "undefined" || navigator.onLine)) {
         void refreshLiveCloudProfile()
-          .then(setAuthState)
+          .then((live) => {
+            setAuthState(live);
+            applyAuthState(live);
+          })
           .catch(() => {
             void getCloudAuthState().then(setAuthState);
           });
       }
     });
-  }, [open]);
+  }, [open, applyAuthState]);
 
   if (!open) return null;
 
-  const handleSelectProfile = (name: string) => {
-    updateInstitutionSettings({ faculty_name: name });
-    onClose();
-  };
-
-  const handleRemoveProfile = (name: string) => {
-    const nextProfiles = settings.faculty_profiles.filter((p) => p !== name);
-    updateInstitutionSettings({
-      faculty_profiles: nextProfiles,
-      faculty_name: settings.faculty_name === name ? "" : settings.faculty_name,
-    });
-  };
-
-  const handleAddCustom = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = customFaculty.trim();
-    if (!trimmed) return;
-    updateInstitutionSettings({ faculty_name: trimmed });
-    setCustomFaculty("");
-    onClose();
-  };
+  const pendingAdminCount =
+    authState.user?.role === "admin" ? authState.pendingRequestCount ?? 0 : 0;
 
   const handleCloudSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -99,12 +89,20 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
     setAuthInfo(null);
     setAuthBusy(true);
     try {
-      await signInFaculty(email, password);
+      const next = await signInFaculty(email, password);
       setPassword("");
-      const next = await getCloudAuthState();
       setAuthState(next);
+      applyAuthState(next);
       onAuthChanged?.();
-      onClose();
+      if (next.status === "approved") {
+        onClose();
+      } else {
+        setAuthInfo(
+          next.status === "pending"
+            ? "Your account is pending Vice Principal approval."
+            : "Your account has been deactivated."
+        );
+      }
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : "Authentication failed.");
     } finally {
@@ -112,17 +110,29 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
     }
   };
 
-  const handleSignOut = async () => {
+  const executeSignOut = async (clearLocalCache: boolean) => {
     setAuthBusy(true);
+    setAuthError(null);
     try {
-      await signOutFaculty();
-      const next = await getCloudAuthState();
+      await signOutFaculty({ clearLocalCache });
+      setConfirmSignOutCount(null);
+      const next = await refreshAuthState({ force: true });
       setAuthState(next);
       onAuthChanged?.();
-      setAuthInfo("Signed out. Local offline register data remains available on this device.");
+      onClose();
     } finally {
       setAuthBusy(false);
     }
+  };
+
+  const handleRequestSignOut = async () => {
+    setAuthError(null);
+    const unsynced = await getUnsyncedQueueCount().catch(() => 0);
+    if (unsynced > 0) {
+      setConfirmSignOutCount(unsynced);
+      return;
+    }
+    await executeSignOut(true);
   };
 
   const handleManualSync = async () => {
@@ -163,9 +173,7 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
                 id="faculty-switcher-title"
                 className="text-[15px] font-bold text-[#1A2233]"
               >
-                {authState.configured
-                  ? "Faculty Account & Sync"
-                  : "Active Faculty Profile"}
+                Faculty Account &amp; Sync
               </h2>
               <p className="text-[12px] text-[#64748B] mt-0.5 truncate">
                 {settings.department_name
@@ -184,31 +192,76 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
           </button>
         </div>
 
-        {/* Cloud Auth Section when Supabase is configured */}
-        {authState.configured && (
-          <div className="py-3 hairline-b">
-            {authState.user ? (
-              <div className="space-y-2.5">
-                <div className="p-2.5 rounded-[4px] bg-[#ECF8F2] border border-[#CBEAD9] flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 text-[13px] font-bold text-[#1A2233]">
-                      <ShieldCheck className="w-4 h-4 text-[#3CB381] shrink-0" />
-                      <span className="truncate">{authState.user.displayName}</span>
-                    </div>
-                    <div className="text-[11.5px] text-[#475569] truncate mt-0.5">
-                      {authState.user.email} •{" "}
-                      <span className="uppercase font-semibold">
-                        {authState.user.role}
-                      </span>
+        <div className="py-3">
+          {authState.user ? (
+            <div className="space-y-3">
+              <div className="p-3 rounded-[4px] bg-[#ECF8F2] border border-[#CBEAD9] space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[13.5px] font-bold text-[#1A2233] min-w-0">
+                    <ShieldCheck className="w-4 h-4 text-[#1E7E57] shrink-0" />
+                    <span className="truncate">{authState.user.displayName}</span>
+                  </div>
+                  <span className="px-1.5 py-0.5 rounded-[4px] bg-white border border-[#CBEAD9] text-[#1E7E57] text-[10px] font-bold uppercase tracking-[0.04em] shrink-0">
+                    {authState.user.role}
+                  </span>
+                </div>
+                <div className="text-[12px] text-[#475569] tabular-mono truncate">
+                  {authState.user.email}
+                </div>
+                {(authState.user.phone || authState.user.departmentName) && (
+                  <div className="text-[12px] text-[#475569] truncate">
+                    {[authState.user.departmentName, authState.user.phone]
+                      .filter(Boolean)
+                      .join(" • ")}
+                  </div>
+                )}
+              </div>
+
+              <p className="text-[11.5px] text-[#64748B] leading-[1.4]">
+                Registers and A4 PDFs are automatically stamped with your approved faculty account name and department.
+              </p>
+
+              {confirmSignOutCount !== null ? (
+                <div className="p-3 rounded-[4px] bg-[#FEF5E7] border border-[#F5D0A9] space-y-2.5">
+                  <p className="text-[12px] font-medium text-[#1A2233] leading-[1.45]">
+                    You have <strong className="tabular-mono">{confirmSignOutCount}</strong> unsynced local change
+                    {confirmSignOutCount === 1 ? "" : "s"} waiting on this device.
+                  </p>
+                  <div className="flex flex-col gap-1.5">
+                    <button
+                      type="button"
+                      disabled={authBusy}
+                      onClick={() => void executeSignOut(false)}
+                      className="h-9 px-3 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12px] font-bold cursor-pointer disabled:opacity-60"
+                    >
+                      Sign Out &amp; Keep Changes Queued
+                    </button>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        disabled={authBusy}
+                        onClick={() => void executeSignOut(true)}
+                        className="flex-1 h-9 px-3 rounded-[4px] border border-[#F5C2C2] bg-[#FDECEC] text-[#C93636] text-[12px] font-semibold cursor-pointer disabled:opacity-60"
+                      >
+                        Discard &amp; Sign Out
+                      </button>
+                      <button
+                        type="button"
+                        disabled={authBusy}
+                        onClick={() => setConfirmSignOutCount(null)}
+                        className="h-9 px-3 rounded-[4px] border border-[#CBD5E1] bg-white text-[#475569] text-[12px] font-semibold cursor-pointer"
+                      >
+                        Cancel
+                      </button>
                     </div>
                   </div>
                 </div>
-
+              ) : (
                 <div className="flex gap-2">
                   <button
                     type="button"
                     disabled={authBusy}
-                    onClick={handleManualSync}
+                    onClick={() => void handleManualSync()}
                     className="flex-1 h-9 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
                   >
                     <RefreshCw
@@ -219,152 +272,85 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
                   <button
                     type="button"
                     disabled={authBusy}
-                    onClick={handleSignOut}
+                    onClick={() => void handleRequestSignOut()}
                     className="h-9 px-3 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#475569] text-[12.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <LogOut className="w-3.5 h-3.5" />
                     <span>Sign Out</span>
                   </button>
                 </div>
+              )}
 
-                {authState.user.role === "admin" && (
-                  <Link
-                    href="/admin"
-                    onClick={onClose}
-                    className="w-full h-9 rounded-[4px] border border-[#CBD5E1] bg-[#F6F8FB] hover:bg-[#EDF2F9] text-[#103778] text-[12.5px] font-bold inline-flex items-center justify-center"
-                  >
-                    Open Admin Portal →
-                  </Link>
-                )}
-              </div>
-            ) : (
-              <form onSubmit={handleCloudSignIn} className="space-y-2.5">
-                <div className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#103778]">
-                  Faculty Cloud Sign In
-                </div>
-
-                <input
-                  id="faculty-auth-email"
-                  name="email"
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="Faculty email address"
-                  className="w-full h-10 px-2.5 text-[16px] md:text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
-                />
-                <input
-                  id="faculty-auth-password"
-                  name="password"
-                  type="password"
-                  required
-                  minLength={6}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Password (6+ chars)"
-                  className="w-full h-10 px-2.5 text-[16px] md:text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
-                />
-
-                <button
-                  type="submit"
-                  disabled={authBusy}
-                  className="w-full h-9 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold cursor-pointer disabled:opacity-60"
+              {authState.user.role === "admin" && (
+                <Link
+                  href="/admin"
+                  onClick={onClose}
+                  className="w-full h-9 rounded-[4px] border border-[#CBD5E1] bg-[#F6F8FB] hover:bg-[#EDF2F9] text-[#103778] text-[12.5px] font-bold inline-flex items-center justify-center gap-2"
                 >
-                  {authBusy ? "Authenticating..." : "Sign In & Sync College Data"}
-                </button>
-              </form>
-            )}
-
-            {authError && (
-              <p className="text-[12px] font-medium text-[#E14C4C] mt-2">
-                {authError}
-              </p>
-            )}
-            {authInfo && (
-              <p className="text-[12px] font-medium text-[#103778] mt-2">
-                {authInfo}
-              </p>
-            )}
-          </div>
-        )}
-
-        {/* Local Faculty Audit Stamp Switcher */}
-        <div className="pt-3">
-          <div className="text-[11px] font-bold uppercase tracking-[0.06em] text-[#64748B] mb-1">
-            Audit Stamp Profile
-          </div>
-          {settings.faculty_profiles.length === 0 ? (
-            <p className="text-[12px] text-[#64748B] py-2 leading-[1.45]">
-              No faculty names saved on this device yet. Enter your name below to stamp registers &amp; A4 PDFs.
-            </p>
-          ) : (
-            <div className="divide-y divide-[#E5E9F0] max-h-[180px] overflow-y-auto">
-              {settings.faculty_profiles.map((profile) => {
-                const isActive = profile === settings.faculty_name;
-                return (
-                  <div
-                    key={profile}
-                    className="flex items-center justify-between gap-1 hover:bg-[#F8FAFC] transition-colors duration-100"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSelectProfile(profile)}
-                      className="flex-1 min-w-0 py-2 px-1 flex items-center justify-between text-left cursor-pointer"
-                    >
-                      <span className="flex items-center gap-2.5 min-w-0">
-                        <UserCheck
-                          className={`w-4 h-4 shrink-0 ${
-                            isActive ? "text-[#103778]" : "text-[#94A3B8]"
-                          }`}
-                        />
-                        <span
-                          className={`text-[13.5px] truncate ${
-                            isActive
-                              ? "font-bold text-[#103778]"
-                              : "font-medium text-[#1A2233]"
-                          }`}
-                        >
-                          {profile}
-                        </span>
-                      </span>
-                      {isActive && <Check className="w-4 h-4 text-[#3CB381] shrink-0" />}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveProfile(profile)}
-                      aria-label={`Remove ${profile}`}
-                      title={`Remove ${profile}`}
-                      className="w-8 h-8 inline-flex items-center justify-center rounded-[4px] text-[#94A3B8] hover:text-[#C93636] cursor-pointer shrink-0"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                );
-              })}
+                  <span>Open Admin Portal</span>
+                  {pendingAdminCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-[4px] bg-[#FEF5E7] border border-[#F5D0A9] text-[#B45309] text-[10.5px] font-bold tabular-mono leading-none">
+                      {pendingAdminCount} Pending
+                    </span>
+                  )}
+                  <span aria-hidden="true">→</span>
+                </Link>
+              )}
             </div>
+          ) : authState.configured ? (
+            <form onSubmit={handleCloudSignIn} className="space-y-2.5">
+              <div className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#103778]">
+                Faculty Cloud Sign In
+              </div>
+              <input
+                id="faculty-auth-email"
+                name="email"
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="Faculty email address"
+                className="w-full h-10 px-2.5 text-[16px] md:text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+              />
+              <input
+                id="faculty-auth-password"
+                name="password"
+                type="password"
+                required
+                minLength={6}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Password (6+ chars)"
+                className="w-full h-10 px-2.5 text-[16px] md:text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+              />
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="w-full h-9 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold cursor-pointer disabled:opacity-60"
+              >
+                {authBusy ? "Authenticating..." : "Sign In"}
+              </button>
+            </form>
+          ) : (
+            <p className="text-[12.5px] text-[#64748B]">
+              Supabase cloud auth is not configured on this device.
+            </p>
           )}
 
-          <form onSubmit={handleAddCustom} className="pt-2.5 hairline-t flex gap-2">
-            <input
-              id="faculty-custom-stamp"
-              name="custom_faculty"
-              type="text"
-              value={customFaculty}
-              onChange={(e) => setCustomFaculty(e.target.value)}
-              placeholder="Enter your name (e.g. Ms. A. Lotha)"
-              className="flex-1 h-10 px-2.5 text-[16px] md:text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
-            />
-            <button
-              type="submit"
-              className="h-10 px-3 rounded-[4px] border border-[#CBD5E1] bg-[#F6F8FB] hover:bg-[#F8FAFC] text-[#1A2233] text-[12px] font-semibold cursor-pointer"
-            >
-              Save
-            </button>
-          </form>
+          {authError && (
+            <p className="text-[12px] font-medium text-[#C93636] mt-2">
+              {authError}
+            </p>
+          )}
+          {authInfo && (
+            <p className="text-[12px] font-medium text-[#103778] mt-2">
+              {authInfo}
+            </p>
+          )}
         </div>
 
-        <div className="pt-3 mt-3 hairline-t flex items-center justify-between text-[12px]">
-          <span className="text-[#64748B]">Used on audit stamps & A4 PDFs</span>
+        <div className="pt-3 hairline-t flex items-center justify-between text-[12px]">
+          <span className="text-[#64748B]">College settings &amp; backups</span>
           <Link
             href="/manage?tab=college"
             onClick={onClose}

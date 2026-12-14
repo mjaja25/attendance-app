@@ -37,15 +37,25 @@ import {
 import {
   addApprovedFacultyEmail,
   addSharedDepartment,
+  canDeleteFaculty,
   canMutateAdminStatus,
+  deleteFacultyAccount,
   fetchAdminPortalData,
+  fetchSignupDepartments,
   isValidEmailAddress,
   normalizeApprovedEmail,
   removeSharedDepartment,
+  resolveProfileAccountStatus,
   updateFacultyAccount,
   type AdminFacultyProfile,
   type SharedDepartment,
 } from "@/lib/admin";
+import {
+  buildDepartmentOptions,
+  DEFAULT_DEPARTMENTS,
+  isValidPhoneNumber,
+  normalizePhoneNumber,
+} from "@/lib/departments";
 import {
   pullFromSupabase,
   pushPendingQueue,
@@ -1919,15 +1929,17 @@ describe("Leave Remarks & PDF Remarks Rendering", () => {
   });
 });
 
-describe("Built-in Admin Portal Helpers & Access Control", () => {
+describe("Built-in Admin Portal Helpers, Auth Wall & Access Control", () => {
   const baseProfiles: AdminFacultyProfile[] = [
     {
       id: "u-admin-1",
       email: "admin@example.com",
-      display_name: "Principal",
-      department_name: "",
+      display_name: "Vice Principal",
+      phone: "9876543210",
+      department_name: "Department of English",
       role: "admin",
       is_active: true,
+      account_status: "approved",
       created_at: "2026-01-01T00:00:00.000Z",
       updated_at: "2026-01-01T00:00:00.000Z",
     },
@@ -1935,50 +1947,96 @@ describe("Built-in Admin Portal Helpers & Access Control", () => {
       id: "u-fac-1",
       email: "teacher@example.com",
       display_name: "Teacher One",
+      phone: "9876500001",
       department_name: "Department of English",
       role: "faculty",
       is_active: false,
+      account_status: "pending",
       created_at: "2026-01-02T00:00:00.000Z",
       updated_at: "2026-01-02T00:00:00.000Z",
     },
   ];
 
-  it("normalizes and validates emails for the pre-approved allowlist", () => {
+  it("includes the 6 exact canonical departments and validates phone numbers", () => {
+    expect(DEFAULT_DEPARTMENTS).toEqual([
+      "Department of English",
+      "Department of Economics",
+      "Department of History",
+      "Department of Political Science",
+      "Department of Education",
+      "Department of Sociology",
+    ]);
+    expect(buildDepartmentOptions([], "")).toEqual([...DEFAULT_DEPARTMENTS]);
+    expect(buildDepartmentOptions([], "Department of Commerce")).toEqual([
+      "Department of Commerce",
+      ...DEFAULT_DEPARTMENTS,
+    ]);
+
+    expect(normalizePhoneNumber("  +91  98765   43210 ")).toBe("+91 98765 43210");
+    expect(isValidPhoneNumber("9876543210")).toBe(true);
+    expect(isValidPhoneNumber("+91 98765-43210")).toBe(true);
+    expect(isValidPhoneNumber("12345")).toBe(false);
+    expect(isValidPhoneNumber("abc-9876543210")).toBe(false);
+  });
+
+  it("normalizes and validates emails for faculty signup and admin helpers", () => {
     expect(normalizeApprovedEmail("  Teacher@Gmail.COM  ")).toBe("teacher@gmail.com");
     expect(isValidEmailAddress("teacher@gmail.com")).toBe(true);
     expect(isValidEmailAddress("not-an-email")).toBe(false);
     expect(isValidEmailAddress("  ")).toBe(false);
+    expect(
+      resolveProfileAccountStatus({ is_active: false, account_status: "deactivated" })
+    ).toBe("deactivated");
+    expect(
+      resolveProfileAccountStatus({ is_active: false, account_status: "pending" })
+    ).toBe("pending");
+    expect(
+      resolveProfileAccountStatus({ is_active: true, account_status: "approved" })
+    ).toBe("approved");
   });
 
-  it("guards against demoting or deactivating the last active administrator", () => {
+  it("guards against demoting, deactivating, self-removing, or deleting the last active administrator", () => {
     expect(canMutateAdminStatus(baseProfiles, "u-admin-1", "faculty", true)).toBe(false);
     expect(canMutateAdminStatus(baseProfiles, "u-admin-1", "admin", false)).toBe(false);
     expect(canMutateAdminStatus(baseProfiles, "u-admin-1", "admin", true)).toBe(true);
     expect(canMutateAdminStatus(baseProfiles, "u-fac-1", "faculty", true)).toBe(true);
 
+    expect(canDeleteFaculty(baseProfiles, "u-admin-1", "u-admin-1")).toBe(false);
+    expect(canDeleteFaculty(baseProfiles, "u-admin-2", "u-admin-1")).toBe(false);
+    expect(canDeleteFaculty(baseProfiles, "u-admin-1", "u-fac-1")).toBe(true);
+
     const withTwoAdmins: AdminFacultyProfile[] = [
       ...baseProfiles,
       {
         id: "u-admin-2",
-        email: "vp@example.com",
-        display_name: "Vice Principal",
-        department_name: "",
+        email: "principal@example.com",
+        display_name: "Principal",
+        phone: "9876500002",
+        department_name: "Department of History",
         role: "admin",
         is_active: true,
+        account_status: "approved",
         created_at: "2026-01-03T00:00:00.000Z",
         updated_at: "2026-01-03T00:00:00.000Z",
       },
     ];
     expect(canMutateAdminStatus(withTwoAdmins, "u-admin-1", "hod", true)).toBe(true);
     expect(canMutateAdminStatus(withTwoAdmins, "u-admin-1", "admin", false)).toBe(true);
+    expect(canDeleteFaculty(withTwoAdmins, "u-admin-2", "u-admin-1")).toBe(true);
+    expect(canDeleteFaculty(withTwoAdmins, "u-admin-1", "u-admin-1")).toBe(false);
   });
 
-  it("enforces live admin verification in fetchAdminPortalData and blocks unsafe updates", async () => {
+  it("enforces live admin verification, department RPC fallback, status transitions, and Edge Function removal", async () => {
     const deletedRows: Array<{ table: string; col: string; val: string }> = [];
+    const updatedPayloads: Array<Record<string, unknown>> = [];
+    const invokedFunctions: Array<{ name: string; body: unknown }> = [];
+
     const makeMockClient = (opts: {
       user: { id: string; email: string } | null;
       ownProfile: AdminFacultyProfile | null;
       departments?: SharedDepartment[];
+      rpcResult?: { data: unknown; error: { message: string } | null };
+      invokeResult?: { data: unknown; error: { message: string } | null };
     }) =>
       ({
         auth: {
@@ -1987,14 +2045,18 @@ describe("Built-in Admin Portal Helpers & Access Control", () => {
             error: null,
           }),
         },
+        rpc: async () =>
+          opts.rpcResult ?? { data: [], error: null },
+        functions: {
+          invoke: async (name: string, args?: { body?: unknown }) => {
+            invokedFunctions.push({ name, body: args?.body });
+            return opts.invokeResult ?? { data: { ok: true }, error: null };
+          },
+        },
         from: (table: string) => ({
           select: () => {
-            const state: { eqVal?: string } = {};
             const chain = {
-              eq: (_col: string, val: string) => {
-                state.eqVal = val;
-                return chain;
-              },
+              eq: () => chain,
               maybeSingle: async () => ({
                 data: table === "faculty_profiles" ? opts.ownProfile : null,
                 error: null,
@@ -2006,19 +2068,7 @@ describe("Built-in Admin Portal Helpers & Access Control", () => {
                 } else if (table === "departments") {
                   resolve({ data: opts.departments ?? [], error: null });
                 } else {
-                  resolve({
-                    data: [
-                      {
-                        email: "invite@gmail.com",
-                        department_name: "Department of History",
-                        role: "faculty",
-                        notes: "",
-                        added_by: "Principal",
-                        created_at: "2026-01-03T00:00:00.000Z",
-                      },
-                    ],
-                    error: null,
-                  });
+                  resolve({ data: [], error: null });
                 }
               },
             };
@@ -2044,8 +2094,11 @@ describe("Built-in Admin Portal Helpers & Access Control", () => {
               }),
             }),
           }),
-          update: () => ({
-            eq: async () => ({ error: null }),
+          update: (payload: Record<string, unknown>) => ({
+            eq: async () => {
+              updatedPayloads.push(payload);
+              return { error: null };
+            },
           }),
           delete: () => ({
             eq: async (col: string, val: string) => {
@@ -2061,10 +2114,22 @@ describe("Built-in Admin Portal Helpers & Access Control", () => {
     );
     expect(unauth.status).toBe("unauthenticated");
 
+    const pendingUser = await fetchAdminPortalData(
+      makeMockClient({
+        user: { id: "u-fac-1", email: "teacher@example.com" },
+        ownProfile: baseProfiles[1]!,
+      })
+    );
+    expect(pendingUser.status).toBe("forbidden");
+
     const nonAdmin = await fetchAdminPortalData(
       makeMockClient({
         user: { id: "u-fac-1", email: "teacher@example.com" },
-        ownProfile: { ...baseProfiles[1]!, is_active: true },
+        ownProfile: {
+          ...baseProfiles[1]!,
+          is_active: true,
+          account_status: "approved",
+        },
       })
     );
     expect(nonAdmin.status).toBe("forbidden");
@@ -2078,47 +2143,8 @@ describe("Built-in Admin Portal Helpers & Access Control", () => {
     expect(okRes.status).toBe("ok");
     if (okRes.status === "ok") {
       expect(okRes.profiles).toHaveLength(2);
-      expect(okRes.allowlist).toHaveLength(1);
       expect(okRes.departments).toEqual([]);
     }
-
-    await expect(
-      updateFacultyAccount(
-        {
-          id: "u-admin-1",
-          role: "faculty",
-          is_active: false,
-          department_name: "",
-        },
-        baseProfiles,
-        makeMockClient({ user: { id: "u-admin-1", email: "admin@example.com" }, ownProfile: baseProfiles[0]! })
-      )
-    ).rejects.toThrow("last active administrator");
-
-    await expect(
-      addApprovedFacultyEmail(
-        {
-          email: "bad-email",
-          department_name: "Department of English",
-          role: "faculty",
-          added_by: "Principal",
-        },
-        makeMockClient({ user: { id: "u-admin-1", email: "admin@example.com" }, ownProfile: baseProfiles[0]! })
-      )
-    ).rejects.toThrow("valid faculty email");
-
-    const added = await addApprovedFacultyEmail(
-      {
-        email: "  New.Teacher@Gmail.COM ",
-        department_name: "Department of Sociology",
-        role: "hod",
-        notes: "Joined Dec",
-        added_by: "Principal",
-      },
-      makeMockClient({ user: { id: "u-admin-1", email: "admin@example.com" }, ownProfile: baseProfiles[0]! })
-    );
-    expect(added.email).toBe("new.teacher@gmail.com");
-    expect(added.role).toBe("hod");
 
     const adminClient = makeMockClient({
       user: { id: "u-admin-1", email: "admin@example.com" },
@@ -2126,8 +2152,98 @@ describe("Built-in Admin Portal Helpers & Access Control", () => {
     });
 
     await expect(
+      updateFacultyAccount(
+        {
+          id: "u-admin-1",
+          role: "faculty",
+          is_active: false,
+          account_status: "deactivated",
+          department_name: "",
+        },
+        baseProfiles,
+        adminClient
+      )
+    ).rejects.toThrow("last active administrator");
+
+    await updateFacultyAccount(
+      {
+        id: "u-fac-1",
+        role: "admin",
+        is_active: true,
+        account_status: "approved",
+        department_name: "Department of Economics",
+      },
+      baseProfiles,
+      adminClient
+    );
+    expect(updatedPayloads[0]).toMatchObject({
+      role: "admin",
+      is_active: true,
+      account_status: "approved",
+      department_name: "Department of Economics",
+    });
+
+    await expect(
+      deleteFacultyAccount(
+        { targetUserId: "u-admin-1", currentUserId: "u-admin-1" },
+        baseProfiles,
+        adminClient
+      )
+    ).rejects.toThrow("own active admin account");
+
+    await expect(
+      deleteFacultyAccount(
+        { targetUserId: "u-admin-1", currentUserId: "u-other" },
+        baseProfiles,
+        adminClient
+      )
+    ).rejects.toThrow("last active administrator");
+
+    await deleteFacultyAccount(
+      { targetUserId: "u-fac-1", currentUserId: "u-admin-1" },
+      baseProfiles,
+      adminClient
+    );
+    expect(invokedFunctions).toContainEqual({
+      name: "admin-delete-faculty",
+      body: { userId: "u-fac-1" },
+    });
+
+    const fallbackDepts = await fetchSignupDepartments(adminClient);
+    expect(fallbackDepts.map((d) => d.name)).toEqual([...DEFAULT_DEPARTMENTS]);
+
+    const liveDeptsClient = makeMockClient({
+      user: null,
+      ownProfile: null,
+      rpcResult: {
+        data: [
+          { id: "dept-english", name: "Department of English", sort_order: 1 },
+          { id: "dept-commerce", name: "Department of Commerce", sort_order: 2 },
+        ],
+        error: null,
+      },
+    });
+    const liveDepts = await fetchSignupDepartments(liveDeptsClient);
+    expect(liveDepts.map((d) => d.name)).toEqual([
+      "Department of English",
+      "Department of Commerce",
+    ]);
+
+    await expect(
+      addApprovedFacultyEmail(
+        {
+          email: "bad-email",
+          department_name: "Department of English",
+          role: "faculty",
+          added_by: "Vice Principal",
+        },
+        adminClient
+      )
+    ).rejects.toThrow("valid faculty email");
+
+    await expect(
       addSharedDepartment(
-        { name: "   ", created_by: "Principal", existing: [] },
+        { name: "   ", created_by: "Vice Principal", existing: [] },
         adminClient
       )
     ).rejects.toThrow("Enter a department name.");
@@ -2135,7 +2251,7 @@ describe("Built-in Admin Portal Helpers & Access Control", () => {
     const createdDept = await addSharedDepartment(
       {
         name: "  Department of English  ",
-        created_by: "Principal",
+        created_by: "Vice Principal",
         existing: [],
       },
       adminClient
@@ -2147,7 +2263,7 @@ describe("Built-in Admin Portal Helpers & Access Control", () => {
       addSharedDepartment(
         {
           name: "department of english",
-          created_by: "Principal",
+          created_by: "Vice Principal",
           existing: [createdDept],
         },
         adminClient

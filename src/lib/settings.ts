@@ -1,4 +1,4 @@
-import type { InstitutionSettings } from "./types";
+import type { AccountStatus, FacultyRole, InstitutionSettings } from "./types";
 
 const SETTINGS_KEY = "mtc_attendance_settings_v1";
 const SEED_STATE_KEY = "mtc_attendance_seed_state_v1";
@@ -74,6 +74,19 @@ export function getInstitutionSettings(): InstitutionSettings {
       ? ""
       : rawDept;
 
+    const parsedRole: FacultyRole | undefined =
+      parsed.auth_role === "admin" ||
+      parsed.auth_role === "hod" ||
+      parsed.auth_role === "faculty"
+        ? parsed.auth_role
+        : undefined;
+    const parsedStatus: AccountStatus | undefined =
+      parsed.auth_status === "approved" ||
+      parsed.auth_status === "pending" ||
+      parsed.auth_status === "deactivated"
+        ? parsed.auth_status
+        : undefined;
+
     cachedParsedSettings = {
       college_name: parsed.college_name?.trim() || DEFAULT_INSTITUTION_SETTINGS.college_name,
       department_name: resolvedDept,
@@ -83,8 +96,12 @@ export function getInstitutionSettings(): InstitutionSettings {
       supabase_anon_key: typeof parsed.supabase_anon_key === "string" ? parsed.supabase_anon_key.trim() : "",
       last_synced_at: typeof parsed.last_synced_at === "string" ? parsed.last_synced_at : undefined,
       last_pulled_at: typeof parsed.last_pulled_at === "string" ? parsed.last_pulled_at : undefined,
+      auth_user_id: typeof parsed.auth_user_id === "string" ? parsed.auth_user_id : undefined,
       auth_email: typeof parsed.auth_email === "string" ? parsed.auth_email : undefined,
-      auth_role: typeof parsed.auth_role === "string" ? parsed.auth_role : undefined,
+      auth_phone: typeof parsed.auth_phone === "string" ? parsed.auth_phone : undefined,
+      auth_department: typeof parsed.auth_department === "string" ? parsed.auth_department : undefined,
+      auth_role: parsedRole,
+      auth_status: parsedStatus,
     };
     return cachedParsedSettings;
   } catch {

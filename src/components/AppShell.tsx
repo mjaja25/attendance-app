@@ -69,8 +69,10 @@ export function AppShell({
   children,
 }: AppShellProps) {
   const settings = useInstitutionSettings();
-  const { isSyncing } = useAppBootstrap();
+  const { isSyncing, authState } = useAppBootstrap();
   const [internalOpen, setInternalOpen] = useState(false);
+  const pendingAdminCount =
+    authState.user?.role === "admin" ? authState.pendingRequestCount ?? 0 : 0;
 
   const activeTabIdx = Math.max(
     0,
@@ -138,8 +140,18 @@ export function AppShell({
             </span>
             <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#64748B] group-hover:text-[#1A2233] leading-[1.2] mt-0.5 truncate">
               <span className="truncate">
-                {settings.faculty_name || "Set Faculty Name"}
+                {authState.user?.displayName ||
+                  settings.faculty_name ||
+                  "Faculty Account"}
               </span>
+              {pendingAdminCount > 0 && (
+                <span
+                  aria-label={`${pendingAdminCount} pending faculty approval request${pendingAdminCount === 1 ? "" : "s"}`}
+                  className="px-1.5 py-[1px] rounded-[4px] bg-[#FEF5E7] border border-[#F5D0A9] text-[#B45309] text-[9.5px] font-bold tabular-mono leading-[1.2] shrink-0"
+                >
+                  {pendingAdminCount}
+                </span>
+              )}
               <SettingsIcon
                 duotone
                 className="w-[12px] h-[12px] shrink-0 text-[#475569]"

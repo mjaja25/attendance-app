@@ -21,18 +21,18 @@ import {
   seedStarterMasterData,
 } from "@/lib/db";
 import { fetchSharedDepartments, type SharedDepartment } from "@/lib/admin";
+import { buildDepartmentOptions } from "@/lib/departments";
 import {
   DEFAULT_INSTITUTION_SETTINGS,
   updateInstitutionSettings,
 } from "@/lib/settings";
 import {
-  getCloudAuthState,
   isSupabaseConfigured,
   syncBidirectional,
-  type CloudAuthState,
 } from "@/lib/sync";
 import { useInstitutionSettings } from "../FacultyModal";
 import { SettingsIcon, SyncCloudIcon } from "../Icons";
+import { useAppBootstrap } from "../useAppBootstrap";
 
 interface ManageCollegeTabProps {
   onFeedback: (msg: string, isError?: boolean) => void;
@@ -44,6 +44,7 @@ export function ManageCollegeTab({
   onOpenAuthModal,
 }: ManageCollegeTabProps) {
   const settings = useInstitutionSettings();
+  const { authState, refreshAuthState } = useAppBootstrap();
 
   const [collegeName, setCollegeName] = useState(settings.college_name);
   const [departmentName, setDepartmentName] = useState(settings.department_name);
@@ -54,22 +55,26 @@ export function ManageCollegeTab({
   );
   const [syncing, setSyncing] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
-  const [authState, setAuthState] = useState<CloudAuthState>({
-    configured: false,
-    user: null,
-  });
   const [sharedDepartments, setSharedDepartments] = useState<SharedDepartment[]>([]);
 
   useEffect(() => {
-    void getCloudAuthState().then((st) => {
-      setAuthState(st);
-      if (st.user) {
-        void fetchSharedDepartments().then(setSharedDepartments);
-      } else {
-        setSharedDepartments([]);
-      }
-    });
-  }, [settings.auth_email, settings.supabase_url, settings.supabase_anon_key]);
+    setFacultyName(authState.user?.displayName || settings.faculty_name);
+  }, [authState.user?.displayName, settings.faculty_name]);
+
+  useEffect(() => {
+    if (authState.user) {
+      void fetchSharedDepartments().then(setSharedDepartments);
+    } else {
+      setSharedDepartments([]);
+    }
+  }, [authState.user, settings.supabase_url, settings.supabase_anon_key]);
+
+  const departmentOptions = buildDepartmentOptions(
+    sharedDepartments.map((d) => d.name),
+    departmentName
+  );
+  const pendingAdminCount =
+    authState.user?.role === "admin" ? authState.pendingRequestCount ?? 0 : 0;
 
   const pendingCount =
     useLiveQuery(
@@ -82,10 +87,11 @@ export function ManageCollegeTab({
     updateInstitutionSettings({
       college_name: collegeName.trim() || DEFAULT_INSTITUTION_SETTINGS.college_name,
       department_name: departmentName.trim(),
-      faculty_name: facultyName.trim(),
+      faculty_name: authState.user?.displayName || facultyName.trim(),
       supabase_url: supabaseUrl.trim(),
       supabase_anon_key: supabaseAnonKey.trim(),
     });
+    void refreshAuthState({ force: true });
     onFeedback("Institution & faculty settings saved.");
   };
 
@@ -93,8 +99,7 @@ export function ManageCollegeTab({
     setSyncing(true);
     try {
       const res = await syncBidirectional();
-      const nextAuth = await getCloudAuthState();
-      setAuthState(nextAuth);
+      await refreshAuthState({ force: true });
       onFeedback(res.message, res.failedCount > 0);
     } finally {
       setSyncing(false);
@@ -194,60 +199,49 @@ export function ManageCollegeTab({
             />
           </div>
           <div>
-            <label className="block text-[12px] font-semibold text-[#475569] mb-1">
-              Department (Optional)
-            </label>
-            <input
-              type="text"
-              value={departmentName}
-              onChange={(e) => setDepartmentName(e.target.value)}
-              placeholder="Optional — leave blank or pick below"
-              className="w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
-            />
-          </div>
-        </div>
-
-        {sharedDepartments.length > 0 && (
-          <div>
             <label
               htmlFor="shared-dept-select"
               className="block text-[12px] font-semibold text-[#475569] mb-1"
             >
-              Shared Departments
+              Department
             </label>
             <select
               id="shared-dept-select"
-              value={
-                sharedDepartments.some((d) => d.name === departmentName)
-                  ? departmentName
-                  : ""
-              }
+              value={departmentName}
               onChange={(e) => {
                 setDepartmentName(e.target.value);
               }}
               className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
             >
               <option value="">No department selected</option>
-              {sharedDepartments.map((dept) => (
-                <option key={dept.id} value={dept.name}>
-                  {dept.name}
+              {departmentOptions.map((dept) => (
+                <option key={dept} value={dept}>
+                  {dept}
                 </option>
               ))}
             </select>
           </div>
-        )}
+        </div>
 
         <div>
           <label className="block text-[12px] font-semibold text-[#475569] mb-1">
-            Active Faculty Display Name (Audit Stamps & PDF Signature)
+            Active Faculty Display Name (Audit Stamps &amp; PDF Signature)
           </label>
           <input
             type="text"
+            readOnly={Boolean(authState.user)}
             value={facultyName}
             onChange={(e) => setFacultyName(e.target.value)}
-            placeholder="Enter your name (e.g. Ms. A. Lotha)"
-            className="w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
+            placeholder="Stamped from your approved faculty account"
+            className={`w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778] ${
+              authState.user ? "bg-[#F6F8FB] cursor-not-allowed" : "bg-white"
+            }`}
           />
+          {authState.user && (
+            <p className="text-[11.5px] text-[#64748B] mt-1">
+              Stamped automatically from your signed-in approved faculty account.
+            </p>
+          )}
         </div>
 
         {/* Optional Supabase Sync */}
@@ -280,9 +274,14 @@ export function ManageCollegeTab({
                 {authState.user?.role === "admin" && (
                   <Link
                     href="/admin"
-                    className="font-bold text-[#103778] hover:underline"
+                    className="font-bold text-[#103778] hover:underline inline-flex items-center gap-1.5"
                   >
-                    Admin Portal
+                    <span>Admin Portal</span>
+                    {pendingAdminCount > 0 && (
+                      <span className="px-1.5 py-0.5 rounded-[4px] bg-[#FEF5E7] border border-[#F5D0A9] text-[#B45309] text-[10px] font-bold tabular-mono leading-none">
+                        {pendingAdminCount}
+                      </span>
+                    )}
                   </Link>
                 )}
                 {onOpenAuthModal && (

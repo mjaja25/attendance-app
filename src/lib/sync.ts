@@ -1,10 +1,18 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
-import { applyRemoteSyncSnapshot, CollegeAttendanceDB, db } from "./db";
+import {
+  applyRemoteSyncSnapshot,
+  clearAllDatabaseData,
+  CollegeAttendanceDB,
+  db,
+} from "./db";
+import { isValidPhoneNumber, normalizePhoneNumber } from "./departments";
 import { getInstitutionSettings, updateInstitutionSettings } from "./settings";
 import type {
+  AccountStatus,
   AttendanceRecord,
   AttendanceSessionRecord,
   ClassRecord,
+  FacultyRole,
   LockedMonthRecord,
   PeriodRecord,
   RemoteSyncSnapshot,
@@ -60,16 +68,32 @@ function notifySyncStatus(syncing: boolean): void {
   syncStatusListeners.forEach((fn) => fn(syncing));
 }
 
+export type CloudAuthGateStatus =
+  | "unconfigured"
+  | "unauthenticated"
+  | "pending"
+  | "deactivated"
+  | "approved";
+
 export interface CloudAuthUser {
   id: string;
   email: string;
   displayName: string;
-  role: "faculty" | "hod" | "admin";
+  phone: string;
+  departmentName: string;
+  role: FacultyRole;
+  accountStatus: AccountStatus;
 }
 
 export interface CloudAuthState {
   configured: boolean;
+  status: CloudAuthGateStatus;
+  /** Strictly non-null only when status === "approved". */
   user: CloudAuthUser | null;
+  /** Submitted account details when status is "pending" or "deactivated". */
+  profile?: CloudAuthUser | null;
+  needsEmailVerification?: boolean;
+  pendingRequestCount?: number;
 }
 
 export interface SyncRunResult {
@@ -119,69 +143,173 @@ export function getSupabaseClient(): SupabaseClient | null {
   return cachedClient;
 }
 
-export async function getCloudAuthState(): Promise<CloudAuthState> {
+function parseFacultyRole(raw: unknown): FacultyRole {
+  return raw === "admin" || raw === "hod" ? raw : "faculty";
+}
+
+function parseAccountStatus(
+  rawStatus: unknown,
+  rawIsActive: unknown
+): AccountStatus {
+  if (rawStatus === "approved" || rawStatus === "pending" || rawStatus === "deactivated") {
+    return rawStatus;
+  }
+  return rawIsActive === true ? "approved" : "pending";
+}
+
+function persistCachedAuthProfile(profile: CloudAuthUser): void {
+  const current = getInstitutionSettings();
+  updateInstitutionSettings({
+    faculty_name: profile.displayName,
+    department_name: profile.departmentName || current.department_name,
+    auth_user_id: profile.id,
+    auth_email: profile.email,
+    auth_phone: profile.phone,
+    auth_department: profile.departmentName,
+    auth_role: profile.role,
+    auth_status: profile.accountStatus,
+  });
+}
+
+function clearCachedAuthProfile(options?: { clearFacultyName?: boolean }): void {
+  const current = getInstitutionSettings();
+  updateInstitutionSettings({
+    auth_user_id: undefined,
+    auth_email: undefined,
+    auth_phone: undefined,
+    auth_department: undefined,
+    auth_role: undefined,
+    auth_status: undefined,
+    faculty_name: options?.clearFacultyName ? "" : current.faculty_name,
+  });
+}
+
+function buildFallbackProfileFromSession(sessionUser: {
+  id: string;
+  email?: string;
+  user_metadata?: Record<string, unknown>;
+}): CloudAuthUser {
+  const current = getInstitutionSettings();
+  const email = sessionUser.email ?? current.auth_email ?? "";
+  const matchesCached =
+    (current.auth_user_id && current.auth_user_id === sessionUser.id) ||
+    (Boolean(email) && current.auth_email === email);
+
+  const metaName =
+    typeof sessionUser.user_metadata?.display_name === "string"
+      ? sessionUser.user_metadata.display_name.trim()
+      : "";
+  const metaPhone =
+    typeof sessionUser.user_metadata?.phone === "string"
+      ? sessionUser.user_metadata.phone.trim()
+      : "";
+  const metaDept =
+    typeof sessionUser.user_metadata?.department_name === "string"
+      ? sessionUser.user_metadata.department_name.trim()
+      : "";
+
+  const displayName =
+    metaName ||
+    (matchesCached ? current.faculty_name : "") ||
+    email.split("@")[0] ||
+    "Faculty";
+  const phone = (matchesCached ? current.auth_phone : "") || metaPhone;
+  const departmentName =
+    (matchesCached ? current.auth_department || current.department_name : "") ||
+    metaDept;
+  const role: FacultyRole = matchesCached
+    ? parseFacultyRole(current.auth_role)
+    : "faculty";
+  const accountStatus: AccountStatus = matchesCached
+    ? current.auth_status ?? (current.auth_email === email ? "approved" : "pending")
+    : "pending";
+
+  return {
+    id: sessionUser.id,
+    email,
+    displayName,
+    phone,
+    departmentName,
+    role,
+    accountStatus,
+  };
+}
+
+function toCloudAuthStateFromProfile(
+  profile: CloudAuthUser,
+  pendingRequestCount?: number
+): CloudAuthState {
+  if (profile.accountStatus === "approved") {
+    return {
+      configured: true,
+      status: "approved",
+      user: profile,
+      profile,
+      pendingRequestCount,
+    };
+  }
+  return {
+    configured: true,
+    status: profile.accountStatus === "deactivated" ? "deactivated" : "pending",
+    user: null,
+    profile,
+  };
+}
+
+export async function getUnsyncedQueueCount(
+  database: CollegeAttendanceDB = db
+): Promise<number> {
+  return database.sync_queue.where("status").anyOf(["pending", "error"]).count();
+}
+
+export async function getCloudAuthState(options?: {
+  forceRefresh?: boolean;
+}): Promise<CloudAuthState> {
   const client = getSupabaseClient();
   if (!client) {
-    return { configured: false, user: null };
+    return { configured: false, status: "unconfigured", user: null };
   }
 
   const { data } = await client.auth.getSession();
   const sessionUser = data.session?.user;
   if (!sessionUser) {
-    return { configured: true, user: null };
+    return { configured: true, status: "unauthenticated", user: null };
   }
 
+  const fallback = buildFallbackProfileFromSession(sessionUser);
   const currentSettings = getInstitutionSettings();
-  const sessionEmail = sessionUser.email ?? currentSettings.auth_email ?? "";
-  let fallbackName =
-    (sessionUser.user_metadata?.display_name as string | undefined)?.trim() ||
-    currentSettings.faculty_name ||
-    sessionUser.email?.split("@")[0] ||
-    "Faculty";
-  let role: "faculty" | "hod" | "admin" =
-    currentSettings.auth_role === "hod" || currentSettings.auth_role === "admin"
-      ? currentSettings.auth_role
-      : "faculty";
-
-  const needsProfileSync =
-    Boolean(sessionEmail) && currentSettings.auth_email !== sessionEmail;
   const isOnline = typeof navigator === "undefined" || navigator.onLine;
+  const needsProfileSync =
+    Boolean(options?.forceRefresh) ||
+    !currentSettings.auth_status ||
+    currentSettings.auth_user_id !== sessionUser.id ||
+    currentSettings.auth_email !== fallback.email;
+
   if (needsProfileSync && isOnline) {
     try {
-      const profile = await ensureAndLoadFacultyProfile(
-        client,
-        sessionUser.id,
-        sessionEmail,
-        fallbackName
-      );
-      fallbackName = profile.displayName;
-      role = profile.role;
-      updateInstitutionSettings({
-        faculty_name: profile.displayName,
-        department_name:
-          profile.departmentName ?? currentSettings.department_name,
-        auth_email: sessionEmail,
-        auth_role: profile.role,
-      });
-    } catch (err) {
-      if (
-        err instanceof Error &&
-        err.message.toLowerCase().includes("deactivated")
-      ) {
-        return { configured: true, user: null };
-      }
+      return await refreshLiveCloudProfile(client);
+    } catch {
+      return toCloudAuthStateFromProfile(fallback);
     }
   }
 
-  return {
-    configured: true,
-    user: {
-      id: sessionUser.id,
-      email: sessionEmail,
-      displayName: fallbackName,
-      role,
-    },
-  };
+  if (fallback.accountStatus === "approved" && fallback.role === "admin" && isOnline) {
+    const pendingRequestCount = await fetchPendingRequestCountQuiet(client);
+    return toCloudAuthStateFromProfile(fallback, pendingRequestCount);
+  }
+
+  return toCloudAuthStateFromProfile(fallback);
+}
+
+async function fetchPendingRequestCountQuiet(
+  client: SupabaseClient
+): Promise<number | undefined> {
+  const { count, error } = await client
+    .from("faculty_profiles")
+    .select("id", { count: "exact", head: true })
+    .eq("account_status", "pending");
+  if (error) return undefined;
+  return count ?? 0;
 }
 
 export async function refreshLiveCloudProfile(
@@ -189,95 +317,131 @@ export async function refreshLiveCloudProfile(
 ): Promise<CloudAuthState> {
   const client = clientOverride ?? getSupabaseClient();
   if (!client) {
-    return { configured: false, user: null };
+    return { configured: false, status: "unconfigured", user: null };
   }
 
   const { data } = await client.auth.getSession();
   const sessionUser = data.session?.user;
   if (!sessionUser) {
-    return { configured: true, user: null };
+    return { configured: true, status: "unauthenticated", user: null };
   }
 
-  const currentSettings = getInstitutionSettings();
-  const sessionEmail = sessionUser.email ?? currentSettings.auth_email ?? "";
-  const fallbackName =
-    (sessionUser.user_metadata?.display_name as string | undefined)?.trim() ||
-    currentSettings.faculty_name ||
-    sessionEmail.split("@")[0] ||
-    "Faculty";
+  const fallback = buildFallbackProfileFromSession(sessionUser);
+  const loaded = await loadLiveFacultyProfile(client, sessionUser, fallback);
+  if (!loaded) {
+    await signOutFaculty({ clearLocalCache: false });
+    return { configured: true, status: "unauthenticated", user: null };
+  }
 
-  const profile = await ensureAndLoadFacultyProfile(
-    client,
-    sessionUser.id,
-    sessionEmail,
-    fallbackName
+  persistCachedAuthProfile(loaded);
+
+  const pendingRequestCount =
+    loaded.accountStatus === "approved" && loaded.role === "admin"
+      ? await fetchPendingRequestCountQuiet(client)
+      : undefined;
+
+  return toCloudAuthStateFromProfile(loaded, pendingRequestCount);
+}
+
+async function loadLiveFacultyProfile(
+  client: SupabaseClient,
+  sessionUser: { id: string; email?: string; user_metadata?: Record<string, unknown> },
+  fallback: CloudAuthUser
+): Promise<CloudAuthUser | null> {
+  const { data: profile, error } = await client
+    .from("faculty_profiles")
+    .select("display_name, phone, department_name, role, is_active, account_status")
+    .eq("id", sessionUser.id)
+    .maybeSingle();
+
+  if (error) {
+    // Graceful error hint if the latest migration hasn't been applied yet
+    const msg = error.message.toLowerCase();
+    if (msg.includes("account_status") || msg.includes("phone")) {
+      const legacy = await client
+        .from("faculty_profiles")
+        .select("display_name, department_name, role, is_active")
+        .eq("id", sessionUser.id)
+        .maybeSingle();
+      if (legacy.error) throw new Error(legacy.error.message);
+      if (!legacy.data) {
+        return handleMissingProfileRow(client, sessionUser, fallback);
+      }
+      const role = parseFacultyRole(legacy.data.role);
+      const accountStatus: AccountStatus =
+        legacy.data.is_active === true ? "approved" : "pending";
+      return {
+        id: sessionUser.id,
+        email: sessionUser.email ?? fallback.email,
+        displayName: legacy.data.display_name || fallback.displayName,
+        phone: fallback.phone,
+        departmentName: legacy.data.department_name || fallback.departmentName,
+        role,
+        accountStatus,
+      };
+    }
+    throw new Error(error.message);
+  }
+
+  if (!profile) {
+    return handleMissingProfileRow(client, sessionUser, fallback);
+  }
+
+  const role = parseFacultyRole(profile.role);
+  const accountStatus = parseAccountStatus(
+    profile.account_status,
+    profile.is_active
   );
-  updateInstitutionSettings({
-    faculty_name: profile.displayName,
-    department_name: profile.departmentName ?? currentSettings.department_name,
-    auth_email: sessionEmail,
-    auth_role: profile.role,
-  });
-
   return {
-    configured: true,
-    user: {
-      id: sessionUser.id,
-      email: sessionEmail,
-      displayName: profile.displayName,
-      role: profile.role,
-    },
+    id: sessionUser.id,
+    email: sessionUser.email ?? fallback.email,
+    displayName: profile.display_name || fallback.displayName,
+    phone: typeof profile.phone === "string" ? profile.phone : fallback.phone,
+    departmentName:
+      typeof profile.department_name === "string"
+        ? profile.department_name
+        : fallback.departmentName,
+    role,
+    accountStatus,
   };
 }
 
-async function ensureAndLoadFacultyProfile(
+async function handleMissingProfileRow(
   client: SupabaseClient,
-  userId: string,
-  email: string,
-  fallbackDisplayName: string
-): Promise<{ displayName: string; role: "faculty" | "hod" | "admin"; departmentName?: string }> {
-  const { data: profile } = await client
-    .from("faculty_profiles")
-    .select("display_name, role, department_name, is_active")
-    .eq("id", userId)
-    .maybeSingle();
-
-  if (profile) {
-    if (profile.is_active === false) {
-      await client.auth.signOut();
-      throw new Error(
-        "Your account is pending approval by the college administrator (or has been deactivated)."
-      );
-    }
-    const role =
-      profile.role === "hod" || profile.role === "admin"
-        ? profile.role
-        : "faculty";
-    return {
-      displayName: profile.display_name || fallbackDisplayName,
-      role,
-      departmentName: profile.department_name || undefined,
-    };
+  sessionUser: { id: string; email?: string; user_metadata?: Record<string, unknown> },
+  fallback: CloudAuthUser
+): Promise<CloudAuthUser | null> {
+  // Confirm the Auth user still exists; if deleted by an admin, sign out cleanly.
+  const { data: verifiedUser, error: userErr } = await client.auth.getUser();
+  if (userErr || !verifiedUser.user) {
+    return null;
   }
 
-  // Fallback insert for accounts without a profile row always starts pending (is_active: false)
-  await client.from("faculty_profiles").insert({
-    id: userId,
-    email: email.trim().toLowerCase(),
-    display_name: fallbackDisplayName,
+  const { error: insertErr } = await client.from("faculty_profiles").insert({
+    id: sessionUser.id,
+    email: (sessionUser.email ?? fallback.email).trim().toLowerCase(),
+    display_name: fallback.displayName,
+    phone: fallback.phone,
+    department_name: fallback.departmentName,
     role: "faculty",
     is_active: false,
+    account_status: "pending",
   });
-  await client.auth.signOut();
-  throw new Error(
-    "Your account has been created and is pending approval by the college administrator."
-  );
+  if (insertErr) {
+    throw new Error(insertErr.message);
+  }
+
+  return {
+    ...fallback,
+    role: "faculty",
+    accountStatus: "pending",
+  };
 }
 
 export async function signInFaculty(
   email: string,
   password: string
-): Promise<CloudAuthUser> {
+): Promise<CloudAuthState> {
   const client = getSupabaseClient();
   if (!client) {
     throw new Error("Supabase URL and Anon Key are not configured.");
@@ -291,46 +455,124 @@ export async function signInFaculty(
     throw new Error(error?.message ?? "Sign in failed.");
   }
 
-  const settings = getInstitutionSettings();
-  const fallbackName =
-    (data.user.user_metadata?.display_name as string | undefined)?.trim() ||
-    data.user.email?.split("@")[0] ||
-    settings.faculty_name;
+  const fallback = buildFallbackProfileFromSession(data.user);
+  const loaded = await loadLiveFacultyProfile(client, data.user, fallback);
+  if (!loaded) {
+    await signOutFaculty({ clearLocalCache: false });
+    throw new Error("This account has been removed by the college administrator.");
+  }
 
-  const profile = await ensureAndLoadFacultyProfile(
-    client,
-    data.user.id,
-    data.user.email ?? email.trim(),
-    fallbackName
-  );
+  persistCachedAuthProfile(loaded);
 
-  updateInstitutionSettings({
-    faculty_name: profile.displayName,
-    department_name: profile.departmentName ?? settings.department_name,
-    auth_email: data.user.email ?? email.trim(),
-    auth_role: profile.role,
+  if (loaded.accountStatus === "approved") {
+    void syncBidirectional().catch(() => undefined);
+    const pendingRequestCount =
+      loaded.role === "admin"
+        ? await fetchPendingRequestCountQuiet(client)
+        : undefined;
+    return toCloudAuthStateFromProfile(loaded, pendingRequestCount);
+  }
+
+  return toCloudAuthStateFromProfile(loaded);
+}
+
+export async function signUpFacultyRequest(params: {
+  displayName: string;
+  phone: string;
+  email: string;
+  departmentName: string;
+  password: string;
+}): Promise<CloudAuthState> {
+  const client = getSupabaseClient();
+  if (!client) {
+    throw new Error("Supabase URL and Anon Key are not configured.");
+  }
+
+  const trimmedName = params.displayName.trim();
+  if (!trimmedName) {
+    throw new Error("Enter your full name.");
+  }
+  const normalizedPhone = normalizePhoneNumber(params.phone);
+  if (!isValidPhoneNumber(normalizedPhone)) {
+    throw new Error("Enter a valid phone number (7–15 digits).");
+  }
+  const normalizedEmail = params.email.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+    throw new Error("Enter a valid email address.");
+  }
+  const trimmedDept = params.departmentName.trim();
+  if (!trimmedDept) {
+    throw new Error("Select your department from the list.");
+  }
+  if (params.password.length < 6) {
+    throw new Error("Password must be at least 6 characters long.");
+  }
+
+  const { data, error } = await client.auth.signUp({
+    email: normalizedEmail,
+    password: params.password,
+    options: {
+      data: {
+        display_name: trimmedName,
+        phone: normalizedPhone,
+        department_name: trimmedDept,
+      },
+    },
   });
 
-  // Trigger non-blocking bidirectional sync right after signing in
-  void syncBidirectional().catch(() => undefined);
+  if (error) {
+    throw new Error(error.message);
+  }
+  if (!data.user) {
+    throw new Error("Could not submit approval request. Please try again.");
+  }
+  if (Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+    throw new Error(
+      "An account with this email already exists. Please switch to Sign In."
+    );
+  }
+
+  const pendingProfile: CloudAuthUser = {
+    id: data.user.id,
+    email: normalizedEmail,
+    displayName: trimmedName,
+    phone: normalizedPhone,
+    departmentName: trimmedDept,
+    role: "faculty",
+    accountStatus: "pending",
+  };
+
+  if (data.session) {
+    persistCachedAuthProfile(pendingProfile);
+    return {
+      configured: true,
+      status: "pending",
+      user: null,
+      profile: pendingProfile,
+      needsEmailVerification: false,
+    };
+  }
 
   return {
-    id: data.user.id,
-    email: data.user.email ?? email.trim(),
-    displayName: profile.displayName,
-    role: profile.role,
+    configured: true,
+    status: "pending",
+    user: null,
+    profile: pendingProfile,
+    needsEmailVerification: true,
   };
 }
 
-export async function signOutFaculty(): Promise<void> {
+export async function signOutFaculty(options?: {
+  clearLocalCache?: boolean;
+}): Promise<void> {
   const client = getSupabaseClient();
   if (client) {
     await client.auth.signOut();
   }
-  updateInstitutionSettings({
-    auth_email: undefined,
-    auth_role: undefined,
-  });
+  clearCachedAuthProfile({ clearFacultyName: true });
+  if (options?.clearLocalCache) {
+    await clearAllDatabaseData(db);
+  }
 }
 
 export function sortAndDedupeSyncQueue(items: SyncQueueItem[]): {
@@ -647,6 +889,23 @@ export async function syncBidirectional(): Promise<SyncRunResult> {
         failedCount: 0,
         remainingPending: pendingCount,
         message: "Sign in with your faculty account to sync with college cloud.",
+      };
+    }
+
+    const currentSettings = getInstitutionSettings();
+    if (
+      currentSettings.auth_status &&
+      currentSettings.auth_status !== "approved"
+    ) {
+      return {
+        configured: true,
+        authenticated: false,
+        online: true,
+        pushedCount: 0,
+        pulledCount: 0,
+        failedCount: 0,
+        remainingPending: pendingCount,
+        message: "Account approval is required before syncing with college cloud.",
       };
     }
 
