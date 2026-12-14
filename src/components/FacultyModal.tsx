@@ -11,6 +11,7 @@ import {
 } from "@/lib/settings";
 import {
   getCloudAuthState,
+  refreshLiveCloudProfile,
   signInFaculty,
   signOutFaculty,
   signUpFaculty,
@@ -59,7 +60,16 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
     if (!open) return;
     setAuthError(null);
     setAuthInfo(null);
-    void getCloudAuthState().then(setAuthState);
+    void getCloudAuthState().then((st) => {
+      setAuthState(st);
+      if (st.user && (typeof navigator === "undefined" || navigator.onLine)) {
+        void refreshLiveCloudProfile()
+          .then(setAuthState)
+          .catch(() => {
+            void getCloudAuthState().then(setAuthState);
+          });
+      }
+    });
   }, [open]);
 
   if (!open) return null;
@@ -96,7 +106,12 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
         setPassword("");
         if (res.needsEmailConfirmation) {
           setAuthInfo(
-            "Verification email sent. Confirm your email address, then sign in."
+            "Verification email sent. Pre-approved emails activate right after confirming; others appear in the Admin Portal for approval."
+          );
+          setAuthMode("signin");
+        } else if (res.pendingApproval) {
+          setAuthInfo(
+            "Account request submitted. Waiting for approval by the college administrator before you can sync."
           );
           setAuthMode("signin");
         } else {
@@ -225,6 +240,16 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
                     <span>Sign Out</span>
                   </button>
                 </div>
+
+                {authState.user.role === "admin" && (
+                  <Link
+                    href="/admin"
+                    onClick={onClose}
+                    className="w-full h-9 rounded-[4px] border border-[#CBD5E1] bg-[#F6F8FB] hover:bg-[#EDF2F9] text-[#103778] text-[12.5px] font-bold inline-flex items-center justify-center"
+                  >
+                    Open Admin Portal →
+                  </Link>
+                )}
               </div>
             ) : (
               <form onSubmit={handleCloudAuthSubmit} className="space-y-2.5">

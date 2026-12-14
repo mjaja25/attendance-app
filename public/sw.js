@@ -5,6 +5,7 @@ const PRECACHE_URLS = [
   "/absentees",
   "/monthly",
   "/manage",
+  "/admin",
   "/manifest.webmanifest",
   "/icons/mtc-logo.png",
   "/icons/favicon-32.png",

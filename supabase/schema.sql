@@ -5,16 +5,23 @@ create schema if not exists private;
 revoke all on schema private from public, anon, authenticated;
 
 -- 1. Faculty Profiles (linked to Supabase Auth users)
+-- New accounts default to is_active = false (Pending Approval) until an Admin approves
+-- them in the built-in /admin portal or their verified email matches approved_faculty_emails.
+-- First-time bootstrap (run once in Supabase SQL Editor after creating your own account):
+--   update public.faculty_profiles set role = 'admin', is_active = true where lower(email) = 'you@example.com';
 create table if not exists public.faculty_profiles (
   id uuid primary key references auth.users(id) on delete cascade,
   email text not null default '',
   display_name text not null,
   department_name text not null default 'Wokha, Nagaland • Estd. 1974',
   role text not null default 'faculty' check (role in ('faculty', 'hod', 'admin')),
-  is_active boolean not null default true,
+  is_active boolean not null default false,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+-- Ensure pre-existing deployments switch default for new inserts to pending (false)
+alter table public.faculty_profiles alter column is_active set default false;
 
 alter table public.faculty_profiles enable row level security;
 revoke all on public.faculty_profiles from public, anon;
@@ -93,6 +100,19 @@ begin
       raise exception 'Only administrators can modify faculty role or active status.';
     end if;
   end if;
+
+  if old.role = 'admin' and old.is_active = true and (new.role <> 'admin' or new.is_active = false) then
+    if not exists (
+      select 1
+      from public.faculty_profiles fp
+      where fp.id <> old.id
+        and fp.role = 'admin'
+        and fp.is_active = true
+    ) then
+      raise exception 'Cannot deactivate or demote the last active administrator.';
+    end if;
+  end if;
+
   new.updated_at := now();
   return new;
 end;
@@ -103,12 +123,39 @@ create trigger guard_faculty_profile_privileges
   before update on public.faculty_profiles
   for each row execute function private.guard_faculty_profile_privileges();
 
+-- 1b. Pre-Approved Faculty Email Allowlist (Admin-only management via /admin)
+create table if not exists public.approved_faculty_emails (
+  email text primary key,
+  department_name text not null default '',
+  role text not null default 'faculty' check (role in ('faculty', 'hod', 'admin')),
+  notes text not null default '',
+  added_by text not null default 'Admin',
+  created_at timestamptz not null default now(),
+  check (email = lower(trim(email)))
+);
+
+alter table public.approved_faculty_emails enable row level security;
+revoke all on public.approved_faculty_emails from public, anon;
+grant select, insert, update, delete on public.approved_faculty_emails to authenticated;
+
+drop policy if exists "approved_emails_admin_all" on public.approved_faculty_emails;
+create policy "approved_emails_admin_all"
+  on public.approved_faculty_emails
+  for all
+  to authenticated
+  using ((select private.is_admin_faculty()))
+  with check ((select private.is_admin_faculty()));
+
 drop policy if exists "faculty_profiles_select" on public.faculty_profiles;
 create policy "faculty_profiles_select"
   on public.faculty_profiles
   for select
   to authenticated
-  using ((select auth.uid()) = id or (select private.is_active_faculty()));
+  using (
+    (select auth.uid()) = id
+    or (select private.is_admin_faculty())
+    or (is_active = true and (select private.is_active_faculty()))
+  );
 
 drop policy if exists "faculty_profiles_insert_self" on public.faculty_profiles;
 create policy "faculty_profiles_insert_self"
@@ -118,7 +165,7 @@ create policy "faculty_profiles_insert_self"
   with check (
     (select auth.uid()) = id
     and role = 'faculty'
-    and is_active = true
+    and is_active = false
   );
 
 drop policy if exists "faculty_profiles_update_self" on public.faculty_profiles;
@@ -132,25 +179,87 @@ create policy "faculty_profiles_update_self"
     and (select private.unchanged_faculty_privileges(id, role, is_active))
   );
 
+drop policy if exists "faculty_profiles_update_admin" on public.faculty_profiles;
+create policy "faculty_profiles_update_admin"
+  on public.faculty_profiles
+  for update
+  to authenticated
+  using ((select private.is_admin_faculty()))
+  with check ((select private.is_admin_faculty()));
+
 create or replace function private.handle_new_faculty_user()
 returns trigger
 language plpgsql
 security definer
 set search_path = ''
 as $$
+declare
+  normalized_email text := lower(trim(coalesce(new.email, '')));
+  allow_row public.approved_faculty_emails%rowtype;
+  auto_activate boolean := false;
+  assigned_role text := 'faculty';
+  assigned_dept text := 'Wokha, Nagaland • Estd. 1974';
 begin
-  insert into public.faculty_profiles (id, email, display_name, role, is_active)
+  -- Only auto-activate immediately when email ownership is already confirmed AND email is allowlisted
+  if new.email_confirmed_at is not null and normalized_email <> '' then
+    select * into allow_row
+    from public.approved_faculty_emails
+    where email = normalized_email;
+    if found then
+      auto_activate := true;
+      assigned_role := allow_row.role;
+      if nullif(trim(allow_row.department_name), '') is not null then
+        assigned_dept := trim(allow_row.department_name);
+      end if;
+    end if;
+  end if;
+
+  insert into public.faculty_profiles (id, email, display_name, department_name, role, is_active)
   values (
     new.id,
-    coalesce(new.email, ''),
+    normalized_email,
     coalesce(
       nullif(trim(new.raw_user_meta_data ->> 'display_name'), ''),
-      split_part(coalesce(new.email, 'Faculty'), '@', 1)
+      split_part(coalesce(normalized_email, 'Faculty'), '@', 1)
     ),
-    'faculty',
-    true
+    assigned_dept,
+    assigned_role,
+    auto_activate
   )
   on conflict (id) do nothing;
+  return new;
+end;
+$$;
+
+create or replace function private.activate_verified_approved_faculty()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  normalized_email text := lower(trim(coalesce(new.email, '')));
+  allow_row public.approved_faculty_emails%rowtype;
+begin
+  if old.email_confirmed_at is null and new.email_confirmed_at is not null and normalized_email <> '' then
+    select * into allow_row
+    from public.approved_faculty_emails
+    where email = normalized_email;
+    if found then
+      update public.faculty_profiles
+      set
+        is_active = true,
+        role = allow_row.role,
+        department_name = case
+          when nullif(trim(allow_row.department_name), '') is not null
+            then trim(allow_row.department_name)
+          else department_name
+        end,
+        updated_at = now()
+      where id = new.id
+        and is_active = false;
+    end if;
+  end if;
   return new;
 end;
 $$;
@@ -160,17 +269,22 @@ create trigger on_auth_user_created_faculty
   after insert on auth.users
   for each row execute function private.handle_new_faculty_user();
 
--- Backfill any pre-existing auth users
+drop trigger if exists on_auth_user_confirmed_faculty on auth.users;
+create trigger on_auth_user_confirmed_faculty
+  after update of email_confirmed_at on auth.users
+  for each row execute function private.activate_verified_approved_faculty();
+
+-- Backfill any pre-existing auth users as pending unless already present
 insert into public.faculty_profiles (id, email, display_name, role, is_active)
 select
   u.id,
-  coalesce(u.email, ''),
+  lower(trim(coalesce(u.email, ''))),
   coalesce(
     nullif(trim(u.raw_user_meta_data ->> 'display_name'), ''),
     split_part(coalesce(u.email, 'Faculty'), '@', 1)
   ),
   'faculty',
-  true
+  false
 from auth.users u
 on conflict (id) do nothing;
 

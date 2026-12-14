@@ -35,6 +35,15 @@ import {
   upsertPeriod,
 } from "@/lib/db";
 import {
+  addApprovedFacultyEmail,
+  canMutateAdminStatus,
+  fetchAdminPortalData,
+  isValidEmailAddress,
+  normalizeApprovedEmail,
+  updateFacultyAccount,
+  type AdminFacultyProfile,
+} from "@/lib/admin";
+import {
   pullFromSupabase,
   pushPendingQueue,
   resolveEmailRedirectTo,
@@ -1935,5 +1944,185 @@ describe("Leave Remarks & PDF Remarks Rendering", () => {
     expect(serialized).toContain("Medical (Counted Present)");
     expect(serialized).toContain('"Counted Present"');
     expect(serialized).not.toContain("Ignored note");
+  });
+});
+
+describe("Built-in Admin Portal Helpers & Access Control", () => {
+  const baseProfiles: AdminFacultyProfile[] = [
+    {
+      id: "u-admin-1",
+      email: "admin@example.com",
+      display_name: "Principal",
+      department_name: "Wokha, Nagaland • Estd. 1974",
+      role: "admin",
+      is_active: true,
+      created_at: "2026-01-01T00:00:00.000Z",
+      updated_at: "2026-01-01T00:00:00.000Z",
+    },
+    {
+      id: "u-fac-1",
+      email: "teacher@example.com",
+      display_name: "Teacher One",
+      department_name: "Department of English",
+      role: "faculty",
+      is_active: false,
+      created_at: "2026-01-02T00:00:00.000Z",
+      updated_at: "2026-01-02T00:00:00.000Z",
+    },
+  ];
+
+  it("normalizes and validates emails for the pre-approved allowlist", () => {
+    expect(normalizeApprovedEmail("  Teacher@Gmail.COM  ")).toBe("teacher@gmail.com");
+    expect(isValidEmailAddress("teacher@gmail.com")).toBe(true);
+    expect(isValidEmailAddress("not-an-email")).toBe(false);
+    expect(isValidEmailAddress("  ")).toBe(false);
+  });
+
+  it("guards against demoting or deactivating the last active administrator", () => {
+    expect(canMutateAdminStatus(baseProfiles, "u-admin-1", "faculty", true)).toBe(false);
+    expect(canMutateAdminStatus(baseProfiles, "u-admin-1", "admin", false)).toBe(false);
+    expect(canMutateAdminStatus(baseProfiles, "u-admin-1", "admin", true)).toBe(true);
+    expect(canMutateAdminStatus(baseProfiles, "u-fac-1", "faculty", true)).toBe(true);
+
+    const withTwoAdmins: AdminFacultyProfile[] = [
+      ...baseProfiles,
+      {
+        id: "u-admin-2",
+        email: "vp@example.com",
+        display_name: "Vice Principal",
+        department_name: "Wokha, Nagaland • Estd. 1974",
+        role: "admin",
+        is_active: true,
+        created_at: "2026-01-03T00:00:00.000Z",
+        updated_at: "2026-01-03T00:00:00.000Z",
+      },
+    ];
+    expect(canMutateAdminStatus(withTwoAdmins, "u-admin-1", "hod", true)).toBe(true);
+    expect(canMutateAdminStatus(withTwoAdmins, "u-admin-1", "admin", false)).toBe(true);
+  });
+
+  it("enforces live admin verification in fetchAdminPortalData and blocks unsafe updates", async () => {
+    const makeMockClient = (opts: {
+      user: { id: string; email: string } | null;
+      ownProfile: AdminFacultyProfile | null;
+    }) =>
+      ({
+        auth: {
+          getSession: async () => ({
+            data: { session: opts.user ? { user: opts.user } : null },
+            error: null,
+          }),
+        },
+        from: (table: string) => ({
+          select: () => {
+            const state: { eqVal?: string } = {};
+            const chain = {
+              eq: (_col: string, val: string) => {
+                state.eqVal = val;
+                return chain;
+              },
+              maybeSingle: async () => ({
+                data: table === "faculty_profiles" ? opts.ownProfile : null,
+                error: null,
+              }),
+              order: () => chain,
+              then: (resolve: (val: { data: unknown[]; error: null }) => void) => {
+                if (table === "faculty_profiles") {
+                  resolve({ data: baseProfiles, error: null });
+                } else {
+                  resolve({
+                    data: [
+                      {
+                        email: "invite@gmail.com",
+                        department_name: "Department of History",
+                        role: "faculty",
+                        notes: "",
+                        added_by: "Principal",
+                        created_at: "2026-01-03T00:00:00.000Z",
+                      },
+                    ],
+                    error: null,
+                  });
+                }
+              },
+            };
+            return chain;
+          },
+          upsert: (payload: Record<string, unknown>) => ({
+            select: () => ({
+              single: async () => ({
+                data: { ...payload, created_at: "2026-01-04T00:00:00.000Z" },
+                error: null,
+              }),
+            }),
+          }),
+          update: () => ({
+            eq: async () => ({ error: null }),
+          }),
+        }),
+      }) as unknown as SupabaseClient;
+
+    const unauth = await fetchAdminPortalData(
+      makeMockClient({ user: null, ownProfile: null })
+    );
+    expect(unauth.status).toBe("unauthenticated");
+
+    const nonAdmin = await fetchAdminPortalData(
+      makeMockClient({
+        user: { id: "u-fac-1", email: "teacher@example.com" },
+        ownProfile: { ...baseProfiles[1]!, is_active: true },
+      })
+    );
+    expect(nonAdmin.status).toBe("forbidden");
+
+    const okRes = await fetchAdminPortalData(
+      makeMockClient({
+        user: { id: "u-admin-1", email: "admin@example.com" },
+        ownProfile: baseProfiles[0]!,
+      })
+    );
+    expect(okRes.status).toBe("ok");
+    if (okRes.status === "ok") {
+      expect(okRes.profiles).toHaveLength(2);
+      expect(okRes.allowlist).toHaveLength(1);
+    }
+
+    await expect(
+      updateFacultyAccount(
+        {
+          id: "u-admin-1",
+          role: "faculty",
+          is_active: false,
+          department_name: "Wokha, Nagaland • Estd. 1974",
+        },
+        baseProfiles,
+        makeMockClient({ user: { id: "u-admin-1", email: "admin@example.com" }, ownProfile: baseProfiles[0]! })
+      )
+    ).rejects.toThrow("last active administrator");
+
+    await expect(
+      addApprovedFacultyEmail(
+        {
+          email: "bad-email",
+          department_name: "Department of English",
+          role: "faculty",
+          added_by: "Principal",
+        },
+        makeMockClient({ user: { id: "u-admin-1", email: "admin@example.com" }, ownProfile: baseProfiles[0]! })
+      )
+    ).rejects.toThrow("valid faculty email");
+
+    const added = await addApprovedFacultyEmail(
+      {
+        email: "  New.Teacher@Gmail.COM ",
+        department_name: "Department of Sociology",
+        role: "hod",
+        notes: "Joined Dec",
+        added_by: "Principal",
+      },
+      makeMockClient({ user: { id: "u-admin-1", email: "admin@example.com" }, ownProfile: baseProfiles[0]! })
+    );
+    expect(added.email).toBe("new.teacher@gmail.com");
+    expect(added.role).toBe("hod");
   });
 });

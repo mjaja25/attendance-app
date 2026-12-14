@@ -191,6 +191,52 @@ export async function getCloudAuthState(): Promise<CloudAuthState> {
   };
 }
 
+export async function refreshLiveCloudProfile(
+  clientOverride?: SupabaseClient
+): Promise<CloudAuthState> {
+  const client = clientOverride ?? getSupabaseClient();
+  if (!client) {
+    return { configured: false, user: null };
+  }
+
+  const { data } = await client.auth.getSession();
+  const sessionUser = data.session?.user;
+  if (!sessionUser) {
+    return { configured: true, user: null };
+  }
+
+  const currentSettings = getInstitutionSettings();
+  const sessionEmail = sessionUser.email ?? currentSettings.auth_email ?? "";
+  const fallbackName =
+    (sessionUser.user_metadata?.display_name as string | undefined)?.trim() ||
+    currentSettings.faculty_name ||
+    sessionEmail.split("@")[0] ||
+    "Faculty";
+
+  const profile = await ensureAndLoadFacultyProfile(
+    client,
+    sessionUser.id,
+    sessionEmail,
+    fallbackName
+  );
+  updateInstitutionSettings({
+    faculty_name: profile.displayName,
+    department_name: profile.departmentName ?? currentSettings.department_name,
+    auth_email: sessionEmail,
+    auth_role: profile.role,
+  });
+
+  return {
+    configured: true,
+    user: {
+      id: sessionUser.id,
+      email: sessionEmail,
+      displayName: profile.displayName,
+      role: profile.role,
+    },
+  };
+}
+
 async function ensureAndLoadFacultyProfile(
   client: SupabaseClient,
   userId: string,
@@ -206,7 +252,9 @@ async function ensureAndLoadFacultyProfile(
   if (profile) {
     if (profile.is_active === false) {
       await client.auth.signOut();
-      throw new Error("This faculty account is deactivated. Contact your HOD or admin.");
+      throw new Error(
+        "Your account is pending approval by the college administrator (or has been deactivated)."
+      );
     }
     const role =
       profile.role === "hod" || profile.role === "admin"
@@ -219,15 +267,18 @@ async function ensureAndLoadFacultyProfile(
     };
   }
 
-  // Ensure profile exists for newly invited/created user
+  // Fallback insert for accounts without a profile row always starts pending (is_active: false)
   await client.from("faculty_profiles").insert({
     id: userId,
-    email,
+    email: email.trim().toLowerCase(),
     display_name: fallbackDisplayName,
     role: "faculty",
-    is_active: true,
+    is_active: false,
   });
-  return { displayName: fallbackDisplayName, role: "faculty" };
+  await client.auth.signOut();
+  throw new Error(
+    "Your account has been created and is pending approval by the college administrator."
+  );
 }
 
 export async function signInFaculty(
@@ -283,14 +334,18 @@ export async function signUpFaculty(
   password: string,
   displayName: string,
   clientOverride?: SupabaseClient
-): Promise<{ needsEmailConfirmation: boolean; user: CloudAuthUser | null }> {
+): Promise<{
+  needsEmailConfirmation: boolean;
+  pendingApproval: boolean;
+  user: CloudAuthUser | null;
+}> {
   const client = clientOverride ?? getSupabaseClient();
   if (!client) {
     throw new Error("Supabase URL and Anon Key are not configured.");
   }
 
   const cleanName = displayName.trim();
-  const cleanEmail = email.trim();
+  const cleanEmail = email.trim().toLowerCase();
   if (!cleanName || !cleanEmail || password.length < 6) {
     throw new Error("Provide Display Name, Email, and a password (6+ characters).");
   }
@@ -309,31 +364,47 @@ export async function signUpFaculty(
   }
 
   if (!data.session || !data.user) {
-    return { needsEmailConfirmation: true, user: null };
+    return { needsEmailConfirmation: true, pendingApproval: true, user: null };
   }
 
-  const profile = await ensureAndLoadFacultyProfile(
-    client,
-    data.user.id,
-    cleanEmail,
-    cleanName
-  );
-  updateInstitutionSettings({
-    faculty_name: profile.displayName,
-    auth_email: cleanEmail,
-    auth_role: profile.role,
-  });
-  void syncBidirectional().catch(() => undefined);
+  try {
+    const profile = await ensureAndLoadFacultyProfile(
+      client,
+      data.user.id,
+      cleanEmail,
+      cleanName
+    );
+    updateInstitutionSettings({
+      faculty_name: profile.displayName,
+      department_name: profile.departmentName ?? getInstitutionSettings().department_name,
+      auth_email: cleanEmail,
+      auth_role: profile.role,
+    });
+    void syncBidirectional().catch(() => undefined);
 
-  return {
-    needsEmailConfirmation: false,
-    user: {
-      id: data.user.id,
-      email: cleanEmail,
-      displayName: profile.displayName,
-      role: profile.role,
-    },
-  };
+    return {
+      needsEmailConfirmation: false,
+      pendingApproval: false,
+      user: {
+        id: data.user.id,
+        email: cleanEmail,
+        displayName: profile.displayName,
+        role: profile.role,
+      },
+    };
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      err.message.toLowerCase().includes("pending approval")
+    ) {
+      return {
+        needsEmailConfirmation: false,
+        pendingApproval: true,
+        user: null,
+      };
+    }
+    throw err;
+  }
 }
 
 export async function signOutFaculty(): Promise<void> {

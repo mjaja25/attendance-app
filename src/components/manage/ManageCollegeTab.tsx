@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Image from "next/image";
+import Link from "next/link";
 import { useLiveQuery } from "dexie-react-hooks";
 import {
   Download,
@@ -266,15 +267,25 @@ export function ManageCollegeTab({
                   Not signed in — sign in to enable cloud sync
                 </span>
               )}
-              {onOpenAuthModal && (
-                <button
-                  type="button"
-                  onClick={onOpenAuthModal}
-                  className="font-bold text-[#103778] hover:underline shrink-0 cursor-pointer"
-                >
-                  {authState.user ? "Account" : "Sign In"}
-                </button>
-              )}
+              <div className="flex items-center gap-3 shrink-0">
+                {authState.user?.role === "admin" && (
+                  <Link
+                    href="/admin"
+                    className="font-bold text-[#103778] hover:underline"
+                  >
+                    Admin Portal
+                  </Link>
+                )}
+                {onOpenAuthModal && (
+                  <button
+                    type="button"
+                    onClick={onOpenAuthModal}
+                    className="font-bold text-[#103778] hover:underline cursor-pointer"
+                  >
+                    {authState.user ? "Account" : "Sign In"}
+                  </button>
+                )}
+              </div>
             </div>
           )}
 

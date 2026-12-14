@@ -16,7 +16,7 @@ import {
 } from "./Icons";
 import { useAppBootstrap } from "./useAppBootstrap";
 
-export type PrimaryRoute = "roll-call" | "absentees" | "monthly" | "manage";
+export type PrimaryRoute = "roll-call" | "absentees" | "monthly" | "manage" | "admin";
 
 interface AppShellProps {
   activeRoute: PrimaryRoute;
@@ -180,6 +180,15 @@ export function AppShell({
                 {tab.label}
               </Link>
             ))}
+            {activeRoute === "admin" && (
+              <Link
+                href="/manage"
+                prefetch
+                className="py-2.5 text-[13px] font-semibold text-[#64748B] hover:text-[#103778] whitespace-nowrap"
+              >
+                Manage
+              </Link>
+            )}
           </div>
         </nav>
       ) : (
