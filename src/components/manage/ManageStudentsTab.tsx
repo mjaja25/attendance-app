@@ -1,11 +1,12 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { Archive, Pencil, Search, X } from "lucide-react";
+import { Pencil, Search, X } from "lucide-react";
 import { getMonogramInitial, sortStudentsByRoll } from "@/lib/attendance-math";
 import { formatAuditStampCompact } from "@/lib/date-utils";
 import { addStudent, setStudentArchived, updateStudent } from "@/lib/db";
 import type { ClassRecord, SemesterRecord, StudentRecord } from "@/lib/types";
+import { ArchiveIcon } from "../Icons";
 import { InlineFilterStrip, InlineSelectSlot } from "../InlineFilterStrip";
 
 interface ManageStudentsTabProps {
@@ -234,7 +235,7 @@ export function ManageStudentsTab({
                     title="Soft-archive student (recoverable in Archived tab)"
                     className="w-11 h-11 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#C93636] hover:bg-[#FDECEC] cursor-pointer"
                   >
-                    <Archive className="w-4 h-4" />
+                    <ArchiveIcon duotone={false} className="w-[17px] h-[17px]" />
                   </button>
                 </div>
               </div>

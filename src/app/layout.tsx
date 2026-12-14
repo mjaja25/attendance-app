@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { IBM_Plex_Mono, Plus_Jakarta_Sans } from "next/font/google";
+import { AppBootstrapProvider } from "@/components/AppBootstrapProvider";
 import "./globals.css";
 
 const plusJakarta = Plus_Jakarta_Sans({
@@ -17,17 +18,18 @@ const ibmPlexMono = IBM_Plex_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "College Attendance Register",
+  title: "Mount Tiyi College — Attendance Register",
   description:
-    "Offline-first College Attendance Management Register & A4 PDF Generator for Faculty",
+    "Offline-first College Attendance Management Register & A4 PDF Generator for Mount Tiyi College Faculty",
   manifest: "/manifest.webmanifest",
   appleWebApp: {
     capable: true,
     statusBarStyle: "default",
-    title: "Attendance",
+    title: "MTC Attend",
   },
   icons: {
     icon: [
+      { url: "/icons/favicon-32.png", sizes: "32x32", type: "image/png" },
       { url: "/icons/icon-192.png", sizes: "192x192", type: "image/png" },
       { url: "/icons/icon-512.png", sizes: "512x512", type: "image/png" },
     ],
@@ -59,7 +61,9 @@ export default function RootLayout({
       lang="en"
       className={`${plusJakarta.variable} ${ibmPlexMono.variable}`}
     >
-      <body>{children}</body>
+      <body>
+        <AppBootstrapProvider>{children}</AppBootstrapProvider>
+      </body>
     </html>
   );
 }

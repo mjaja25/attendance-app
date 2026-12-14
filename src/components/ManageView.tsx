@@ -2,8 +2,9 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
-import { Upload, X } from "lucide-react";
+import { X } from "lucide-react";
 import { db } from "@/lib/db";
+import { viewCache, type AllMasterListsSnapshot } from "@/lib/view-cache";
 import type {
   ClassRecord,
   PeriodRecord,
@@ -13,6 +14,7 @@ import type {
 } from "@/lib/types";
 import { AppShell } from "./AppShell";
 import { useInstitutionSettings } from "./FacultyModal";
+import { BulkCsvIcon } from "./Icons";
 import { BulkCsvModal } from "./manage/BulkCsvModal";
 import { ManageArchivedTab } from "./manage/ManageArchivedTab";
 import { ManageCollegeTab } from "./manage/ManageCollegeTab";
@@ -61,47 +63,34 @@ export function ManageView() {
     }
   }, []);
 
-  const allSemesters = useLiveQuery(
-    () =>
-      db.semesters
-        .toArray()
-        .then((rows) => rows.sort((a, b) => a.sort_order - b.sort_order)),
+  const manageData = useLiveQuery(
+    async (): Promise<AllMasterListsSnapshot> => {
+      const [sems, clss, subjs, pers, stus] = await Promise.all([
+        db.semesters.toArray(),
+        db.classes.toArray(),
+        db.subjects.toArray(),
+        db.periods.toArray(),
+        db.students.toArray(),
+      ]);
+      const snapshot: AllMasterListsSnapshot = {
+        semesters: sems.sort((a, b) => a.sort_order - b.sort_order),
+        classes: clss.sort((a, b) => a.sort_order - b.sort_order),
+        subjects: subjs.sort((a, b) => a.sort_order - b.sort_order),
+        periods: pers.sort((a, b) => a.sort_order - b.sort_order),
+        students: stus,
+      };
+      viewCache.manageMaster = snapshot;
+      return snapshot;
+    },
     [],
-    EMPTY_SEMESTERS
+    viewCache.manageMaster ?? undefined
   );
 
-  const allClasses = useLiveQuery(
-    () =>
-      db.classes
-        .toArray()
-        .then((rows) => rows.sort((a, b) => a.sort_order - b.sort_order)),
-    [],
-    EMPTY_CLASSES
-  );
-
-  const allSubjects = useLiveQuery(
-    () =>
-      db.subjects
-        .toArray()
-        .then((rows) => rows.sort((a, b) => a.sort_order - b.sort_order)),
-    [],
-    EMPTY_SUBJECTS
-  );
-
-  const allPeriods = useLiveQuery(
-    () =>
-      db.periods
-        .toArray()
-        .then((rows) => rows.sort((a, b) => a.sort_order - b.sort_order)),
-    [],
-    EMPTY_PERIODS
-  );
-
-  const allStudents = useLiveQuery(
-    () => db.students.toArray(),
-    [],
-    EMPTY_STUDENTS
-  );
+  const allSemesters = manageData?.semesters ?? EMPTY_SEMESTERS;
+  const allClasses = manageData?.classes ?? EMPTY_CLASSES;
+  const allSubjects = manageData?.subjects ?? EMPTY_SUBJECTS;
+  const allPeriods = manageData?.periods ?? EMPTY_PERIODS;
+  const allStudents = manageData?.students ?? EMPTY_STUDENTS;
 
   const activeSemesters = useMemo(
     () => allSemesters.filter((s) => !s.is_archived),
@@ -160,7 +149,7 @@ export function ManageView() {
           disabled={activeClasses.length === 0}
           className="utility-chip disabled:opacity-50"
         >
-          <Upload className="w-3.5 h-3.5 text-[#475569]" />
+          <BulkCsvIcon duotone className="w-[15px] h-[15px] text-[#103778]" />
           <span>Bulk CSV</span>
         </button>
       }
@@ -228,6 +217,8 @@ export function ManageView() {
         <div className="px-4 py-10 text-center text-[13px] text-[#64748B]">
           Loading roster manager...
         </div>
+      ) : !manageData ? (
+        <div className="min-h-[160px]" aria-hidden="true" />
       ) : activeSubTab === "students" ? (
         <ManageStudentsTab
           semesters={activeSemesters}
@@ -237,7 +228,7 @@ export function ManageView() {
           onSelectSemId={setSelectedSemId}
           selectedClassId={effectiveClassId}
           onSelectClassId={setSelectedClassId}
-          facultyName={settings.faculty_name}
+          facultyName={settings.faculty_name || "Faculty"}
           addModalOpen={addStudentModalOpen}
           onOpenAddModal={() => setAddStudentModalOpen(true)}
           onCloseAddModal={() => setAddStudentModalOpen(false)}
@@ -250,7 +241,7 @@ export function ManageView() {
           subjects={activeSubjects}
           periods={activePeriods}
           students={allStudents}
-          facultyName={settings.faculty_name}
+          facultyName={settings.faculty_name || "Faculty"}
           onFeedback={showFeedback}
         />
       ) : activeSubTab === "archived" ? (
@@ -260,7 +251,7 @@ export function ManageView() {
           subjects={allSubjects}
           periods={allPeriods}
           students={allStudents}
-          facultyName={settings.faculty_name}
+          facultyName={settings.faculty_name || "Faculty"}
           onFeedback={showFeedback}
         />
       ) : (
@@ -277,7 +268,7 @@ export function ManageView() {
         classes={activeClasses}
         students={allStudents}
         defaultClassId={effectiveClassId}
-        facultyName={settings.faculty_name}
+        facultyName={settings.faculty_name || "Faculty"}
         onImported={(count, className) =>
           showFeedback(`Imported ${count} students into ${className}.`)
         }

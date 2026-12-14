@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
-import { Check, ChevronDown, Copy, X } from "lucide-react";
+import { Check, ChevronDown, X } from "lucide-react";
 import {
   buildDailyAbsenteesReport,
   formatWhatsAppAbsenteesText,
@@ -11,6 +11,7 @@ import {
 import { formatLongDate, formatShortDate } from "@/lib/date-utils";
 import { db, getTodayLocalDate } from "@/lib/db";
 import { generateDailyAbsenteesPdf } from "@/lib/pdf-generator";
+import { viewCache, type AbsenteesDaySnapshot } from "@/lib/view-cache";
 import type {
   AbsenteesGroupItem,
   AttendanceRecord,
@@ -23,6 +24,7 @@ import type {
 } from "@/lib/types";
 import { AppShell } from "./AppShell";
 import { useInstitutionSettings } from "./FacultyModal";
+import { CopyWhatsAppIcon, PdfExportIcon } from "./Icons";
 import { InlineFilterStrip, InlineSelectSlot } from "./InlineFilterStrip";
 import { useAppBootstrap } from "./useAppBootstrap";
 
@@ -73,27 +75,35 @@ export function AbsenteesView() {
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
 
-  const semesters = useLiveQuery(
-    () =>
-      db.semesters
-        .toArray()
-        .then((rows) =>
-          rows
-            .filter((r) => !r.is_archived)
-            .sort((a, b) => a.sort_order - b.sort_order)
-        ),
+  const masterData = useLiveQuery(
+    async () => {
+      const [rawSems, rawClasses, rawSubjects, rawPeriods] = await Promise.all([
+        db.semesters.toArray(),
+        db.classes.toArray(),
+        db.subjects.toArray(),
+        db.periods.toArray(),
+      ]);
+      const snapshot = {
+        semesters: rawSems
+          .filter((r) => !r.is_archived)
+          .sort((a, b) => a.sort_order - b.sort_order),
+        allClasses: rawClasses.sort((a, b) => a.sort_order - b.sort_order),
+        subjects: rawSubjects,
+        periods: rawPeriods
+          .filter((r) => !r.is_archived)
+          .sort((a, b) => a.sort_order - b.sort_order),
+      };
+      viewCache.absenteesMaster = snapshot;
+      return snapshot;
+    },
     [],
-    EMPTY_SEMESTERS
+    viewCache.absenteesMaster ?? undefined
   );
 
-  const allClasses = useLiveQuery(
-    () =>
-      db.classes
-        .toArray()
-        .then((rows) => rows.sort((a, b) => a.sort_order - b.sort_order)),
-    [],
-    EMPTY_CLASSES
-  );
+  const semesters = masterData?.semesters ?? EMPTY_SEMESTERS;
+  const allClasses = masterData?.allClasses ?? EMPTY_CLASSES;
+  const subjects = masterData?.subjects ?? EMPTY_SUBJECTS;
+  const periods = masterData?.periods ?? EMPTY_PERIODS;
 
   const activeSemesterIds = useMemo(
     () => new Set(semesters.map((s) => s.id)),
@@ -108,52 +118,61 @@ export function AbsenteesView() {
     [allClasses, activeSemesterIds]
   );
 
-  const subjects = useLiveQuery(
-    () => db.subjects.toArray(),
-    [],
-    EMPTY_SUBJECTS
-  );
-
-  const periods = useLiveQuery(
-    () =>
-      db.periods
-        .toArray()
-        .then((rows) =>
-          rows
-            .filter((r) => !r.is_archived)
-            .sort((a, b) => a.sort_order - b.sort_order)
-        ),
-    [],
-    EMPTY_PERIODS
-  );
-
-  const students = useLiveQuery(
-    () => db.students.toArray(),
-    [],
-    EMPTY_STUDENTS
-  );
-
-  const sessionsOnDate = useLiveQuery(
-    async () => {
-      const list = await db.attendance_sessions
+  const dayData = useLiveQuery(
+    async (): Promise<AbsenteesDaySnapshot> => {
+      const rawSessions = await db.attendance_sessions
         .where("date")
         .equals(selectedDate)
         .toArray();
-      return list.filter((s) => !s.is_archived);
+      const sessionsOnDate = rawSessions.filter((s) => !s.is_archived);
+      if (sessionsOnDate.length === 0) {
+        const emptySnapshot: AbsenteesDaySnapshot = {
+          date: selectedDate,
+          sessionsOnDate: EMPTY_SESSIONS,
+          recordsOnDate: EMPTY_RECORDS,
+          studentsOnDate: EMPTY_STUDENTS,
+        };
+        viewCache.absenteesDay = emptySnapshot;
+        return emptySnapshot;
+      }
+
+      const sessionIds = sessionsOnDate.map((s) => s.id);
+      const recordsOnDate = await db.attendance_records
+        .where("session_id")
+        .anyOf(sessionIds)
+        .toArray();
+
+      const uniqueAbsentOrLeaveStudentIds = Array.from(
+        new Set(
+          recordsOnDate
+            .filter((r) => r.status === "A" || r.status === "L")
+            .map((r) => r.student_id)
+        )
+      );
+
+      const studentsOnDate =
+        uniqueAbsentOrLeaveStudentIds.length > 0
+          ? (await db.students.bulkGet(uniqueAbsentOrLeaveStudentIds)).filter(
+              (s): s is StudentRecord => Boolean(s)
+            )
+          : EMPTY_STUDENTS;
+
+      const snapshot: AbsenteesDaySnapshot = {
+        date: selectedDate,
+        sessionsOnDate,
+        recordsOnDate,
+        studentsOnDate,
+      };
+      viewCache.absenteesDay = snapshot;
+      return snapshot;
     },
     [selectedDate],
-    EMPTY_SESSIONS
+    viewCache.absenteesDay ?? undefined
   );
 
-  const recordsOnDate = useLiveQuery(
-    async () => {
-      if (sessionsOnDate.length === 0) return EMPTY_RECORDS;
-      const ids = sessionsOnDate.map((s) => s.id);
-      return db.attendance_records.where("session_id").anyOf(ids).toArray();
-    },
-    [sessionsOnDate],
-    EMPTY_RECORDS
-  );
+  const sessionsOnDate = dayData?.sessionsOnDate ?? EMPTY_SESSIONS;
+  const recordsOnDate = dayData?.recordsOnDate ?? EMPTY_RECORDS;
+  const students = dayData?.studentsOnDate ?? EMPTY_STUDENTS;
 
   const filteredClassesForSem = useMemo(() => {
     if (selectedSemId === "ALL") return activeClasses;
@@ -383,6 +402,7 @@ export function AbsenteesView() {
   return (
     <AppShell
       activeRoute="absentees"
+      isBusy={exporting}
       swUpdateReady={swUpdateReady}
       onApplySwUpdate={applySwUpdate}
       onAuthChanged={() => void refreshAuthState()}
@@ -399,7 +419,7 @@ export function AbsenteesView() {
             </>
           ) : (
             <>
-              <Copy className="w-3.5 h-3.5 text-[#475569]" />
+              <CopyWhatsAppIcon duotone className="w-[15px] h-[15px] text-[#1E7E57]" />
               <span>Copy WhatsApp</span>
             </>
           )}
@@ -408,10 +428,25 @@ export function AbsenteesView() {
     >
       {/* Borderless Inline Filter Strip: Date | Sem | Class (or Period) */}
       <InlineFilterStrip>
-        <div className="inline-filter-slot flex-[0.9]">
-          <label htmlFor="absentees-date-input" className="inline-filter-label">
-            Date
-          </label>
+        <div className="inline-filter-slot flex-[1.0]">
+          <div className="flex items-center justify-between gap-1 mb-[2px]">
+            <label
+              htmlFor="absentees-date-input"
+              className="inline-filter-label"
+              style={{ marginBottom: 0 }}
+            >
+              Date
+            </label>
+            {selectedDate !== getTodayLocalDate() && (
+              <button
+                type="button"
+                onClick={() => setSelectedDate(getTodayLocalDate())}
+                className="px-1.5 py-[1px] rounded-[3px] border border-[#CBD5E1] bg-[#F6F8FB] hover:bg-white text-[10px] font-bold text-[#103778] leading-tight shrink-0 cursor-pointer whitespace-nowrap"
+              >
+                Today
+              </button>
+            )}
+          </div>
           <div className="relative flex items-center min-w-0 cursor-pointer">
             <span className="text-[13px] sm:text-[13.5px] font-bold text-[#1A2233] leading-[1.3] truncate pr-3.5 font-sans tabular-nums pointer-events-none">
               {formatShortDate(selectedDate)}
@@ -539,6 +574,8 @@ export function AbsenteesView() {
           <div className="px-4 py-10 text-center text-[13px] text-[#64748B]">
             Loading daily absentees...
           </div>
+        ) : !masterData || !dayData ? (
+          <div className="min-h-[160px]" aria-hidden="true" />
         ) : filteredSessions.length === 0 ? (
           <div className="px-4 py-12 text-center">
             <p className="text-[14px] font-semibold text-[#1A2233]">
@@ -607,9 +644,13 @@ export function AbsenteesView() {
           type="button"
           onClick={handleExportPdf}
           disabled={exporting || filteredSessions.length === 0}
-          className="btn-navy-cta"
+          data-loading={exporting ? "true" : undefined}
+          className="btn-navy-cta btn-progress-sweep"
         >
-          {exporting ? "Generating A4 PDF..." : "EXPORT ABSENTEES A4 PDF"}
+          <PdfExportIcon duotone={false} className="w-[18px] h-[18px] shrink-0" />
+          <span>
+            {exporting ? "Generating A4 PDF..." : "EXPORT ABSENTEES A4 PDF"}
+          </span>
         </button>
       </div>
     </AppShell>

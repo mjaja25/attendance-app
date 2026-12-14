@@ -168,28 +168,80 @@ export function mergeNewStudentsIntoStatusMap(
   students: readonly Pick<StudentRecord, "id">[],
   existingRecords: readonly Pick<AttendanceRecord, "student_id" | "status">[] = []
 ): Record<string, AttendanceStatus> {
-  const recordMap = new Map(existingRecords.map((r) => [r.student_id, r.status]));
-  const next: Record<string, AttendanceStatus> = { ...prevMap };
+  let next: Record<string, AttendanceStatus> | null = null;
+  let recordMap: Map<string, AttendanceStatus> | null = null;
+
   for (const s of students) {
-    if (!(s.id in next)) {
-      next[s.id] = recordMap.get(s.id) ?? "P";
+    if (!(s.id in prevMap)) {
+      if (!next) {
+        next = { ...prevMap };
+        recordMap = new Map(existingRecords.map((r) => [r.student_id, r.status]));
+      }
+      next[s.id] = recordMap!.get(s.id) ?? "P";
     }
   }
-  return next;
+
+  return next ?? (prevMap as Record<string, AttendanceStatus>);
+}
+
+export function buildBaselineNoteMap(
+  students: readonly Pick<StudentRecord, "id">[],
+  existingRecords: readonly Pick<AttendanceRecord, "student_id" | "note">[]
+): Record<string, string> {
+  const noteByStudent = new Map(
+    existingRecords.map((r) => [r.student_id, (r.note ?? "").trim()])
+  );
+  const result: Record<string, string> = {};
+  for (const s of students) {
+    result[s.id] = noteByStudent.get(s.id) ?? "";
+  }
+  return result;
+}
+
+export function mergeNewStudentsIntoNoteMap(
+  prevMap: Readonly<Record<string, string>>,
+  students: readonly Pick<StudentRecord, "id">[],
+  existingRecords: readonly Pick<AttendanceRecord, "student_id" | "note">[] = []
+): Record<string, string> {
+  let next: Record<string, string> | null = null;
+  let noteByStudent: Map<string, string> | null = null;
+
+  for (const s of students) {
+    if (!(s.id in prevMap)) {
+      if (!next) {
+        next = { ...prevMap };
+        noteByStudent = new Map(
+          existingRecords.map((r) => [r.student_id, (r.note ?? "").trim()])
+        );
+      }
+      next[s.id] = noteByStudent!.get(s.id) ?? "";
+    }
+  }
+
+  return next ?? (prevMap as Record<string, string>);
 }
 
 export function hasUnsavedRegisterChanges(params: {
   students: readonly Pick<StudentRecord, "id">[];
   statusMap: Readonly<Record<string, AttendanceStatus>>;
-  existingRecords: readonly Pick<AttendanceRecord, "student_id" | "status">[];
+  noteMap?: Readonly<Record<string, string>>;
+  existingRecords: readonly Pick<AttendanceRecord, "student_id" | "status" | "note">[];
 }): boolean {
-  const { students, statusMap, existingRecords } = params;
+  const { students, statusMap, noteMap, existingRecords } = params;
   if (students.length === 0) return false;
   const baseline = buildBaselineStatusMap(students, existingRecords);
+  const baselineNotes = noteMap
+    ? buildBaselineNoteMap(students, existingRecords)
+    : null;
   for (const s of students) {
     const curr = statusMap[s.id] ?? "P";
     const base = baseline[s.id] ?? "P";
     if (curr !== base) return true;
+    if (baselineNotes && noteMap) {
+      const currNote = curr === "L" ? (noteMap[s.id] ?? "").trim() : "";
+      const baseNote = base === "L" ? (baselineNotes[s.id] ?? "").trim() : "";
+      if (currNote !== baseNote) return true;
+    }
   }
   return false;
 }

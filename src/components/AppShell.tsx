@@ -1,17 +1,20 @@
 "use client";
 
-import type { ReactNode } from "react";
-import { useState } from "react";
+import type { CSSProperties, ReactNode } from "react";
+import { useEffect, useState } from "react";
+import Image from "next/image";
 import Link from "next/link";
-import {
-  BarChart3,
-  ClipboardCheck,
-  RefreshCw,
-  Settings,
-  SlidersHorizontal,
-  UserX,
-} from "lucide-react";
+import { RefreshCw } from "lucide-react";
 import { FacultyModal, useInstitutionSettings } from "./FacultyModal";
+import {
+  AbsenteesIcon,
+  ManageIcon,
+  MonthlyIcon,
+  RollCallIcon,
+  SettingsIcon,
+  type AcademicIconProps,
+} from "./Icons";
+import { useAppBootstrap } from "./useAppBootstrap";
 
 export type PrimaryRoute = "roll-call" | "absentees" | "monthly" | "manage";
 
@@ -19,6 +22,7 @@ interface AppShellProps {
   activeRoute: PrimaryRoute;
   rightUtilityChip?: ReactNode;
   subTabsOverride?: ReactNode;
+  isBusy?: boolean;
   swUpdateReady?: boolean;
   onApplySwUpdate?: () => void;
   facultyModalOpen?: boolean;
@@ -41,18 +45,22 @@ const MOBILE_BOTTOM_TABS: Array<{
   id: PrimaryRoute;
   label: string;
   href: string;
-  icon: typeof ClipboardCheck;
+  icon: (props: AcademicIconProps) => ReactNode;
 }> = [
-  { id: "roll-call", label: "Roll Call", href: "/", icon: ClipboardCheck },
-  { id: "absentees", label: "Absentees", href: "/absentees", icon: UserX },
-  { id: "monthly", label: "Monthly", href: "/monthly", icon: BarChart3 },
-  { id: "manage", label: "Manage", href: "/manage", icon: SlidersHorizontal },
+  { id: "roll-call", label: "Roll Call", href: "/", icon: RollCallIcon },
+  { id: "absentees", label: "Absentees", href: "/absentees", icon: AbsenteesIcon },
+  { id: "monthly", label: "Monthly", href: "/monthly", icon: MonthlyIcon },
+  { id: "manage", label: "Manage", href: "/manage", icon: ManageIcon },
 ];
+
+// Tracks previous tab index across instant route changes so the 2px hairline slides smoothly.
+let lastMobileTabIdx: number | null = null;
 
 export function AppShell({
   activeRoute,
   rightUtilityChip,
   subTabsOverride,
+  isBusy = false,
   swUpdateReady = false,
   onApplySwUpdate,
   facultyModalOpen: controlledOpen,
@@ -61,8 +69,27 @@ export function AppShell({
   children,
 }: AppShellProps) {
   const settings = useInstitutionSettings();
+  const { isSyncing } = useAppBootstrap();
   const [internalOpen, setInternalOpen] = useState(false);
 
+  const activeTabIdx = Math.max(
+    0,
+    MOBILE_BOTTOM_TABS.findIndex((tab) => tab.id === activeRoute)
+  );
+  const [indicatorIdx, setIndicatorIdx] = useState<number>(() =>
+    lastMobileTabIdx !== null ? lastMobileTabIdx : activeTabIdx
+  );
+
+  useEffect(() => {
+    lastMobileTabIdx = activeTabIdx;
+    if (indicatorIdx === activeTabIdx) return;
+    const raf = requestAnimationFrame(() => {
+      setIndicatorIdx(activeTabIdx);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [activeTabIdx, indicatorIdx]);
+
+  const showActivityBar = isBusy || isSyncing;
   const isModalOpen = controlledOpen ?? internalOpen;
   const setModalOpen = (next: boolean) => {
     setInternalOpen(next);
@@ -89,23 +116,48 @@ export function AppShell({
       )}
 
       {/* Global Top Utility Bar — 52px pure white */}
-      <header className="h-[52px] px-4 bg-white hairline-b flex items-center justify-between gap-3 sticky top-0 z-30">
+      <header className="relative h-[52px] px-3 sm:px-4 bg-white hairline-b flex items-center justify-between gap-2.5 sticky top-0 z-30">
         <button
           type="button"
           onClick={() => setModalOpen(true)}
-          className="inline-flex items-center gap-2 min-w-0 py-1.5 pr-2 text-left text-[#475569] hover:text-[#1A2233] cursor-pointer"
+          className="inline-flex items-center gap-2.5 min-w-0 py-1 pr-1.5 text-left group cursor-pointer"
           aria-label="Open faculty profile and cloud sign-in"
           title="Faculty account, cloud sync & audit stamps"
         >
-          <Settings className="w-[20px] h-[20px] shrink-0 text-[#475569]" strokeWidth={1.75} />
-          <span className="text-[12.5px] font-semibold text-[#1A2233] truncate">
-            {settings.faculty_name}
+          <Image
+            src="/icons/mtc-logo.png"
+            alt=""
+            width={28}
+            height={27}
+            priority
+            className="w-[28px] h-[27px] shrink-0 object-contain"
+          />
+          <span className="min-w-0 flex flex-col">
+            <span className="text-[12.5px] sm:text-[13px] font-bold text-[#103778] leading-[1.15] truncate">
+              {settings.college_name}
+            </span>
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#64748B] group-hover:text-[#1A2233] leading-[1.2] mt-0.5 truncate">
+              <span className="truncate">
+                {settings.faculty_name || "Set Faculty Name"}
+              </span>
+              <SettingsIcon
+                duotone
+                className="w-[12px] h-[12px] shrink-0 text-[#475569]"
+              />
+            </span>
           </span>
         </button>
 
         <div className="flex items-center gap-2 shrink-0">
           {rightUtilityChip}
         </div>
+
+        {/* 2px Global Activity Bar (flush to bottom header border, zero layout shift) */}
+        <div
+          aria-hidden="true"
+          className="header-activity-bar"
+          data-active={showActivityBar ? "true" : "false"}
+        />
       </header>
 
       {/* Top Context Tabs */}
@@ -122,6 +174,7 @@ export function AppShell({
               <Link
                 key={tab.id}
                 href={tab.href}
+                prefetch
                 className="py-2.5 text-[13px] font-semibold text-[#64748B] hover:text-[#103778] whitespace-nowrap"
               >
                 {tab.label}
@@ -141,6 +194,7 @@ export function AppShell({
                 <Link
                   key={tab.id}
                   href={tab.href}
+                  prefetch
                   className={`relative py-2.5 text-[14px] font-semibold whitespace-nowrap transition-colors duration-100 ${
                     isActive
                       ? "text-[#103778]"
@@ -161,9 +215,10 @@ export function AppShell({
 
           <Link
             href="/manage"
+            prefetch
             className="hidden md:inline-flex items-center gap-1.5 py-2.5 text-[13.5px] font-semibold text-[#64748B] hover:text-[#103778]"
           >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <ManageIcon duotone={false} className="w-[16px] h-[16px]" />
             Manage
           </Link>
         </nav>
@@ -178,11 +233,15 @@ export function AppShell({
       <nav
         aria-label="Mobile navigation"
         className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white border-t border-[#E5E9F0] grid grid-cols-4 min-h-[60px]"
-        style={{
-          height: "calc(60px + env(safe-area-inset-bottom, 0px))",
-          paddingBottom: "env(safe-area-inset-bottom, 0px)",
-        }}
+        style={
+          {
+            height: "calc(60px + env(safe-area-inset-bottom, 0px))",
+            paddingBottom: "env(safe-area-inset-bottom, 0px)",
+            "--active-tab-idx": String(indicatorIdx),
+          } as CSSProperties
+        }
       >
+        <span aria-hidden="true" className="mobile-tab-indicator" />
         {MOBILE_BOTTOM_TABS.map((tab) => {
           const isActive = tab.id === activeRoute;
           const Icon = tab.icon;
@@ -190,19 +249,18 @@ export function AppShell({
             <Link
               key={tab.id}
               href={tab.href}
+              prefetch
+              aria-current={isActive ? "page" : undefined}
               className={`relative flex flex-col items-center justify-center gap-1 text-[11px] transition-colors duration-100 ${
                 isActive
                   ? "text-[#103778] font-bold"
-                  : "text-[#94A3B8] font-medium"
+                  : "text-[#64748B] font-medium"
               }`}
             >
-              {isActive && (
-                <span
-                  aria-hidden="true"
-                  className="absolute top-0 left-1/2 -translate-x-1/2 w-10 h-[2px] bg-[#103778]"
-                />
-              )}
-              <Icon className="w-[18px] h-[18px]" strokeWidth={isActive ? 2.2 : 1.75} />
+              <Icon
+                duotone={isActive}
+                className="w-[20px] h-[20px]"
+              />
               <span>{tab.label}</span>
             </Link>
           );

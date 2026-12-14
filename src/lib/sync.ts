@@ -40,6 +40,25 @@ const SYNC_TABLES: SyncableTableName[] = [
 let cachedClientKey = "";
 let cachedClient: SupabaseClient | null = null;
 let activeSyncPromise: Promise<SyncRunResult> | null = null;
+const syncStatusListeners = new Set<(syncing: boolean) => void>();
+
+export function getIsSyncing(): boolean {
+  return Boolean(activeSyncPromise);
+}
+
+export function subscribeSyncStatus(
+  listener: (syncing: boolean) => void
+): () => void {
+  syncStatusListeners.add(listener);
+  listener(Boolean(activeSyncPromise));
+  return () => {
+    syncStatusListeners.delete(listener);
+  };
+}
+
+function notifySyncStatus(syncing: boolean): void {
+  syncStatusListeners.forEach((fn) => fn(syncing));
+}
 
 export interface CloudAuthUser {
   id: string;
@@ -248,8 +267,8 @@ export async function signInFaculty(
     auth_role: profile.role,
   });
 
-  // Trigger bidirectional sync right after signing in
-  await syncBidirectional().catch(() => undefined);
+  // Trigger non-blocking bidirectional sync right after signing in
+  void syncBidirectional().catch(() => undefined);
 
   return {
     id: data.user.id,
@@ -304,7 +323,7 @@ export async function signUpFaculty(
     auth_email: cleanEmail,
     auth_role: profile.role,
   });
-  await syncBidirectional().catch(() => undefined);
+  void syncBidirectional().catch(() => undefined);
 
   return {
     needsEmailConfirmation: false,
@@ -514,65 +533,75 @@ export async function pullFromSupabase(
       ? new Date(Math.max(0, sinceMs - 10_000)).toISOString()
       : sinceIso;
 
+  const tableResults = await Promise.all(
+    SYNC_TABLES.map(async (tableName) => {
+      const allRows: Record<string, unknown>[] = [];
+      let tableMaxTs: string | null = null;
+      let from = 0;
+
+      while (true) {
+        let query = client
+          .from(tableName)
+          .select("*")
+          .order("server_updated_at", { ascending: true })
+          .order("id", { ascending: true })
+          .range(from, from + PULL_PAGE_SIZE - 1);
+
+        if (overlapIso) {
+          query = query.gte("server_updated_at", overlapIso);
+        }
+
+        const { data, error } = await query;
+        if (error) {
+          throw new Error(`Failed pulling ${tableName}: ${error.message}`);
+        }
+        if (!data || data.length === 0) break;
+
+        for (const row of data) {
+          const srvTs = (row as { server_updated_at?: unknown }).server_updated_at;
+          if (
+            typeof srvTs === "string" &&
+            srvTs.length > 0 &&
+            isNewerIsoTimestamp(srvTs, tableMaxTs)
+          ) {
+            tableMaxTs = srvTs;
+          }
+          allRows.push(row as Record<string, unknown>);
+        }
+
+        if (data.length < PULL_PAGE_SIZE) break;
+        from += PULL_PAGE_SIZE;
+      }
+
+      return { tableName, rows: allRows, maxTs: tableMaxTs };
+    })
+  );
+
   const snapshot: RemoteSyncSnapshot = {};
   let maxServerUpdatedAt: string | null = null;
 
-  for (const tableName of SYNC_TABLES) {
-    const allRows: Record<string, unknown>[] = [];
-    let from = 0;
-
-    while (true) {
-      let query = client
-        .from(tableName)
-        .select("*")
-        .order("server_updated_at", { ascending: true })
-        .order("id", { ascending: true })
-        .range(from, from + PULL_PAGE_SIZE - 1);
-
-      if (overlapIso) {
-        query = query.gte("server_updated_at", overlapIso);
-      }
-
-      const { data, error } = await query;
-      if (error) {
-        throw new Error(`Failed pulling ${tableName}: ${error.message}`);
-      }
-      if (!data || data.length === 0) break;
-
-      for (const row of data) {
-        const srvTs = (row as { server_updated_at?: unknown }).server_updated_at;
-        if (
-          typeof srvTs === "string" &&
-          srvTs.length > 0 &&
-          isNewerIsoTimestamp(srvTs, maxServerUpdatedAt)
-        ) {
-          maxServerUpdatedAt = srvTs;
-        }
-        allRows.push(row as Record<string, unknown>);
-      }
-
-      if (data.length < PULL_PAGE_SIZE) break;
-      from += PULL_PAGE_SIZE;
+  for (const { tableName, rows, maxTs } of tableResults) {
+    if (maxTs && isNewerIsoTimestamp(maxTs, maxServerUpdatedAt)) {
+      maxServerUpdatedAt = maxTs;
     }
-
-    if (allRows.length === 0) continue;
+    if (rows.length === 0) continue;
 
     if (tableName === "semesters")
-      snapshot.semesters = allRows as unknown as SemesterRecord[];
+      snapshot.semesters = rows as unknown as SemesterRecord[];
     else if (tableName === "classes")
-      snapshot.classes = allRows as unknown as ClassRecord[];
+      snapshot.classes = rows as unknown as ClassRecord[];
     else if (tableName === "subjects")
-      snapshot.subjects = allRows as unknown as SubjectRecord[];
+      snapshot.subjects = rows as unknown as SubjectRecord[];
     else if (tableName === "periods")
-      snapshot.periods = allRows as unknown as PeriodRecord[];
+      snapshot.periods = rows as unknown as PeriodRecord[];
     else if (tableName === "students")
-      snapshot.students = allRows as unknown as StudentRecord[];
+      snapshot.students = rows as unknown as StudentRecord[];
     else if (tableName === "attendance_sessions")
-      snapshot.attendance_sessions = allRows as unknown as AttendanceSessionRecord[];
+      snapshot.attendance_sessions = rows as unknown as AttendanceSessionRecord[];
     else if (tableName === "attendance_records")
-      snapshot.attendance_records = allRows as unknown as AttendanceRecord[];
+      snapshot.attendance_records = rows as unknown as AttendanceRecord[];
     else if (tableName === "locked_months")
-      snapshot.locked_months = allRows as unknown as LockedMonthRecord[];
+      snapshot.locked_months = rows as unknown as LockedMonthRecord[];
   }
 
   const appliedCount = await applyRemoteSyncSnapshot(snapshot, targetDb);
@@ -699,8 +728,10 @@ export async function syncBidirectional(): Promise<SyncRunResult> {
     };
   };
 
+  notifySyncStatus(true);
   activeSyncPromise = run().finally(() => {
     activeSyncPromise = null;
+    notifySyncStatus(false);
   });
   return activeSyncPromise;
 }

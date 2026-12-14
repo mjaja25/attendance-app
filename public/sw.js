@@ -6,6 +6,8 @@ const PRECACHE_URLS = [
   "/monthly",
   "/manage",
   "/manifest.webmanifest",
+  "/icons/mtc-logo.png",
+  "/icons/favicon-32.png",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
   "/icons/icon-192-maskable.png",
@@ -21,29 +23,41 @@ function normalizePathname(pathname) {
   return pathname;
 }
 
+function shouldReloadOnInstall(urlPath) {
+  if (urlPath.startsWith("/_next/static/") || urlPath.startsWith("/icons/")) {
+    return false;
+  }
+  return true;
+}
+
+async function toCacheableResponse(response) {
+  if (!response || !response.ok) return null;
+  if (response.type !== "basic" && response.type !== "default") return null;
+  if (!response.redirected) return response;
+  return new Response(await response.blob(), {
+    status: response.status,
+    statusText: response.statusText,
+    headers: new Headers(response.headers),
+  });
+}
+
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then(async (cache) => {
-      const concurrency = 6;
+      const concurrency = 3;
       let cursor = 0;
       async function worker() {
         while (cursor < PRECACHE_URLS.length) {
           const url = PRECACHE_URLS[cursor++];
           if (!url) continue;
           try {
-            const response = await fetch(url, { cache: "reload" });
-            if (response && response.ok) {
-              const cacheKey = normalizePathname(url);
-              if (response.redirected) {
-                const cleanResponse = new Response(await response.blob(), {
-                  status: response.status,
-                  statusText: response.statusText,
-                  headers: new Headers(response.headers),
-                });
-                await cache.put(cacheKey, cleanResponse);
-              } else {
-                await cache.put(cacheKey, response);
-              }
+            const fetchInit = shouldReloadOnInstall(url)
+              ? { cache: "reload" }
+              : undefined;
+            const response = await fetch(url, fetchInit);
+            const cacheable = await toCacheableResponse(response);
+            if (cacheable) {
+              await cache.put(normalizePathname(url), cacheable);
             }
           } catch {
             // Ignore offline precache misses during install
@@ -149,20 +163,56 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Page navigations and other same-origin GETs
+  // HTML page navigations: Stale-While-Revalidate for instant opens on patchy 4G
+  if (request.mode === "navigate") {
+    const normalizedPath = normalizePathname(url.pathname);
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached =
+          (await cache.match(normalizedPath)) ||
+          (await cache.match(request, { ignoreSearch: true }));
+
+        const revalidatePromise = fetch(request)
+          .then(async (response) => {
+            const cacheable = await toCacheableResponse(response);
+            if (cacheable) {
+              await cache.put(normalizedPath, cacheable.clone());
+              return cacheable;
+            }
+            return response;
+          })
+          .catch(() => null);
+
+        if (cached) {
+          event.waitUntil(revalidatePromise);
+          return cached;
+        }
+
+        const networkResponse = await revalidatePromise;
+        if (networkResponse) return networkResponse;
+
+        const rootFallback = await cache.match("/");
+        if (rootFallback) return rootFallback;
+
+        return new Response("Offline", {
+          status: 503,
+          statusText: "Service Unavailable",
+          headers: { "Content-Type": "text/plain" },
+        });
+      })
+    );
+    return;
+  }
+
+  // Other same-origin GETs: Network-first with cache fallback
   event.respondWith(
     fetch(request)
-      .then((response) => {
-        if (
-          response &&
-          response.ok &&
-          !response.redirected &&
-          response.type === "basic"
-        ) {
-          const copy = response.clone();
-          const cacheKey =
-            request.mode === "navigate" ? normalizePathname(url.pathname) : request;
-          caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy));
+      .then(async (response) => {
+        const cacheable = await toCacheableResponse(response);
+        if (cacheable) {
+          const copy = cacheable.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          return cacheable;
         }
         return response;
       })
@@ -175,10 +225,6 @@ self.addEventListener("fetch", (event) => {
           (await cache.match(request, { ignoreSearch: true }));
         if (cached) return cached;
 
-        if (request.mode === "navigate") {
-          const rootFallback = await cache.match("/");
-          if (rootFallback) return rootFallback;
-        }
         return new Response("Offline", {
           status: 503,
           statusText: "Service Unavailable",

@@ -143,7 +143,7 @@ body {
   gap: 8px;
   border: 1px solid var(--navy-primary);
   cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease, transform 90ms ease-out;
 }
 
 .btn-navy-cta:hover:not(:disabled) {
@@ -151,9 +151,23 @@ body {
   border-color: var(--navy-hover);
 }
 
+.btn-navy-cta:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
 .btn-navy-cta:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+
+/* Confirmed Saved Register state (calm emerald, flat, full opacity) */
+.btn-navy-cta.btn-saved-state,
+.btn-navy-cta.btn-saved-state:hover:not(:disabled) {
+  background-color: var(--status-present-tint);
+  border-color: #B7E4CE;
+  color: var(--ink-present);
+  opacity: 1;
+  cursor: default;
 }
 
 /* Secondary outlined Deep Navy CTA */
@@ -172,16 +186,50 @@ body {
   gap: 6px;
   border: 1px solid var(--navy-primary);
   cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease, transform 90ms ease-out;
 }
 
 .btn-navy-outline:hover:not(:disabled) {
   background-color: var(--surface-subtle);
 }
 
+.btn-navy-outline:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
 .btn-navy-outline:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+/* Button PDF progress sweep (zero layout shift) */
+.btn-progress-sweep {
+  position: relative;
+  overflow: hidden;
+}
+
+.btn-progress-sweep[data-loading="true"]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 55%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.28) 50%,
+    transparent 100%
+  );
+  pointer-events: none;
+  transform: translateX(-100%);
+}
+
+.btn-navy-outline.btn-progress-sweep[data-loading="true"]::after {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(16, 55, 120, 0.14) 50%,
+    transparent 100%
+  );
 }
 
 /* Top-right utility chip */
@@ -199,12 +247,16 @@ body {
   gap: 6px;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 120ms ease, border-color 120ms ease;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease, transform 90ms ease-out;
 }
 
-.utility-chip:hover {
+.utility-chip:hover:not(:disabled) {
   background-color: var(--surface-hover);
   border-color: var(--border-control);
+}
+
+.utility-chip:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 /* Borderless native-backed inline filter strip */
@@ -407,7 +459,11 @@ body {
   border: 1px solid var(--border-control);
   background-color: var(--surface-page);
   color: var(--ink-secondary);
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 90ms ease-out;
+}
+
+.pal-btn-wrap:active:not(:disabled) .pal-btn-box {
+  transform: scale(0.93);
 }
 
 .pal-btn-wrap[data-active="true"][data-status="P"] .pal-btn-box {
@@ -441,9 +497,189 @@ body {
   box-shadow: 0 8px 24px rgba(16, 55, 120, 0.12);
 }
 
+/* Sliding 2px active-tab hairline on 4-tab mobile bottom nav */
+.mobile-tab-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 25%;
+  height: 2px;
+  pointer-events: none;
+  transform: translateX(calc(var(--active-tab-idx, 0) * 100%));
+  transition: transform 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  display: flex;
+  justify-content: center;
+}
+
+.mobile-tab-indicator::after {
+  content: "";
+  display: block;
+  width: 40px;
+  height: 100%;
+  background-color: var(--navy-primary);
+}
+
+/* 2px global activity hairline anchored flush to bottom of <header> */
+.header-activity-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: 0;
+  background-color: transparent;
+  transition: opacity 120ms ease;
+}
+
+.header-activity-bar[data-active="true"] {
+  opacity: 1;
+  background-color: #DCE6F7;
+}
+
+.header-activity-bar::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 38%;
+  height: 100%;
+  background-color: var(--navy-primary);
+  transform: translateX(-100%);
+}
+
+/* 3px live turnout segmented hairline under Roll Call tally strip */
+.turnout-bar {
+  display: flex;
+  width: 100%;
+  height: 3px;
+  background-color: var(--border-hairline);
+  overflow: hidden;
+}
+
+.turnout-bar-segment {
+  height: 100%;
+  transition: width 150ms ease-out;
+}
+
+.sync-cloud-spinner {
+  transform-box: view-box;
+  transform-origin: 12px 13.2px;
+}
+
 /* Student row hover only on desktop pointers */
 @media (hover: hover) {
   .register-row:hover {
     background-color: var(--surface-hover);
+  }
+}
+
+/* Pure CSS keyframe micro-motion (strictly gated on motion preference) */
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes pal-pop {
+    0% {
+      transform: scale(0.92);
+      opacity: 0.88;
+    }
+    55% {
+      transform: scale(1.06);
+      opacity: 1;
+    }
+    100% {
+      transform: scale(1);
+      opacity: 1;
+    }
+  }
+
+  @keyframes modal-slide-up {
+    from {
+      transform: translateY(10px);
+      opacity: 0;
+    }
+    to {
+      transform: translateY(0);
+      opacity: 1;
+    }
+  }
+
+  @keyframes header-activity-slide {
+    0% {
+      transform: translateX(-100%);
+    }
+    100% {
+      transform: translateX(300%);
+    }
+  }
+
+  @keyframes btn-sweep-slide {
+    0% {
+      transform: translateX(-100%);
+    }
+    100% {
+      transform: translateX(220%);
+    }
+  }
+
+  @keyframes sync-cloud-rotate {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .pal-btn-wrap[data-active="true"][data-pop="true"] .pal-btn-box {
+    animation: pal-pop 180ms cubic-bezier(0.2, 0.8, 0.2, 1) 1;
+  }
+
+  .modal-panel {
+    animation: modal-slide-up 150ms cubic-bezier(0.2, 0.8, 0.2, 1) 1;
+  }
+
+  .header-activity-bar[data-active="true"]::after {
+    animation: header-activity-slide 1150ms cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+
+  .btn-progress-sweep[data-loading="true"]::after {
+    animation: btn-sweep-slide 1050ms ease-in-out infinite;
+  }
+
+  .sync-cloud-spinner {
+    animation: sync-cloud-rotate 900ms linear infinite;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pal-btn-box,
+  .btn-navy-cta,
+  .btn-navy-outline,
+  .utility-chip,
+  .mobile-tab-indicator,
+  .header-activity-bar,
+  .turnout-bar-segment,
+  .monogram-avatar {
+    transition: none !important;
+    animation: none !important;
+  }
+
+  .pal-btn-wrap:active:not(:disabled) .pal-btn-box,
+  .btn-navy-cta:active:not(:disabled),
+  .btn-navy-outline:active:not(:disabled),
+  .utility-chip:active:not(:disabled) {
+    transform: none !important;
+  }
+
+  .modal-panel,
+  .header-activity-bar[data-active="true"]::after,
+  .btn-progress-sweep[data-loading="true"]::after,
+  .sync-cloud-spinner {
+    animation: none !important;
+  }
+
+  .header-activity-bar[data-active="true"]::after {
+    width: 100%;
+    transform: none;
   }
 }

@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { Archive, ArrowDown, ArrowUp, Check, Pencil, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Check, Pencil, X } from "lucide-react";
 import { sortStudentsByRoll } from "@/lib/attendance-math";
 import {
   reorderMasterItems,
@@ -18,6 +18,7 @@ import type {
   StudentRecord,
   SubjectRecord,
 } from "@/lib/types";
+import { ArchiveIcon } from "../Icons";
 import { InlineFilterStrip, InlineSelectSlot } from "../InlineFilterStrip";
 
 type ListCategory = "semesters" | "classes" | "subjects" | "periods";
@@ -42,6 +43,8 @@ export function ManageListsTab({
   onFeedback,
 }: ManageListsTabProps) {
   const [category, setCategory] = useState<ListCategory>("subjects");
+  const [classSemFilter, setClassSemFilter] = useState<string>("");
+  const [subjectSemFilter, setSubjectSemFilter] = useState<string>("ALL");
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | undefined>(undefined);
 
@@ -63,17 +66,41 @@ export function ManageListsTab({
     [classes]
   );
 
+  const effectiveClassSemFilter = useMemo(() => {
+    if (classSemFilter === "ALL") return "ALL";
+    if (semesters.some((s) => s.id === classSemFilter)) return classSemFilter;
+    return semesters[0]?.id ?? "ALL";
+  }, [classSemFilter, semesters]);
+
   const activeItems = useMemo(() => {
     if (category === "semesters") return semesters;
-    if (category === "classes") return classes;
-    if (category === "subjects") return subjects;
+    if (category === "classes") {
+      return effectiveClassSemFilter === "ALL"
+        ? classes
+        : classes.filter((c) => c.semester_id === effectiveClassSemFilter);
+    }
+    if (category === "subjects") {
+      return subjectSemFilter === "ALL"
+        ? subjects
+        : subjects.filter((s) => s.semester_id === subjectSemFilter);
+    }
     return periods;
-  }, [category, semesters, classes, subjects, periods]);
+  }, [category, semesters, classes, subjects, periods, effectiveClassSemFilter, subjectSemFilter]);
+
+  const effectiveFormSemId = useMemo(() => {
+    if (semesters.some((s) => s.id === itemSemId)) return itemSemId;
+    return semesters[0]?.id ?? "";
+  }, [semesters, itemSemId]);
+
+  const classesForFormSem = useMemo(
+    () => classes.filter((c) => c.semester_id === effectiveFormSemId),
+    [classes, effectiveFormSemId]
+  );
 
   const effectiveFormClassId = useMemo(() => {
-    if (classes.some((c) => c.id === itemClassId)) return itemClassId;
-    return classes[0]?.id ?? "";
-  }, [classes, itemClassId]);
+    if (classesForFormSem.some((c) => c.id === itemClassId)) return itemClassId;
+    return classesForFormSem[0]?.id ?? classes[0]?.id ?? "";
+  }, [classesForFormSem, classes, itemClassId]);
 
   const studentsInFormClass = useMemo(() => {
     return sortStudentsByRoll(
@@ -85,8 +112,16 @@ export function ManageListsTab({
     setEditingId(undefined);
     setItemName("");
     setItemCodeOrTime("");
-    setItemSemId(semesters[0]?.id ?? "");
-    setItemClassId(classes[0]?.id ?? "");
+    const defaultSemId =
+      category === "classes" && effectiveClassSemFilter !== "ALL"
+        ? effectiveClassSemFilter
+        : category === "subjects" && subjectSemFilter !== "ALL"
+          ? subjectSemFilter
+          : semesters[0]?.id ?? "";
+    const defaultClass =
+      classes.find((c) => c.semester_id === defaultSemId) ?? classes[0];
+    setItemSemId(defaultSemId);
+    setItemClassId(defaultClass?.id ?? "");
     setIsElective(false);
     setElectiveStudentIds([]);
     setFormError(null);
@@ -218,7 +253,35 @@ export function ManageListsTab({
           ]}
           onChange={(val) => setCategory(val as ListCategory)}
         />
+        {category === "classes" && semesters.length > 0 && (
+          <InlineSelectSlot
+            label="Semester"
+            value={effectiveClassSemFilter}
+            options={[
+              ...semesters.map((s) => ({ value: s.id, label: s.name })),
+              { value: "ALL", label: "All Sems" },
+            ]}
+            onChange={(val) => setClassSemFilter(val)}
+          />
+        )}
+        {category === "subjects" && semesters.length > 0 && (
+          <InlineSelectSlot
+            label="Semester"
+            value={subjectSemFilter}
+            options={[
+              { value: "ALL", label: "All Sems" },
+              ...semesters.map((s) => ({ value: s.id, label: s.name })),
+            ]}
+            onChange={(val) => setSubjectSemFilter(val)}
+          />
+        )}
       </InlineFilterStrip>
+
+      {category === "periods" && (
+        <div className="px-4 py-2 bg-[#F6F8FB] hairline-b text-[11.5px] text-[#475569] leading-[1.4]">
+          Shared across all signed-in faculty when Cloud Sync is connected. Adding a period or changing timings updates every device.
+        </div>
+      )}
 
       <div className="flex-1 bg-white">
         {activeItems.length === 0 ? (
@@ -301,7 +364,7 @@ export function ManageListsTab({
                       aria-label={`Archive ${item.name}`}
                       className="w-9 h-9 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#E14C4C] cursor-pointer"
                     >
-                      <Archive className="w-4 h-4" />
+                      <ArchiveIcon duotone={false} className="w-[17px] h-[17px]" />
                     </button>
                   </div>
                 </div>
@@ -369,25 +432,49 @@ export function ManageListsTab({
               )}
 
               {category === "subjects" && (
-                <div>
-                  <label className="block text-[12px] font-semibold text-[#475569] mb-1">
-                    Class
-                  </label>
-                  <select
-                    value={effectiveFormClassId}
-                    onChange={(e) => {
-                      setItemClassId(e.target.value);
-                      setElectiveStudentIds([]);
-                    }}
-                    className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233]"
-                  >
-                    {classes.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name} ({semMap.get(c.semester_id) ?? ""})
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                <>
+                  <div>
+                    <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                      Semester
+                    </label>
+                    <select
+                      value={effectiveFormSemId}
+                      onChange={(e) => {
+                        const nextSemId = e.target.value;
+                        setItemSemId(nextSemId);
+                        const firstCls = classes.find((c) => c.semester_id === nextSemId);
+                        setItemClassId(firstCls?.id ?? "");
+                        setElectiveStudentIds([]);
+                      }}
+                      className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233]"
+                    >
+                      {semesters.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                      Class
+                    </label>
+                    <select
+                      value={effectiveFormClassId}
+                      onChange={(e) => {
+                        setItemClassId(e.target.value);
+                        setElectiveStudentIds([]);
+                      }}
+                      className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233]"
+                    >
+                      {classesForFormSem.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </>
               )}
 
               <div>
@@ -403,9 +490,9 @@ export function ManageListsTab({
                     category === "semesters"
                       ? "e.g. Sem IV"
                       : category === "classes"
-                        ? "e.g. B.Sc CS III"
+                        ? "e.g. B.A Sem III"
                         : category === "subjects"
-                          ? "e.g. Operating Systems"
+                          ? "e.g. Microeconomics"
                           : "e.g. P6"
                   }
                   className="w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
@@ -422,7 +509,7 @@ export function ManageListsTab({
                     value={itemCodeOrTime}
                     onChange={(e) => setItemCodeOrTime(e.target.value)}
                     placeholder={
-                      category === "subjects" ? "e.g. CS-401" : "e.g. 15:00–15:50"
+                      category === "subjects" ? "e.g. ECO-301" : "e.g. 15:00–15:50"
                     }
                     className="w-full h-10 px-3 text-[16px] md:text-[13.5px] tabular-mono border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
                   />

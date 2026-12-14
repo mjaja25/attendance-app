@@ -10,6 +10,7 @@ import {
   setSeedPreference,
   updateInstitutionSettings,
 } from "./settings";
+import { invalidateDataViewCaches } from "./view-cache";
 import type {
   AttendanceRecord,
   AttendanceSessionRecord,
@@ -107,6 +108,31 @@ function notifyLocalMutation(database: CollegeAttendanceDB): void {
   mutationListeners.forEach((fn) => fn());
 }
 
+interface EnqueueSyncEntry {
+  tableName: SyncableTableName;
+  recordId: string;
+  operation: "upsert" | "delete";
+  payload: Record<string, unknown>;
+}
+
+async function enqueueSyncBatch(
+  database: CollegeAttendanceDB,
+  entries: readonly EnqueueSyncEntry[]
+): Promise<void> {
+  if (entries.length === 0) return;
+  const createdAt = new Date().toISOString();
+  const items: SyncQueueItem[] = entries.map((entry) => ({
+    id: createId("sync"),
+    table_name: entry.tableName,
+    record_id: entry.recordId,
+    operation: entry.operation,
+    payload: entry.payload,
+    status: "pending",
+    created_at: createdAt,
+  }));
+  await database.sync_queue.bulkPut(items);
+}
+
 async function enqueueSync(
   database: CollegeAttendanceDB,
   tableName: SyncableTableName,
@@ -114,16 +140,9 @@ async function enqueueSync(
   operation: "upsert" | "delete",
   payload: Record<string, unknown>
 ): Promise<void> {
-  const item: SyncQueueItem = {
-    id: createId("sync"),
-    table_name: tableName,
-    record_id: recordId,
-    operation,
-    payload,
-    status: "pending",
-    created_at: new Date().toISOString(),
-  };
-  await database.sync_queue.put(item);
+  await enqueueSyncBatch(database, [
+    { tableName, recordId, operation, payload },
+  ]);
 }
 
 /**
@@ -184,7 +203,7 @@ export function buildSampleDataset(referenceDateStr = getTodayLocalDate()): {
     {
       id: "cls-bsc-cs-2",
       semester_id: "sem-3",
-      name: "B.Sc CS II",
+      name: "B.A Sem III",
       sort_order: 1,
       is_archived: false,
       created_at: nowIso,
@@ -194,7 +213,7 @@ export function buildSampleDataset(referenceDateStr = getTodayLocalDate()): {
     {
       id: "cls-ba-prog-3",
       semester_id: "sem-5",
-      name: "B.A Prog III",
+      name: "B.A Sem V",
       sort_order: 2,
       is_archived: false,
       created_at: nowIso,
@@ -203,7 +222,7 @@ export function buildSampleDataset(referenceDateStr = getTodayLocalDate()): {
     },
   ];
 
-  // 15 Students across 2 Classes (10 in B.Sc CS II, 5 in B.A Prog III)
+  // 15 Students across 2 Classes (10 in B.A Sem III, 5 in B.A Sem V)
   const bscRoster: Array<[string, string, string]> = [
     ["stu-112A001", "112A001", "Aarav Sharma"],
     ["stu-112A002", "112A002", "Ananya Verma"],
@@ -262,8 +281,8 @@ export function buildSampleDataset(referenceDateStr = getTodayLocalDate()): {
       id: "subj-cs-301",
       semester_id: "sem-3",
       class_id: "cls-bsc-cs-2",
-      name: "Data Structures",
-      code: "CS-301",
+      name: "Microeconomics",
+      code: "ECO-301",
       is_elective: false,
       elective_student_ids: [],
       sort_order: 1,
@@ -276,8 +295,8 @@ export function buildSampleDataset(referenceDateStr = getTodayLocalDate()): {
       id: "subj-cs-302",
       semester_id: "sem-3",
       class_id: "cls-bsc-cs-2",
-      name: "Database Systems",
-      code: "CS-302",
+      name: "Indian History",
+      code: "HIS-302",
       is_elective: false,
       elective_student_ids: [],
       sort_order: 2,
@@ -290,8 +309,8 @@ export function buildSampleDataset(referenceDateStr = getTodayLocalDate()): {
       id: "subj-cs-303e",
       semester_id: "sem-3",
       class_id: "cls-bsc-cs-2",
-      name: "Python & AI Lab (Elec)",
-      code: "CS-303E",
+      name: "Sociology (Elec)",
+      code: "SOC-303E",
       is_elective: true,
       elective_student_ids: electiveSubsetIds,
       sort_order: 3,
@@ -305,7 +324,7 @@ export function buildSampleDataset(referenceDateStr = getTodayLocalDate()): {
       semester_id: "sem-5",
       class_id: "cls-ba-prog-3",
       name: "Political Theory",
-      code: "BA-501",
+      code: "POL-501",
       is_elective: false,
       elective_student_ids: [],
       sort_order: 4,
@@ -390,7 +409,7 @@ export function buildSampleDataset(referenceDateStr = getTodayLocalDate()): {
 
   let bscSessionIndex = 0;
   sampleDays.forEach((dateStr, dayIdx) => {
-    // Session 1 each day: B.Sc CS II — Data Structures — P1
+    // Session 1 each day: B.A Sem III — Microeconomics — P1
     const s1Id = makeDeterministicSessionId(
       dateStr,
       "cls-bsc-cs-2",
@@ -425,7 +444,7 @@ export function buildSampleDataset(referenceDateStr = getTodayLocalDate()): {
     }
     bscSessionIndex++;
 
-    // On days 0..3 also record P2 Database Systems & P3 Elective; leave latest day P2 unsaved for demoing fresh Roll Call!
+    // On days 0..3 also record P2 Indian History & P3 Elective; leave latest day P2 unsaved for demoing fresh Roll Call!
     if (dayIdx < 4) {
       const s2Id = makeDeterministicSessionId(
         dateStr,
@@ -545,13 +564,163 @@ export function buildSampleDataset(referenceDateStr = getTodayLocalDate()): {
   };
 }
 
+export const STARTER_BASELINE_ISO = "2025-01-01T00:00:00.000Z";
+
+export const STARTER_SEMESTER_NAMES = [
+  "Sem I",
+  "Sem II",
+  "Sem III",
+  "Sem IV",
+  "Sem V",
+  "Sem VI",
+  "Sem VII",
+  "Sem VIII",
+] as const;
+
+export const STARTER_CLASS_TEMPLATES = [
+  { slug: "ba-general", name: "B.A General" },
+  { slug: "english-hons", name: "English (Hons)" },
+  { slug: "economics-hons", name: "Economics (Hons)" },
+  { slug: "history-hons", name: "History (Hons)" },
+  { slug: "political-science-hons", name: "Political Science (Hons)" },
+  { slug: "education-hons", name: "Education (Hons)" },
+  { slug: "sociology-hons", name: "Sociology (Hons)" },
+] as const;
+
+export const STARTER_PERIODS = [
+  { id: "per-1", name: "P1", time_label: "09:00–09:50", sort_order: 1 },
+  { id: "per-2", name: "P2", time_label: "10:00–10:50", sort_order: 2 },
+  { id: "per-3", name: "P3", time_label: "11:00–11:50", sort_order: 3 },
+  { id: "per-4", name: "P4", time_label: "12:00–12:50", sort_order: 4 },
+  { id: "per-5", name: "P5", time_label: "14:00–14:50", sort_order: 5 },
+] as const;
+
 /**
- * Production clean-start initializer: opens IndexedDB cleanly without auto-seeding demo students.
- * Users can optionally load demo data via Manage -> College or the Roll Call empty state.
+ * Builds Mount Tiyi College starter master lists (Sem I–VIII, 7 classes per semester,
+ * shared P1–P5 periods) with a fixed baseline timestamp so any real faculty edit
+ * always wins during multi-device Supabase sync.
+ */
+export function buildStarterMasterData(): {
+  semesters: SemesterRecord[];
+  classes: ClassRecord[];
+  periods: PeriodRecord[];
+} {
+  const semesters: SemesterRecord[] = STARTER_SEMESTER_NAMES.map((name, idx) => ({
+    id: `sem-${idx + 1}`,
+    name,
+    sort_order: idx + 1,
+    is_archived: false,
+    created_at: STARTER_BASELINE_ISO,
+    updated_at: STARTER_BASELINE_ISO,
+    updated_by: "System",
+  }));
+
+  const classes: ClassRecord[] = [];
+  semesters.forEach((sem) => {
+    STARTER_CLASS_TEMPLATES.forEach((tmpl, cIdx) => {
+      classes.push({
+        id: `cls-${sem.id}-${tmpl.slug}`,
+        semester_id: sem.id,
+        name: tmpl.name,
+        sort_order: cIdx + 1,
+        is_archived: false,
+        created_at: STARTER_BASELINE_ISO,
+        updated_at: STARTER_BASELINE_ISO,
+        updated_by: "System",
+      });
+    });
+  });
+
+  const periods: PeriodRecord[] = STARTER_PERIODS.map((p) => ({
+    id: p.id,
+    name: p.name,
+    time_label: p.time_label,
+    sort_order: p.sort_order,
+    is_archived: false,
+    created_at: STARTER_BASELINE_ISO,
+    updated_at: STARTER_BASELINE_ISO,
+    updated_by: "System",
+  }));
+
+  return { semesters, classes, periods };
+}
+
+export async function seedStarterMasterData(
+  database: CollegeAttendanceDB = db,
+  options: { enqueueForSync?: boolean } = {}
+): Promise<void> {
+  const enqueueForSync = options.enqueueForSync ?? false;
+  const starter = buildStarterMasterData();
+  await database.transaction(
+    "rw",
+    [
+      database.semesters,
+      database.classes,
+      database.periods,
+      database.sync_queue,
+    ],
+    async () => {
+      const existingSemIds = new Set(await database.semesters.toCollection().primaryKeys());
+      const existingClsIds = new Set(await database.classes.toCollection().primaryKeys());
+      const existingPerIds = new Set(await database.periods.toCollection().primaryKeys());
+
+      const newSems = starter.semesters.filter((s) => !existingSemIds.has(s.id));
+      const newClasses = starter.classes.filter((c) => !existingClsIds.has(c.id));
+      const newPeriods = starter.periods.filter((p) => !existingPerIds.has(p.id));
+
+      if (newSems.length > 0) await database.semesters.bulkPut(newSems);
+      if (newClasses.length > 0) await database.classes.bulkPut(newClasses);
+      if (newPeriods.length > 0) await database.periods.bulkPut(newPeriods);
+
+      if (enqueueForSync) {
+        const entries: EnqueueSyncEntry[] = [
+          ...newSems.map((s) => ({
+            tableName: "semesters" as const,
+            recordId: s.id,
+            operation: "upsert" as const,
+            payload: s as unknown as Record<string, unknown>,
+          })),
+          ...newClasses.map((c) => ({
+            tableName: "classes" as const,
+            recordId: c.id,
+            operation: "upsert" as const,
+            payload: c as unknown as Record<string, unknown>,
+          })),
+          ...newPeriods.map((p) => ({
+            tableName: "periods" as const,
+            recordId: p.id,
+            operation: "upsert" as const,
+            payload: p as unknown as Record<string, unknown>,
+          })),
+        ];
+        await enqueueSyncBatch(database, entries);
+      }
+    }
+  );
+  if (database === db) {
+    setSeedPreference("auto");
+    invalidateDataViewCaches();
+  }
+}
+
+/**
+ * First-launch initializer: opens IndexedDB and prefills starter Semesters (Sem I–VIII),
+ * Classes (B.A General + 6 Honours per semester), and shared Periods (P1–P5) without
+ * queueing cloud overwrites or adding demo students.
  */
 export async function ensureSeeded(database: CollegeAttendanceDB = db): Promise<void> {
-  void getSeedPreference();
   await database.open();
+  if (database === db && getSeedPreference() === "cleared") {
+    return;
+  }
+  const [semCount, clsCount, perCount] = await Promise.all([
+    database.semesters.count(),
+    database.classes.count(),
+    database.periods.count(),
+  ]);
+  if (semCount === 0 && clsCount === 0 && perCount === 0) {
+    await seedStarterMasterData(database, { enqueueForSync: false });
+  }
 }
 
 export async function seedDatabaseWithSample(
@@ -593,6 +762,9 @@ export async function seedDatabaseWithSample(
     }
   );
   setSeedPreference("seeded");
+  if (database === db) {
+    invalidateDataViewCaches();
+  }
 }
 
 export async function clearAllDatabaseData(
@@ -625,6 +797,7 @@ export async function clearAllDatabaseData(
   );
   setSeedPreference("cleared");
   if (database === db) {
+    invalidateDataViewCaches();
     updateInstitutionSettings({
       last_pulled_at: undefined,
       last_synced_at: undefined,
@@ -747,13 +920,6 @@ export async function saveAttendanceRegister(
       };
 
       await database.attendance_sessions.put(session);
-      await enqueueSync(
-        database,
-        "attendance_sessions",
-        session.id,
-        "upsert",
-        session as unknown as Record<string, unknown>
-      );
 
       const recordsToPut: AttendanceRecord[] = entries.map((entry) => ({
         id: `${sessionId}__${entry.student_id}`,
@@ -765,16 +931,25 @@ export async function saveAttendanceRegister(
         updated_by: faculty_name,
       }));
 
-      await database.attendance_records.bulkPut(recordsToPut);
-      for (const rec of recordsToPut) {
-        await enqueueSync(
-          database,
-          "attendance_records",
-          rec.id,
-          "upsert",
-          rec as unknown as Record<string, unknown>
-        );
+      if (recordsToPut.length > 0) {
+        await database.attendance_records.bulkPut(recordsToPut);
       }
+
+      const queueEntries: EnqueueSyncEntry[] = [
+        {
+          tableName: "attendance_sessions",
+          recordId: session.id,
+          operation: "upsert",
+          payload: session as unknown as Record<string, unknown>,
+        },
+        ...recordsToPut.map((rec) => ({
+          tableName: "attendance_records" as const,
+          recordId: rec.id,
+          operation: "upsert" as const,
+          payload: rec as unknown as Record<string, unknown>,
+        })),
+      ];
+      await enqueueSyncBatch(database, queueEntries);
 
       return { session, isUpdate: Boolean(existing) };
     }
@@ -997,15 +1172,15 @@ export async function bulkImportStudents(
 
       if (created.length > 0) {
         await database.students.bulkPut(created);
-        for (const stu of created) {
-          await enqueueSync(
-            database,
-            "students",
-            stu.id,
-            "upsert",
-            stu as unknown as Record<string, unknown>
-          );
-        }
+        await enqueueSyncBatch(
+          database,
+          created.map((stu) => ({
+            tableName: "students" as const,
+            recordId: stu.id,
+            operation: "upsert" as const,
+            payload: stu as unknown as Record<string, unknown>,
+          }))
+        );
       }
       return sortStudentsByRoll(created);
     }
@@ -1234,21 +1409,27 @@ export async function reorderMasterItems(
   facultyName: string,
   database: CollegeAttendanceDB = db
 ): Promise<void> {
+  const validIds = orderedIds.filter(Boolean);
+  if (validIds.length === 0) return;
+
   const nowIso = new Date().toISOString();
   await database.transaction(
     "rw",
-    [database.semesters, database.classes, database.subjects, database.periods, database.sync_queue],
+    [database.table(table), database.sync_queue],
     async () => {
-      const tbl = database.table(table);
-      for (let i = 0; i < orderedIds.length; i++) {
-        const id = orderedIds[i];
-        if (!id) continue;
-        const item = (await tbl.get(id)) as
-          | SemesterRecord
-          | ClassRecord
-          | SubjectRecord
-          | PeriodRecord
-          | undefined;
+      const tbl = database.table<
+        SemesterRecord | ClassRecord | SubjectRecord | PeriodRecord,
+        string
+      >(table);
+      const existingItems = await tbl.bulkGet(validIds);
+      const updatedItems: Array<
+        SemesterRecord | ClassRecord | SubjectRecord | PeriodRecord
+      > = [];
+      const queueEntries: EnqueueSyncEntry[] = [];
+
+      for (let i = 0; i < validIds.length; i++) {
+        const id = validIds[i]!;
+        const item = existingItems[i];
         if (!item) continue;
         const updated = {
           ...item,
@@ -1256,14 +1437,18 @@ export async function reorderMasterItems(
           updated_at: nowIso,
           updated_by: facultyName,
         };
-        await tbl.put(updated);
-        await enqueueSync(
-          database,
-          table,
-          id,
-          "upsert",
-          updated as unknown as Record<string, unknown>
-        );
+        updatedItems.push(updated);
+        queueEntries.push({
+          tableName: table,
+          recordId: id,
+          operation: "upsert",
+          payload: updated as unknown as Record<string, unknown>,
+        });
+      }
+
+      if (updatedItems.length > 0) {
+        await tbl.bulkPut(updatedItems);
+        await enqueueSyncBatch(database, queueEntries);
       }
     }
   );
@@ -1453,31 +1638,44 @@ export function shouldAcceptRemoteRecord(
   }
   const localMs = toTimestampMs(localUpdatedAt);
   if (localMs === 0) return true;
-  return remoteMs >= localMs;
+  return remoteMs > localMs;
 }
 
+const SYNC_SNAPSHOT_TABLE_ORDER: SyncableTableName[] = [
+  "semesters",
+  "classes",
+  "subjects",
+  "periods",
+  "students",
+  "attendance_sessions",
+  "attendance_records",
+  "locked_months",
+];
+
 /**
- * Transactionally merges remote cloud rows into Dexie IndexedDB across all 8 synced tables.
- * Respects unsynced local changes in sync_queue so offline faculty edits are never lost.
+ * Transactionally merges remote cloud rows into Dexie IndexedDB across only the
+ * touched tables in dependency order, using bulkGet/bulkPut to eliminate N+1 locks.
  */
 export async function applyRemoteSyncSnapshot(
   snapshot: RemoteSyncSnapshot,
   database: CollegeAttendanceDB = db
 ): Promise<number> {
+  const nonEmptyTables = SYNC_SNAPSHOT_TABLE_ORDER.filter((tableName) => {
+    const rows = snapshot[tableName];
+    return Array.isArray(rows) && rows.length > 0;
+  });
+
+  if (nonEmptyTables.length === 0) {
+    return 0;
+  }
+
   let appliedCount = 0;
 
   await database.transaction(
     "rw",
     [
-      database.semesters,
-      database.classes,
-      database.subjects,
-      database.periods,
-      database.students,
-      database.attendance_sessions,
-      database.attendance_records,
-      database.locked_months,
       database.sync_queue,
+      ...nonEmptyTables.map((tableName) => database.table(tableName)),
     ],
     async () => {
       const pendingItems = await database.sync_queue
@@ -1508,10 +1706,12 @@ export async function applyRemoteSyncSnapshot(
       ) => {
         if (!rows || rows.length === 0) return;
         const tbl = database.table<T, string>(tableName);
+        const existingRows = await tbl.bulkGet(rows.map((r) => r.id));
         const toPut: T[] = [];
 
-        for (const remote of rows) {
-          const local = await tbl.get(remote.id);
+        for (let i = 0; i < rows.length; i++) {
+          const remote = rows[i]!;
+          const local = existingRows[i];
           const pendingTs = pendingMap.get(`${tableName}__${remote.id}`);
           if (
             shouldAcceptRemoteRecord(
@@ -1530,16 +1730,30 @@ export async function applyRemoteSyncSnapshot(
         }
       };
 
-      await mergeTable("semesters", snapshot.semesters);
-      await mergeTable("classes", snapshot.classes);
-      await mergeTable("subjects", snapshot.subjects);
-      await mergeTable("periods", snapshot.periods);
-      await mergeTable("students", snapshot.students);
-      await mergeTable("attendance_sessions", snapshot.attendance_sessions);
-      await mergeTable("attendance_records", snapshot.attendance_records);
-      await mergeTable("locked_months", snapshot.locked_months);
+      for (const tableName of nonEmptyTables) {
+        if (tableName === "semesters")
+          await mergeTable("semesters", snapshot.semesters);
+        else if (tableName === "classes")
+          await mergeTable("classes", snapshot.classes);
+        else if (tableName === "subjects")
+          await mergeTable("subjects", snapshot.subjects);
+        else if (tableName === "periods")
+          await mergeTable("periods", snapshot.periods);
+        else if (tableName === "students")
+          await mergeTable("students", snapshot.students);
+        else if (tableName === "attendance_sessions")
+          await mergeTable("attendance_sessions", snapshot.attendance_sessions);
+        else if (tableName === "attendance_records")
+          await mergeTable("attendance_records", snapshot.attendance_records);
+        else if (tableName === "locked_months")
+          await mergeTable("locked_months", snapshot.locked_months);
+      }
     }
   );
+
+  if (appliedCount > 0 && database === db) {
+    invalidateDataViewCaches();
+  }
 
   return appliedCount;
 }

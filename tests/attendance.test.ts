@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  buildBaselineNoteMap,
   buildBaselineStatusMap,
   buildDailyAbsenteesReport,
   buildMonthlyConsolidation,
@@ -10,12 +11,14 @@ import {
   getEffectiveStudentsForSession,
   hasUnsavedRegisterChanges,
   isRollNumberUnique,
+  mergeNewStudentsIntoNoteMap,
   mergeNewStudentsIntoStatusMap,
   parseBulkCsvStudents,
   sortStudentsByRoll,
 } from "@/lib/attendance-math";
 import {
   CollegeAttendanceDB,
+  STARTER_BASELINE_ISO,
   addStudent,
   applyRemoteSyncSnapshot,
   buildSampleDataset,
@@ -29,6 +32,7 @@ import {
   shouldAcceptRemoteRecord,
   toggleMonthLock,
   updateStudent,
+  upsertPeriod,
 } from "@/lib/db";
 import {
   pullFromSupabase,
@@ -38,12 +42,16 @@ import {
   sortAndDedupeSyncQueue,
 } from "@/lib/sync";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import type { ContentImage, DynamicBackground } from "pdfmake/interfaces";
 import {
   buildDailyAbsenteesDocDef,
   buildDailyAttendanceDocDef,
   buildMonthlyStatementDocDef,
 } from "@/lib/pdf-generator";
-import { DEFAULT_INSTITUTION_SETTINGS } from "@/lib/settings";
+import {
+  DEFAULT_INSTITUTION_SETTINGS,
+  getInstitutionSettings,
+} from "@/lib/settings";
 import type {
   AttendanceRecord,
   AttendanceSessionRecord,
@@ -343,31 +351,31 @@ describe("Bulk CSV Parser & WhatsApp Formatting", () => {
     const msg = formatWhatsAppAbsenteesText({
       date: "2026-12-12",
       collegeName: "Mount Tiyi College",
-      departmentName: "CS Dept",
-      scopeLabel: "B.Sc CS II",
+      departmentName: "Wokha, Nagaland • Estd. 1974",
+      scopeLabel: "B.A Sem III",
       absentList: [
         {
           student: s1,
           periodLabels: ["P1", "P2"],
-          subjectLabels: ["Data Structures"],
-          classLabel: "B.Sc CS II",
+          subjectLabels: ["Microeconomics"],
+          classLabel: "B.A Sem III",
           groupKey: "k1",
-          groupTitle: "B.Sc CS II",
+          groupTitle: "B.A Sem III",
         },
       ],
       leaveList: [
         {
           student: s2,
           periodLabels: ["P1"],
-          subjectLabels: ["Data Structures"],
-          classLabel: "B.Sc CS II",
+          subjectLabels: ["Microeconomics"],
+          classLabel: "B.A Sem III",
           groupKey: "k2",
-          groupTitle: "B.Sc CS II",
+          groupTitle: "B.A Sem III",
         },
       ],
     });
     expect(msg).toContain("ABSENT (A) — 1 Student");
-    expect(msg).toContain("112A004 — Divya Nair [B.Sc CS II | P1, P2]");
+    expect(msg).toContain("112A004 — Divya Nair [B.A Sem III | P1, P2]");
     expect(msg).toContain("ON LEAVE (L) — Counted as Present (1)");
     expect(msg).toContain("112A003 — Chibenthung Lotha");
   });
@@ -629,7 +637,7 @@ describe("Offline A4 PDF Definition Builders & pdfmake Compilation", () => {
     const absDoc = buildDailyAbsenteesDocDef({
       date: "2026-12-12",
       mode: "class",
-      scopeLabel: "Sem III • B.Sc CS II",
+      scopeLabel: "Sem III • B.A Sem III",
       settings: DEFAULT_INSTITUTION_SETTINGS,
       absentItems: absReport.absentItems,
       leaveItems: absReport.leaveItems,
@@ -682,11 +690,47 @@ describe("Offline A4 PDF Definition Builders & pdfmake Compilation", () => {
 });
 
 describe("Production Clean Start, Bidirectional Sync & Conflict Resolution", () => {
-  it("starts completely blank when ensureSeeded runs on a fresh database", async () => {
+  it("prefills Sem I–VIII, 7 classes per semester, and shared P1–P5 periods without demo students or sync writes", async () => {
     const freshDb = new CollegeAttendanceDB(`clean_${Math.random().toString(36).slice(2)}`);
     await ensureSeeded(freshDb);
-    expect(await freshDb.semesters.count()).toBe(0);
+    expect(await freshDb.semesters.count()).toBe(8);
+    expect(await freshDb.classes.count()).toBe(56);
+    expect(await freshDb.periods.count()).toBe(5);
+    expect(await freshDb.subjects.count()).toBe(0);
     expect(await freshDb.students.count()).toBe(0);
+    expect(await freshDb.sync_queue.count()).toBe(0);
+
+    const p1 = await freshDb.periods.get("per-1");
+    expect(p1?.name).toBe("P1");
+    expect(p1?.time_label).toBe("09:00–09:50");
+    expect(p1?.updated_at).toBe(STARTER_BASELINE_ISO);
+
+    const p5 = await freshDb.periods.get("per-5");
+    expect(p5?.name).toBe("P5");
+    expect(p5?.time_label).toBe("14:00–14:50");
+
+    // Re-running ensureSeeded preserves customized shared periods
+    await upsertPeriod(
+      { id: "per-1", name: "P1", time_label: "09:15–10:05", faculty_name: "Faculty A" },
+      freshDb
+    );
+    await ensureSeeded(freshDb);
+    expect((await freshDb.periods.get("per-1"))?.time_label).toBe("09:15–10:05");
+
+    // Fresh install receives another faculty member's period timing edit & new period via sync
+    const secondDeviceDb = new CollegeAttendanceDB(`clean_dev2_${Math.random().toString(36).slice(2)}`);
+    await ensureSeeded(secondDeviceDb);
+    const updatedP1 = (await freshDb.periods.get("per-1"))!;
+    const addedP6 = await upsertPeriod(
+      { name: "P6", time_label: "15:00–15:50", faculty_name: "Faculty A" },
+      freshDb
+    );
+    await applyRemoteSyncSnapshot(
+      { periods: [updatedP1, addedP6] },
+      secondDeviceDb
+    );
+    expect((await secondDeviceDb.periods.get("per-1"))?.time_label).toBe("09:15–10:05");
+    expect((await secondDeviceDb.periods.get(addedP6.id))?.name).toBe("P6");
   });
 
   it("uses deterministic session IDs for multi-teacher offline conflict avoidance", async () => {
@@ -855,7 +899,7 @@ describe("Production Clean Start, Bidirectional Sync & Conflict Resolution", () 
 describe("Hardening Verification Suite (Period Absentees, Paginated Sync, Quick Add, Monthly Date Grid, PDF)", () => {
   it("groups buildDailyAbsenteesReport separately by period in period mode with period sort order", () => {
     const sample = buildSampleDataset("2026-12-13");
-    // Pick dayIdx 1 where B.Sc CS II has P1 (subj-cs-301), P2 (subj-cs-302), and P3 (subj-cs-303e)
+    // Pick dayIdx 1 where B.A Sem III has P1 (subj-cs-301), P2 (subj-cs-302), and P3 (subj-cs-303e)
     const targetDate = sample.attendance_sessions[0]!.date;
     const daySessions = sample.attendance_sessions.filter((s) => s.date === targetDate);
     // Ensure a student is absent across two different periods on the same day
@@ -904,12 +948,12 @@ describe("Hardening Verification Suite (Period Absentees, Paginated Sync, Quick 
       {
         key: "per-1__cls-bsc-cs-2__stu-112A004",
         title: "P1 (09:00–09:50)",
-        subjects: ["Data Structures"],
+        subjects: ["Microeconomics"],
       },
       {
         key: "per-2__cls-bsc-cs-2__stu-112A004",
         title: "P2 (10:00–10:50)",
-        subjects: ["Database Systems"],
+        subjects: ["Indian History"],
       },
     ]);
   });
@@ -1231,7 +1275,7 @@ describe("Hardening Verification Suite (Period Absentees, Paginated Sync, Quick 
     // Uses actual session faculty name (Dr. M. Lotha), NOT exporter
     expect(dailyJson).toContain("Dr. M. Lotha");
     expect(dailyJson).not.toContain("Exporter Name");
-    expect(dailyJson).toContain("Data Structures (CS-301)");
+    expect(dailyJson).toContain("Microeconomics (ECO-301)");
     expect(dailyJson).toContain("P1 (09:00–09:50)");
     expect(dailyJson).toContain('"dontBreakRows":true');
 
@@ -1443,5 +1487,453 @@ describe("Hardening Verification Suite (Period Absentees, Paginated Sync, Quick 
         (globalThis as { window?: unknown }).window = prevWindow;
       }
     }
+  });
+
+  it("embeds Mount Tiyi College crest header and centered page watermark across all 3 PDF templates", async () => {
+    const sample = buildSampleDataset("2026-12-13");
+    const firstSem = sample.semesters[0]!;
+    const firstClass = sample.classes[0]!;
+    const firstSubj = sample.subjects[0]!;
+    const firstPer = sample.periods[0]!;
+    const firstSess = sample.attendance_sessions.find(
+      (s) => s.class_id === firstClass.id
+    )!;
+    const classStudents = sample.students.filter(
+      (s) => s.class_id === firstClass.id
+    );
+
+    const dailyDoc = buildDailyAttendanceDocDef({
+      mode: "class-wise",
+      date: firstSess.date,
+      settings: DEFAULT_INSTITUTION_SETTINGS,
+      semester: firstSem,
+      classItem: firstClass,
+      subject: firstSubj,
+      period: firstPer,
+      sessions: [
+        {
+          session: firstSess,
+          className: firstClass.name,
+          semesterName: firstSem.name,
+          subjectName: firstSubj.name,
+          subjectCode: firstSubj.code,
+          periodName: firstPer.name,
+          rows: classStudents.map((student) => ({ student, status: "P" })),
+        },
+      ],
+    });
+
+    const absDoc = buildDailyAbsenteesDocDef({
+      date: firstSess.date,
+      mode: "class",
+      scopeLabel: "All Classes",
+      settings: DEFAULT_INSTITUTION_SETTINGS,
+      absentItems: [],
+      leaveItems: [],
+    });
+
+    const monthlyDoc = buildMonthlyStatementDocDef({
+      month: "2026-12",
+      mode: "class-wise",
+      settings: DEFAULT_INSTITUTION_SETTINGS,
+      semesterName: firstSem.name,
+      className: firstClass.name,
+      isLocked: false,
+      rows: [],
+      sessions: [],
+    });
+
+    for (const [doc, pageSize] of [
+      [dailyDoc, { width: 595.28, height: 841.89, orientation: "portrait" }],
+      [absDoc, { width: 595.28, height: 841.89, orientation: "portrait" }],
+      [monthlyDoc, { width: 841.89, height: 595.28, orientation: "landscape" }],
+    ] as const) {
+      expect(doc.images?.mtcCrest).toMatch(/^data:image\/png;base64,/);
+      expect(doc.images?.mtcWatermark).toMatch(/^data:image\/png;base64,/);
+      expect(JSON.stringify(doc.content)).toContain('"image":"mtcCrest"');
+      expect(typeof doc.background).toBe("function");
+
+      const bgNode = (doc.background as DynamicBackground)(1, {
+        width: pageSize.width,
+        height: pageSize.height,
+        orientation: pageSize.orientation,
+      }) as ContentImage;
+      expect(bgNode.image).toBe("mtcWatermark");
+      const pos = bgNode.absolutePosition as { x: number; y: number };
+      expect(pos.x).toBeGreaterThan(0);
+      expect(pos.y).toBeGreaterThan(0);
+    }
+
+    // Verify daily Portrait PDF also compiles cleanly to binary PDF with crest + watermark
+    const pdfMakeMod = await import("pdfmake/build/pdfmake");
+    const vfsMod = await import("pdfmake/build/vfs_fonts");
+    const pdfMake =
+      (pdfMakeMod as unknown as { default?: typeof pdfMakeMod }).default ??
+      pdfMakeMod;
+    const vfs =
+      (vfsMod as unknown as { default?: Record<string, string> }).default ??
+      (vfsMod as unknown as Record<string, string>);
+    const dailyBuf = await new Promise<Buffer>((resolve) => {
+      pdfMake
+        .createPdf(dailyDoc, undefined, undefined, vfs)
+        .getBuffer((b) => resolve(b));
+    });
+    expect(dailyBuf.subarray(0, 5).toString("ascii")).toBe("%PDF-");
+  });
+
+  it("uses authentic Mount Tiyi College subtitle defaults, blank faculty list, and upgrades legacy placeholders", () => {
+    expect(DEFAULT_INSTITUTION_SETTINGS.college_name).toBe("Mount Tiyi College");
+    expect(DEFAULT_INSTITUTION_SETTINGS.department_name).toBe(
+      "Wokha, Nagaland • Estd. 1974"
+    );
+    expect(DEFAULT_INSTITUTION_SETTINGS.department_name).not.toContain(
+      "Computer Science"
+    );
+    expect(DEFAULT_INSTITUTION_SETTINGS.faculty_name).toBe("");
+    expect(DEFAULT_INSTITUTION_SETTINGS.faculty_profiles).toEqual([]);
+
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const store = new Map<string, string>();
+    store.set(
+      "mtc_attendance_settings_v1",
+      JSON.stringify({
+        college_name: "Mount Tiyi College",
+        department_name: "Department of Computer Science",
+        faculty_name: "Prof. R. Das",
+        faculty_profiles: [
+          "Prof. R. Das",
+          "Dr. M. Lotha",
+          "Prof. K. Patton",
+          "Dr. S. Jamir",
+        ],
+      })
+    );
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+      },
+    };
+
+    try {
+      const upgraded = getInstitutionSettings();
+      expect(upgraded.department_name).toBe("Wokha, Nagaland • Estd. 1974");
+      expect(upgraded.faculty_name).toBe("");
+      expect(upgraded.faculty_profiles).toEqual([]);
+
+      store.set(
+        "mtc_attendance_settings_v1",
+        JSON.stringify({
+          college_name: "Mount Tiyi College",
+          department_name: "Department of Political Science",
+          faculty_name: "Ms. Custom Faculty",
+          faculty_profiles: ["Ms. Custom Faculty"],
+        })
+      );
+      const custom = getInstitutionSettings();
+      expect(custom.department_name).toBe("Department of Political Science");
+      expect(custom.faculty_name).toBe("Ms. Custom Faculty");
+      expect(custom.faculty_profiles).toEqual(["Ms. Custom Faculty"]);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
+  });
+});
+
+describe("Performance Hardening Suite (Overlap Skip, Reference Equality, Parallel Pull, Batched Queue)", () => {
+  it("shouldAcceptRemoteRecord rejects equal timestamps (10s overlap) and accepts missing or strictly newer rows", async () => {
+    expect(shouldAcceptRemoteRecord(undefined, "2026-12-13T10:00:00.000Z")).toBe(true);
+    expect(
+      shouldAcceptRemoteRecord(
+        "2026-12-13T10:00:00.000Z",
+        "2026-12-13T10:00:00.000Z"
+      )
+    ).toBe(false);
+    expect(
+      shouldAcceptRemoteRecord(
+        "2026-12-13T10:00:00.000Z",
+        "2026-12-13T10:00:01.000Z"
+      )
+    ).toBe(true);
+
+    const perfDb = new CollegeAttendanceDB(`overlap_${Math.random().toString(36).slice(2)}`);
+    await perfDb.semesters.put({
+      id: "sem-overlap",
+      name: "Sem III",
+      sort_order: 1,
+      is_archived: false,
+      created_at: "2026-12-13T09:00:00.000Z",
+      updated_at: "2026-12-13T10:00:00.000Z",
+      updated_by: "Prof. R. Das",
+    });
+
+    const zeroRewrites = await applyRemoteSyncSnapshot(
+      {
+        semesters: [
+          {
+            id: "sem-overlap",
+            name: "Sem III",
+            sort_order: 1,
+            is_archived: false,
+            created_at: "2026-12-13T09:00:00.000Z",
+            updated_at: "2026-12-13T10:00:00.000Z",
+            updated_by: "Prof. R. Das",
+          },
+        ],
+      },
+      perfDb
+    );
+    expect(zeroRewrites).toBe(0);
+    expect(await applyRemoteSyncSnapshot({}, perfDb)).toBe(0);
+  });
+
+  it("mergeNewStudentsIntoStatusMap returns identical reference when no new student IDs exist", () => {
+    const prevMap: Record<string, "P" | "A" | "L"> = {
+      "stu-1": "P",
+      "stu-2": "A",
+      "stu-3": "L",
+    };
+    const sameStudents = [{ id: "stu-1" }, { id: "stu-2" }, { id: "stu-3" }];
+    const mergedSame = mergeNewStudentsIntoStatusMap(prevMap, sameStudents, [
+      { student_id: "stu-2", status: "P" },
+    ]);
+    expect(mergedSame).toBe(prevMap);
+
+    const withNew = mergeNewStudentsIntoStatusMap(
+      prevMap,
+      [...sameStudents, { id: "stu-4" }],
+      [{ student_id: "stu-4", status: "L" }]
+    );
+    expect(withNew).not.toBe(prevMap);
+    expect(withNew).toEqual({
+      "stu-1": "P",
+      "stu-2": "A",
+      "stu-3": "L",
+      "stu-4": "L",
+    });
+  });
+
+  it("pullFromSupabase fetches tables concurrently with pagination and advances max server_updated_at", async () => {
+    const parallelDb = new CollegeAttendanceDB(`par_pull_${Math.random().toString(36).slice(2)}`);
+    const remoteStudents = Array.from({ length: 1100 }, (_, i) => ({
+      id: `stu-par-${i + 1}`,
+      class_id: "cls-par-1",
+      roll_no: `112A${String(i + 1).padStart(4, "0")}`,
+      name: `Student ${i + 1}`,
+      is_archived: false,
+      created_at: "2026-12-13T08:00:00.000Z",
+      updated_at: "2026-12-13T08:00:00.000Z",
+      server_updated_at: `2026-12-13T08:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
+      updated_by: "Prof. Server",
+    }));
+
+    const latestSemesterTs = "2026-12-13T09:45:12.000Z";
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    const mockClient = {
+      from: (table: string) => {
+        let fromIdx = 0;
+        let toIdx = 999;
+        const builder = {
+          select: () => builder,
+          order: () => builder,
+          gte: () => builder,
+          range: (from: number, to: number) => {
+            fromIdx = from;
+            toIdx = to;
+            return builder;
+          },
+          then: (resolve: (res: { data: unknown[]; error: null }) => void) => {
+            inFlight += 1;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            setTimeout(() => {
+              inFlight -= 1;
+              if (table === "students") {
+                resolve({
+                  data: remoteStudents.slice(fromIdx, toIdx + 1),
+                  error: null,
+                });
+              } else if (table === "semesters" && fromIdx === 0) {
+                resolve({
+                  data: [
+                    {
+                      id: "sem-par-1",
+                      name: "Sem III",
+                      sort_order: 1,
+                      is_archived: false,
+                      created_at: "2026-12-13T08:00:00.000Z",
+                      updated_at: "2026-12-13T09:45:00.000Z",
+                      server_updated_at: latestSemesterTs,
+                      updated_by: "Prof. Server",
+                    },
+                  ],
+                  error: null,
+                });
+              } else {
+                resolve({ data: [], error: null });
+              }
+            }, 5);
+          },
+        };
+        return builder;
+      },
+    } as unknown as SupabaseClient;
+
+    let watermark = "";
+    const result = await pullFromSupabase(mockClient, {
+      database: parallelDb,
+      lastPulledAt: "2026-12-13T07:00:00.000Z",
+      onAdvanceWatermark: (ts) => {
+        watermark = ts;
+      },
+    });
+
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(result.appliedCount).toBe(1101);
+    expect(result.maxServerUpdatedAt).toBe(latestSemesterTs);
+    expect(watermark).toBe(latestSemesterTs);
+    expect(await parallelDb.students.count()).toBe(1100);
+    expect(await parallelDb.semesters.count()).toBe(1);
+  });
+
+  it("saveAttendanceRegister batches sync_queue entries cleanly for session + 65 student rows", async () => {
+    const batchDb = new CollegeAttendanceDB(`batch_save_${Math.random().toString(36).slice(2)}`);
+    const entries = Array.from({ length: 65 }, (_, i) => ({
+      student_id: `stu-b-${i + 1}`,
+      status: (i % 10 === 0 ? "A" : i % 15 === 0 ? "L" : "P") as "P" | "A" | "L",
+    }));
+
+    const saved = await saveAttendanceRegister(
+      {
+        date: "2026-12-13",
+        semester_id: "sem-3",
+        class_id: "cls-bsc-cs-2",
+        subject_id: "subj-1",
+        period_id: "per-1",
+        faculty_name: "Prof. R. Das",
+        entries,
+      },
+      batchDb
+    );
+
+    expect(saved.isUpdate).toBe(false);
+    expect(await batchDb.attendance_sessions.count()).toBe(1);
+    expect(await batchDb.attendance_records.count()).toBe(65);
+    const queued = await batchDb.sync_queue.toArray();
+    expect(queued).toHaveLength(66);
+    expect(queued.filter((q) => q.status === "pending")).toHaveLength(66);
+    expect(queued.filter((q) => q.table_name === "attendance_sessions")).toHaveLength(1);
+    expect(queued.filter((q) => q.table_name === "attendance_records")).toHaveLength(65);
+  });
+});
+
+describe("Leave Remarks & PDF Remarks Rendering", () => {
+  it("hasUnsavedRegisterChanges detects noteMap edits on L records and ignores notes when not L", () => {
+    const students = [{ id: "s1" }, { id: "s2" }];
+    const existingRecords = [
+      { student_id: "s1", status: "L" as const, note: "Medical" },
+      { student_id: "s2", status: "P" as const, note: "" },
+    ];
+
+    const baselineStatuses = buildBaselineStatusMap(students, existingRecords);
+    const baselineNotes = buildBaselineNoteMap(students, existingRecords);
+    expect(baselineNotes).toEqual({ s1: "Medical", s2: "" });
+
+    // Unchanged status & trimmed note -> not dirty
+    expect(
+      hasUnsavedRegisterChanges({
+        students,
+        statusMap: baselineStatuses,
+        noteMap: { s1: "  Medical  ", s2: "" },
+        existingRecords,
+      })
+    ).toBe(false);
+
+    // Changing remark on L student -> dirty
+    expect(
+      hasUnsavedRegisterChanges({
+        students,
+        statusMap: baselineStatuses,
+        noteMap: { s1: "Official Duty", s2: "" },
+        existingRecords,
+      })
+    ).toBe(true);
+
+    // Clearing remark on L student -> dirty
+    expect(
+      hasUnsavedRegisterChanges({
+        students,
+        statusMap: baselineStatuses,
+        noteMap: { s1: "", s2: "" },
+        existingRecords,
+      })
+    ).toBe(true);
+
+    // Stale note on P student does NOT trigger false dirty state
+    expect(
+      hasUnsavedRegisterChanges({
+        students,
+        statusMap: baselineStatuses,
+        noteMap: { s1: "Medical", s2: "Sports" },
+        existingRecords,
+      })
+    ).toBe(false);
+
+    // Reference equality when no new students exist
+    const sameNotes = mergeNewStudentsIntoNoteMap(baselineNotes, students, existingRecords);
+    expect(sameNotes).toBe(baselineNotes);
+
+    // Merging new student preserves unsaved notes
+    const mergedNotes = mergeNewStudentsIntoNoteMap(
+      { s1: "Sports", s2: "" },
+      [...students, { id: "s3" }],
+      [...existingRecords, { student_id: "s3", status: "L" as const, note: "NSS/NCC" }]
+    );
+    expect(mergedNotes).toEqual({ s1: "Sports", s2: "", s3: "NSS/NCC" });
+  });
+
+  it("buildDailyAttendanceDocDef prints custom Leave remarks and falls back to Counted Present", () => {
+    const sample = buildSampleDataset("2026-12-12");
+    const firstSession = sample.attendance_sessions[0]!;
+    const firstClass = sample.classes[0]!;
+    const firstSem = sample.semesters[0]!;
+    const firstSubj = sample.subjects[0]!;
+    const firstPer = sample.periods[0]!;
+    const [stuA, stuB, stuC] = sample.students.filter((s) => s.class_id === firstClass.id);
+
+    const doc = buildDailyAttendanceDocDef({
+      mode: "class-wise",
+      date: firstSession.date,
+      settings: DEFAULT_INSTITUTION_SETTINGS,
+      semester: firstSem,
+      classItem: firstClass,
+      subject: firstSubj,
+      period: firstPer,
+      sessions: [
+        {
+          session: firstSession,
+          className: firstClass.name,
+          semesterName: firstSem.name,
+          subjectName: firstSubj.name,
+          subjectCode: firstSubj.code,
+          periodName: firstPer.name,
+          rows: [
+            { student: stuA!, status: "L", note: "Medical" },
+            { student: stuB!, status: "L", note: "   " },
+            { student: stuC!, status: "P", note: "Ignored note" },
+          ],
+        },
+      ],
+    });
+
+    const serialized = JSON.stringify(doc.content);
+    expect(serialized).toContain("Medical (Counted Present)");
+    expect(serialized).toContain('"Counted Present"');
+    expect(serialized).not.toContain("Ignored note");
   });
 });

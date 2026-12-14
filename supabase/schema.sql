@@ -9,7 +9,7 @@ create table if not exists public.faculty_profiles (
   id uuid primary key references auth.users(id) on delete cascade,
   email text not null default '',
   display_name text not null,
-  department_name text not null default 'Department of Computer Science',
+  department_name text not null default 'Wokha, Nagaland • Estd. 1974',
   role text not null default 'faculty' check (role in ('faculty', 'hod', 'admin')),
   is_active boolean not null default true,
   created_at timestamptz not null default now(),
@@ -361,3 +361,45 @@ $$;
 
 revoke all on function public.keepalive() from public;
 grant execute on function public.keepalive() to anon, authenticated;
+
+-- 4. Idempotent Starter Master Data (Sem I–VIII, 7 Classes per Sem, Shared P1–P5 Periods)
+-- Baseline updated_at = '2025-01-01T00:00:00.000Z' ensures any faculty edit wins during sync.
+do $$
+declare
+  sem_names text[] := array[
+    'Sem I', 'Sem II', 'Sem III', 'Sem IV',
+    'Sem V', 'Sem VI', 'Sem VII', 'Sem VIII'
+  ];
+  cls_slugs text[] := array[
+    'ba-general', 'english-hons', 'economics-hons',
+    'history-hons', 'political-science-hons', 'education-hons', 'sociology-hons'
+  ];
+  cls_names text[] := array[
+    'B.A General', 'English (Hons)', 'Economics (Hons)',
+    'History (Hons)', 'Political Science (Hons)', 'Education (Hons)', 'Sociology (Hons)'
+  ];
+  i integer;
+  j integer;
+  baseline timestamptz := '2025-01-01T00:00:00.000Z';
+begin
+  for i in 1..array_length(sem_names, 1) loop
+    insert into public.semesters (id, name, sort_order, is_archived, created_at, updated_at, updated_by)
+    values ('sem-' || i, sem_names[i], i, false, baseline, baseline, 'System')
+    on conflict (id) do nothing;
+
+    for j in 1..array_length(cls_slugs, 1) loop
+      insert into public.classes (id, semester_id, name, sort_order, is_archived, created_at, updated_at, updated_by)
+      values ('cls-sem-' || i || '-' || cls_slugs[j], 'sem-' || i, cls_names[j], j, false, baseline, baseline, 'System')
+      on conflict (id) do nothing;
+    end loop;
+  end loop;
+
+  insert into public.periods (id, name, time_label, sort_order, is_archived, created_at, updated_at, updated_by)
+  values
+    ('per-1', 'P1', '09:00–09:50', 1, false, baseline, baseline, 'System'),
+    ('per-2', 'P2', '10:00–10:50', 2, false, baseline, baseline, 'System'),
+    ('per-3', 'P3', '11:00–11:50', 3, false, baseline, baseline, 'System'),
+    ('per-4', 'P4', '12:00–12:50', 4, false, baseline, baseline, 'System'),
+    ('per-5', 'P5', '14:00–14:50', 5, false, baseline, baseline, 'System')
+  on conflict (id) do nothing;
+end $$;

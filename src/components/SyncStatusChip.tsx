@@ -2,9 +2,10 @@
 
 import { useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
-import { RefreshCw } from "lucide-react";
 import { db } from "@/lib/db";
 import { syncBidirectional, type CloudAuthState } from "@/lib/sync";
+import { SyncCloudIcon, type SyncCloudState } from "./Icons";
+import { useAppBootstrap } from "./useAppBootstrap";
 
 interface SyncStatusChipProps {
   isOnline: boolean;
@@ -17,8 +18,10 @@ export function SyncStatusChip({
   authState,
   onOpenAuthModal,
 }: SyncStatusChipProps) {
-  const [syncing, setSyncing] = useState(false);
+  const { isSyncing: backgroundSyncing, triggerSyncNow } = useAppBootstrap();
+  const [manualSyncing, setManualSyncing] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
+  const syncing = manualSyncing || backgroundSyncing;
 
   const pendingCount =
     useLiveQuery(
@@ -29,39 +32,62 @@ export function SyncStatusChip({
   const isCloudConfigured = authState.configured;
   const isSignedIn = Boolean(authState.user);
   const needsSignIn = isCloudConfigured && !isSignedIn;
-  const isPendingCloud =
-    isCloudConfigured && (needsSignIn || pendingCount > 0 || !isOnline);
 
-  const dotColor = needsSignIn
-    ? "#C27803"
-    : isPendingCloud
-      ? "#C27803"
-      : "#3CB381";
+  const cloudState: SyncCloudState = syncing
+    ? "syncing"
+    : !isOnline
+      ? "offline"
+      : needsSignIn || (isCloudConfigured && pendingCount > 0)
+        ? "pending"
+        : "synced";
 
   const label = syncing
     ? "Syncing..."
-    : needsSignIn
-      ? "Sign In to Sync"
-      : isCloudConfigured
-        ? isPendingCloud
-          ? `Pending Sync${pendingCount > 0 ? ` (${pendingCount})` : ""}`
-          : "Cloud Synced"
-        : isOnline
-          ? "Offline Synced"
+    : !isOnline
+      ? isCloudConfigured && pendingCount > 0
+        ? `Offline (${pendingCount})`
+        : "Offline"
+      : needsSignIn
+        ? "Sign In to Sync"
+        : isCloudConfigured
+          ? pendingCount > 0
+            ? `Pending (${pendingCount})`
+            : "Synced ✓"
           : "Offline Ready";
+
+  const chipStyle =
+    cloudState === "synced"
+      ? {
+          backgroundColor: "#ECF8F2",
+          borderColor: "#CBEAD9",
+          color: "#1E7E57",
+        }
+      : cloudState === "pending"
+        ? {
+            backgroundColor: "#FEF5E7",
+            borderColor: "#F5D0A9",
+            color: "#B45309",
+          }
+        : cloudState === "syncing"
+          ? {
+              backgroundColor: "#F6F8FB",
+              borderColor: "#CBD5E1",
+              color: "#103778",
+            }
+          : undefined;
 
   const handleTap = async () => {
     if (needsSignIn && onOpenAuthModal) {
       onOpenAuthModal();
       return;
     }
-    setSyncing(true);
+    setManualSyncing(true);
     try {
-      const result = await syncBidirectional();
+      const result = await (triggerSyncNow ? triggerSyncNow() : syncBidirectional());
       setStatusNote(result.message);
       setTimeout(() => setStatusNote(null), 3200);
     } finally {
-      setSyncing(false);
+      setManualSyncing(false);
     }
   };
 
@@ -72,6 +98,8 @@ export function SyncStatusChip({
         onClick={handleTap}
         disabled={syncing}
         className="utility-chip"
+        data-sync-state={cloudState}
+        style={chipStyle}
         title={
           isCloudConfigured
             ? isSignedIn
@@ -80,18 +108,18 @@ export function SyncStatusChip({
             : "Saved locally in offline IndexedDB"
         }
       >
-        <span
-          className="w-[7px] h-[7px] rounded-full shrink-0"
-          style={{ backgroundColor: dotColor }}
+        <SyncCloudIcon
+          state={cloudState}
+          duotone
+          className="w-[15px] h-[15px] shrink-0"
         />
         <span>{label}</span>
-        {syncing && <RefreshCw className="w-3 h-3 animate-spin text-[#64748B]" />}
       </button>
 
       {statusNote && (
         <div
           role="status"
-          className="absolute right-0 top-[36px] z-40 w-[260px] p-2.5 bg-white border border-[#E5E9F0] rounded-[4px] text-[12px] text-[#1A2233] shadow-[0_8px_24px_rgba(16,55,120,0.12)]"
+          className="modal-panel absolute right-0 top-[36px] z-40 w-[260px] p-2.5 text-[12px] text-[#1A2233]"
         >
           {statusNote}
         </div>

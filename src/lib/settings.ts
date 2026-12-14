@@ -3,19 +3,39 @@ import type { InstitutionSettings } from "./types";
 const SETTINGS_KEY = "mtc_attendance_settings_v1";
 const SEED_STATE_KEY = "mtc_attendance_seed_state_v1";
 
+const LEGACY_PLACEHOLDER_DEPARTMENT = "Department of Computer Science";
+const LEGACY_PLACEHOLDER_PROFILES = [
+  "Prof. R. Das",
+  "Dr. M. Lotha",
+  "Prof. K. Patton",
+  "Dr. S. Jamir",
+];
+
+export const COLLEGE_DEPARTMENT_PRESETS = [
+  "Wokha, Nagaland • Estd. 1974",
+  "Department of English",
+  "Department of Economics",
+  "Department of History",
+  "Department of Political Science",
+  "Department of Education",
+  "Department of Sociology",
+] as const;
+
 export const DEFAULT_INSTITUTION_SETTINGS: InstitutionSettings = {
   college_name: "Mount Tiyi College",
-  department_name: "Department of Computer Science",
-  faculty_name: "Prof. R. Das",
-  faculty_profiles: [
-    "Prof. R. Das",
-    "Dr. M. Lotha",
-    "Prof. K. Patton",
-    "Dr. S. Jamir",
-  ],
+  department_name: "Wokha, Nagaland • Estd. 1974",
+  faculty_name: "",
+  faculty_profiles: [],
   supabase_url: "",
   supabase_anon_key: "",
 };
+
+function isLegacyDefaultProfiles(list: string[]): boolean {
+  return (
+    list.length === LEGACY_PLACEHOLDER_PROFILES.length &&
+    list.every((name, idx) => name === LEGACY_PLACEHOLDER_PROFILES[idx])
+  );
+}
 
 const listeners = new Set<() => void>();
 let cachedRawSettings: string | null = null;
@@ -40,14 +60,33 @@ export function getInstitutionSettings(): InstitutionSettings {
       return cachedParsedSettings;
     }
     const parsed = JSON.parse(raw) as Partial<InstitutionSettings>;
-    const facultyProfiles = Array.isArray(parsed.faculty_profiles) && parsed.faculty_profiles.length > 0
-      ? parsed.faculty_profiles.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-      : DEFAULT_INSTITUTION_SETTINGS.faculty_profiles;
+    const rawProfiles = Array.isArray(parsed.faculty_profiles)
+      ? parsed.faculty_profiles
+          .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          .map((x) => x.trim())
+      : [];
+    const hadOnlyLegacyProfiles = isLegacyDefaultProfiles(rawProfiles);
+    const facultyProfiles = hadOnlyLegacyProfiles ? [] : rawProfiles;
+
+    const rawFacultyName =
+      typeof parsed.faculty_name === "string" ? parsed.faculty_name.trim() : "";
+    const resolvedFacultyName =
+      hadOnlyLegacyProfiles &&
+      LEGACY_PLACEHOLDER_PROFILES.includes(rawFacultyName) &&
+      !parsed.auth_email
+        ? ""
+        : rawFacultyName;
+
+    const rawDept = parsed.department_name?.trim();
+    const resolvedDept =
+      !rawDept || rawDept === LEGACY_PLACEHOLDER_DEPARTMENT
+        ? DEFAULT_INSTITUTION_SETTINGS.department_name
+        : rawDept;
 
     cachedParsedSettings = {
       college_name: parsed.college_name?.trim() || DEFAULT_INSTITUTION_SETTINGS.college_name,
-      department_name: parsed.department_name?.trim() || DEFAULT_INSTITUTION_SETTINGS.department_name,
-      faculty_name: parsed.faculty_name?.trim() || DEFAULT_INSTITUTION_SETTINGS.faculty_name,
+      department_name: resolvedDept,
+      faculty_name: resolvedFacultyName,
       faculty_profiles: facultyProfiles,
       supabase_url: typeof parsed.supabase_url === "string" ? parsed.supabase_url.trim() : "",
       supabase_anon_key: typeof parsed.supabase_anon_key === "string" ? parsed.supabase_anon_key.trim() : "",
@@ -69,7 +108,10 @@ export function updateInstitutionSettings(
   const nextProfiles = new Set(
     patch.faculty_profiles ?? current.faculty_profiles
   );
-  const nextFacultyName = (patch.faculty_name ?? current.faculty_name).trim();
+  const nextFacultyName =
+    patch.faculty_name !== undefined
+      ? patch.faculty_name.trim()
+      : current.faculty_name;
   if (nextFacultyName) {
     nextProfiles.add(nextFacultyName);
   }
@@ -77,7 +119,7 @@ export function updateInstitutionSettings(
   const next: InstitutionSettings = {
     ...current,
     ...patch,
-    faculty_name: nextFacultyName || current.faculty_name,
+    faculty_name: nextFacultyName,
     faculty_profiles: Array.from(nextProfiles),
   };
 

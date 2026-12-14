@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Image from "next/image";
 import Link from "next/link";
 import { Check, LogOut, RefreshCw, ShieldCheck, UserCheck, X } from "lucide-react";
 import {
@@ -149,19 +150,28 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
         className="modal-panel w-full sm:max-w-[420px] max-h-[90dvh] overflow-y-auto p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between pb-3 hairline-b">
-          <div>
-            <h2
-              id="faculty-switcher-title"
-              className="text-[15px] font-bold text-[#1A2233]"
-            >
-              {authState.configured
-                ? "Faculty Account & Sync"
-                : "Active Faculty Profile"}
-            </h2>
-            <p className="text-[12px] text-[#64748B] mt-0.5">
-              {settings.college_name} • {settings.department_name}
-            </p>
+        <div className="flex items-center justify-between gap-2 pb-3 hairline-b">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Image
+              src="/icons/mtc-logo.png"
+              alt=""
+              width={32}
+              height={31}
+              className="w-[32px] h-[31px] shrink-0 object-contain"
+            />
+            <div className="min-w-0">
+              <h2
+                id="faculty-switcher-title"
+                className="text-[15px] font-bold text-[#1A2233]"
+              >
+                {authState.configured
+                  ? "Faculty Account & Sync"
+                  : "Active Faculty Profile"}
+              </h2>
+              <p className="text-[12px] text-[#64748B] mt-0.5 truncate">
+                {settings.college_name} • {settings.department_name}
+              </p>
+            </div>
           </div>
           <button
             type="button"
@@ -244,7 +254,7 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
                     required
                     value={displayName}
                     onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder="Full Name (e.g. Prof. R. Das)"
+                    placeholder="Full Name (e.g. Ms. A. Lotha)"
                     className="w-full h-10 px-2.5 text-[16px] md:text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
                   />
                 )}
@@ -303,37 +313,43 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
           <div className="text-[11px] font-bold uppercase tracking-[0.06em] text-[#64748B] mb-1">
             Audit Stamp Profile
           </div>
-          <div className="divide-y divide-[#E5E9F0] max-h-[180px] overflow-y-auto">
-            {settings.faculty_profiles.map((profile) => {
-              const isActive = profile === settings.faculty_name;
-              return (
-                <button
-                  key={profile}
-                  type="button"
-                  onClick={() => handleSelectProfile(profile)}
-                  className="w-full py-2 px-1 flex items-center justify-between text-left cursor-pointer hover:bg-[#F8FAFC] transition-colors duration-100"
-                >
-                  <span className="flex items-center gap-2.5">
-                    <UserCheck
-                      className={`w-4 h-4 ${
-                        isActive ? "text-[#103778]" : "text-[#94A3B8]"
-                      }`}
-                    />
-                    <span
-                      className={`text-[13.5px] ${
-                        isActive
-                          ? "font-bold text-[#103778]"
-                          : "font-medium text-[#1A2233]"
-                      }`}
-                    >
-                      {profile}
+          {settings.faculty_profiles.length === 0 ? (
+            <p className="text-[12px] text-[#64748B] py-2 leading-[1.45]">
+              No faculty names saved on this device yet. Enter your name below to stamp registers &amp; A4 PDFs.
+            </p>
+          ) : (
+            <div className="divide-y divide-[#E5E9F0] max-h-[180px] overflow-y-auto">
+              {settings.faculty_profiles.map((profile) => {
+                const isActive = profile === settings.faculty_name;
+                return (
+                  <button
+                    key={profile}
+                    type="button"
+                    onClick={() => handleSelectProfile(profile)}
+                    className="w-full py-2 px-1 flex items-center justify-between text-left cursor-pointer hover:bg-[#F8FAFC] transition-colors duration-100"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <UserCheck
+                        className={`w-4 h-4 ${
+                          isActive ? "text-[#103778]" : "text-[#94A3B8]"
+                        }`}
+                      />
+                      <span
+                        className={`text-[13.5px] ${
+                          isActive
+                            ? "font-bold text-[#103778]"
+                            : "font-medium text-[#1A2233]"
+                        }`}
+                      >
+                        {profile}
+                      </span>
                     </span>
-                  </span>
-                  {isActive && <Check className="w-4 h-4 text-[#3CB381]" />}
-                </button>
-              );
-            })}
-          </div>
+                    {isActive && <Check className="w-4 h-4 text-[#3CB381]" />}
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           <form onSubmit={handleAddCustom} className="pt-2.5 hairline-t flex gap-2">
             <input
@@ -342,14 +358,14 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
               type="text"
               value={customFaculty}
               onChange={(e) => setCustomFaculty(e.target.value)}
-              placeholder="Switch local stamp name..."
+              placeholder="Enter your name (e.g. Ms. A. Lotha)"
               className="flex-1 h-10 px-2.5 text-[16px] md:text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
             />
             <button
               type="submit"
               className="h-10 px-3 rounded-[4px] border border-[#CBD5E1] bg-[#F6F8FB] hover:bg-[#F8FAFC] text-[#1A2233] text-[12px] font-semibold cursor-pointer"
             >
-              Set
+              Save
             </button>
           </form>
         </div>

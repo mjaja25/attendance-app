@@ -10,6 +10,7 @@ import type {
   StudentRecord,
   SubjectRecord,
 } from "@/lib/types";
+import { ArchiveIcon } from "../Icons";
 
 interface ManageArchivedTabProps {
   semesters: SemesterRecord[];
@@ -69,6 +70,7 @@ export function ManageArchivedTab({
   if (totalCount === 0) {
     return (
       <div className="flex-1 bg-white px-4 py-12 text-center">
+        <ArchiveIcon duotone className="w-7 h-7 text-[#103778] mx-auto mb-2.5" />
         <p className="text-[14px] font-semibold text-[#1A2233]">
           Recently Archived is empty.
         </p>

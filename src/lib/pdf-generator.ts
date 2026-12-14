@@ -1,5 +1,6 @@
 import type {
   Content,
+  ContextPageSize,
   CustomTableLayout,
   TableCell,
   TDocumentDefinitions,
@@ -9,6 +10,11 @@ import {
   calculateSummaryFromStatuses,
   formatPercentage,
 } from "./attendance-math";
+import {
+  MTC_CREST_DATA_URL,
+  MTC_LOGO_ASPECT_RATIO,
+  MTC_WATERMARK_DATA_URL,
+} from "./college-logo";
 import { formatFullMonthLabel, formatLongDate } from "./date-utils";
 import type {
   AbsenteesGroupItem,
@@ -42,6 +48,7 @@ export interface DailyRegisterPdfInput {
     rows: Array<{
       student: StudentRecord;
       status: AttendanceStatus;
+      note?: string;
     }>;
   }>;
 }
@@ -80,13 +87,20 @@ const PORTRAIT_CONTENT_WIDTH = 527; // 595.28 - 68
 const LANDSCAPE_CONTENT_WIDTH = 773; // 841.89 - 68
 
 const COLOR_NAVY = "#103778";
-const COLOR_HEADER_BG = "#EDF2F9";
-const COLOR_ZEBRA = "#F8FAFC";
-const COLOR_SHORTAGE_BG = "#FDECEC";
-const COLOR_ABSENT_CELL_BG = "#E2E8F0";
+// Base tints calibrated for 0.6 fillOpacity over white so the centered watermark stays continuous across zebra rows
+const COLOR_HEADER_BG = "#E1E9F5";
+const COLOR_ZEBRA = "#F3F7FA";
+const COLOR_SHORTAGE_BG = "#FCDFDF";
+const COLOR_SECTION_BG = "#F0F3F8";
+const COLOR_ABSENT_CELL_BG = "#CFD9E6";
 const COLOR_BORDER = "#CBD5E1";
 const COLOR_INK = "#1A2233";
 const COLOR_MUTED = "#475569";
+
+const PDF_BRAND_IMAGES = {
+  mtcCrest: MTC_CREST_DATA_URL,
+  mtcWatermark: MTC_WATERMARK_DATA_URL,
+};
 
 const STATUS_STYLE_MAP: Record<
   AttendanceStatus,
@@ -102,6 +116,7 @@ const ACADEMIC_GRID_LAYOUT: CustomTableLayout = {
   vLineWidth: () => 0.5,
   hLineColor: () => COLOR_BORDER,
   vLineColor: () => COLOR_BORDER,
+  fillOpacity: () => 0.6,
   paddingLeft: () => 5,
   paddingRight: () => 5,
   paddingTop: () => 4,
@@ -113,11 +128,28 @@ const COMPACT_GRID_LAYOUT: CustomTableLayout = {
   vLineWidth: () => 0.5,
   hLineColor: () => COLOR_BORDER,
   vLineColor: () => COLOR_BORDER,
+  fillOpacity: () => 0.6,
   paddingLeft: () => 2,
   paddingRight: () => 2,
   paddingTop: () => 3,
   paddingBottom: () => 3,
 };
+
+function buildWatermarkBackground(
+  orientation: "portrait" | "landscape"
+): TDocumentDefinitions["background"] {
+  return (_currentPage: number, pageSize: ContextPageSize): Content => {
+    const wmWidth = orientation === "landscape" ? 230 : 245;
+    const wmHeight = Math.round(wmWidth / MTC_LOGO_ASPECT_RATIO);
+    const x = Math.round((pageSize.width - wmWidth) / 2);
+    const y = Math.round((pageSize.height - wmHeight) / 2 + 28);
+    return {
+      image: "mtcWatermark",
+      width: wmWidth,
+      absolutePosition: { x, y },
+    };
+  };
+}
 
 function buildAccentRule(width: number): Content {
   return {
@@ -148,7 +180,14 @@ function buildInstitutionHeader(params: {
     {
       columns: [
         {
+          width: 40,
+          image: "mtcCrest",
+          fit: [34, 34],
+          margin: [0, 0, 6, 0],
+        },
+        {
           width: "*",
+          margin: [0, 2, 0, 0],
           stack: [
             {
               text: settings.college_name.toUpperCase(),
@@ -167,6 +206,7 @@ function buildInstitutionHeader(params: {
         {
           width: "auto",
           alignment: "right",
+          margin: [0, 2, 0, 0],
           stack: [
             {
               text: title,
@@ -408,7 +448,7 @@ export function buildDailyAttendanceDocDef(
         ? `${periodName} (${periodTime})`
         : periodName;
 
-  const facultyMeta = firstSession.session.faculty_name;
+  const facultyMeta = firstSession.session.faculty_name || "Faculty";
 
   const content: Content[] = [
     ...buildInstitutionHeader({
@@ -471,10 +511,13 @@ export function buildDailyAttendanceDocDef(
             : row.status === "A"
               ? "A (Absent)"
               : "L (Leave)";
+        const trimmedNote = row.note?.trim();
         const remarkText = row.student.is_archived
           ? "Archived student"
           : row.status === "L"
-            ? "Counted Present"
+            ? trimmedNote
+              ? `${trimmedNote} (Counted Present)`
+              : "Counted Present"
             : "";
 
         return [
@@ -532,6 +575,8 @@ export function buildDailyAttendanceDocDef(
     pageSize: "A4",
     pageOrientation: "portrait",
     pageMargins: [MARGIN_12MM, MARGIN_12MM, MARGIN_12MM, BOTTOM_MARGIN_SAFE],
+    images: PDF_BRAND_IMAGES,
+    background: buildWatermarkBackground("portrait"),
     content,
     footer: buildPageTimestampFooter(makeGeneratedTimestamp()),
     defaultStyle: {
@@ -626,7 +671,7 @@ export function buildDailyAbsenteesDocDef(
             fontSize: 8.5,
             bold: true,
             color: COLOR_NAVY,
-            fillColor: "#F6F8FB",
+            fillColor: COLOR_SECTION_BG,
           },
           {},
           {},
@@ -671,7 +716,7 @@ export function buildDailyAbsenteesDocDef(
           "Grouping",
           input.mode === "class" ? "Class-wise" : "Period-wise",
           "Faculty",
-          input.settings.faculty_name,
+          input.settings.faculty_name || "Faculty",
         ],
         [
           "Scope",
@@ -729,6 +774,8 @@ export function buildDailyAbsenteesDocDef(
     pageSize: "A4",
     pageOrientation: "portrait",
     pageMargins: [MARGIN_12MM, MARGIN_12MM, MARGIN_12MM, BOTTOM_MARGIN_SAFE],
+    images: PDF_BRAND_IMAGES,
+    background: buildWatermarkBackground("portrait"),
     content,
     footer: buildOfficialFooter(makeGeneratedTimestamp()),
     defaultStyle: {
@@ -793,7 +840,7 @@ export function buildMonthlyStatementDocDef(
           "Register Status",
           lockText,
           "Prepared By",
-          input.settings.faculty_name,
+          input.settings.faculty_name || "Faculty",
         ],
       ],
     }),
@@ -1130,6 +1177,8 @@ export function buildMonthlyStatementDocDef(
     pageSize: "A4",
     pageOrientation: "landscape",
     pageMargins: [MARGIN_12MM, MARGIN_12MM, MARGIN_12MM, BOTTOM_MARGIN_SAFE],
+    images: PDF_BRAND_IMAGES,
+    background: buildWatermarkBackground("landscape"),
     content,
     footer: buildOfficialFooter(makeGeneratedTimestamp()),
     defaultStyle: {

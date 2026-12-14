@@ -1,10 +1,10 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Image from "next/image";
 import { useLiveQuery } from "dexie-react-hooks";
 import {
   Download,
-  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Trash2,
@@ -17,8 +17,13 @@ import {
   getTodayLocalDate,
   importFullBackupJson,
   seedDatabaseWithSample,
+  seedStarterMasterData,
 } from "@/lib/db";
-import { updateInstitutionSettings } from "@/lib/settings";
+import {
+  COLLEGE_DEPARTMENT_PRESETS,
+  DEFAULT_INSTITUTION_SETTINGS,
+  updateInstitutionSettings,
+} from "@/lib/settings";
 import {
   getCloudAuthState,
   isSupabaseConfigured,
@@ -26,6 +31,7 @@ import {
   type CloudAuthState,
 } from "@/lib/sync";
 import { useInstitutionSettings } from "../FacultyModal";
+import { SettingsIcon, SyncCloudIcon } from "../Icons";
 
 interface ManageCollegeTabProps {
   onFeedback: (msg: string, isError?: boolean) => void;
@@ -65,9 +71,10 @@ export function ManageCollegeTab({
   const handleSaveSettings = (e: React.FormEvent) => {
     e.preventDefault();
     updateInstitutionSettings({
-      college_name: collegeName.trim() || "Mount Tiyi College",
-      department_name: departmentName.trim() || "Department of Computer Science",
-      faculty_name: facultyName.trim() || "Prof. R. Das",
+      college_name: collegeName.trim() || DEFAULT_INSTITUTION_SETTINGS.college_name,
+      department_name:
+        departmentName.trim() || DEFAULT_INSTITUTION_SETTINGS.department_name,
+      faculty_name: facultyName.trim(),
       supabase_url: supabaseUrl.trim(),
       supabase_anon_key: supabaseAnonKey.trim(),
     });
@@ -117,6 +124,13 @@ export function ManageCollegeTab({
     }
   };
 
+  const handleRestoreStarterLists = async () => {
+    await seedStarterMasterData(db, { enqueueForSync: false });
+    onFeedback(
+      "Starter lists restored (Sem I–VIII, B.A General + 6 Honours per semester, Periods P1–P5)."
+    );
+  };
+
   const handleResetSample = async () => {
     await seedDatabaseWithSample(db);
     onFeedback("Sample dataset restored (2 Semesters, 2 Classes, 15 Students, 5 Days).");
@@ -134,8 +148,27 @@ export function ManageCollegeTab({
     <div className="flex-1 bg-white divide-y divide-[#E5E9F0]">
       {/* Institution & Faculty Stamp Configuration */}
       <form onSubmit={handleSaveSettings} className="p-4 space-y-3">
-        <div className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#103778]">
-          Institution & PDF Signatures
+        <div className="flex items-center gap-3 pb-3 hairline-b">
+          <Image
+            src="/icons/mtc-logo.png"
+            alt={`${settings.college_name} emblem`}
+            width={40}
+            height={38}
+            className="w-[40px] h-[38px] shrink-0 object-contain"
+          />
+          <div className="min-w-0">
+            <div className="text-[13.5px] font-bold text-[#103778] truncate">
+              {settings.college_name}
+            </div>
+            <div className="text-[12px] text-[#64748B] truncate">
+              {settings.department_name}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#103778]">
+          <SettingsIcon duotone className="w-4 h-4 text-[#103778] shrink-0" />
+          <span>Institution & PDF Signatures</span>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -152,15 +185,46 @@ export function ManageCollegeTab({
           </div>
           <div>
             <label className="block text-[12px] font-semibold text-[#475569] mb-1">
-              Department Name
+              Department / Institutional Subtitle
             </label>
             <input
               type="text"
               value={departmentName}
               onChange={(e) => setDepartmentName(e.target.value)}
-              className="w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+              placeholder="e.g. Department of Political Science"
+              className="w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
             />
           </div>
+        </div>
+
+        <div>
+          <label
+            htmlFor="dept-preset-select"
+            className="block text-[12px] font-semibold text-[#475569] mb-1"
+          >
+            Quick Department Preset
+          </label>
+          <select
+            id="dept-preset-select"
+            value={
+              (COLLEGE_DEPARTMENT_PRESETS as readonly string[]).includes(
+                departmentName
+              )
+                ? departmentName
+                : ""
+            }
+            onChange={(e) => {
+              if (e.target.value) setDepartmentName(e.target.value);
+            }}
+            className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+          >
+            <option value="">Custom subtitle...</option>
+            {COLLEGE_DEPARTMENT_PRESETS.map((preset) => (
+              <option key={preset} value={preset}>
+                {preset}
+              </option>
+            ))}
+          </select>
         </div>
 
         <div>
@@ -171,7 +235,8 @@ export function ManageCollegeTab({
             type="text"
             value={facultyName}
             onChange={(e) => setFacultyName(e.target.value)}
-            className="w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+            placeholder="Enter your name (e.g. Ms. A. Lotha)"
+            className="w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
           />
         </div>
 
@@ -248,7 +313,19 @@ export function ManageCollegeTab({
             onClick={handleRunSync}
             className="h-10 px-3 rounded-[4px] border border-[#CBD5E1] bg-[#F6F8FB] text-[12.5px] font-semibold text-[#1A2233] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? "animate-spin" : ""}`} />
+            <SyncCloudIcon
+              state={
+                syncing
+                  ? "syncing"
+                  : !cloudConfigured || !authState.user
+                    ? "offline"
+                    : pendingCount > 0
+                      ? "pending"
+                      : "synced"
+              }
+              duotone
+              className="w-4 h-4 shrink-0"
+            />
             <span>Sync Cloud Now</span>
           </button>
         </div>
@@ -288,12 +365,21 @@ export function ManageCollegeTab({
       {/* Sample Dataset Controls */}
       <div className="p-4 space-y-2.5">
         <div className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#475569]">
-          Demo Data & Device Reset
+          Starter Lists, Demo Data & Reset
         </div>
         <p className="text-[12.5px] text-[#64748B]">
-          Load the pre-seeded Indian college demo dataset (15 students, 5 days) to test reports, or clear local tables to start with a blank register.
+          Restore Mount Tiyi College starter lists (Sem I–VIII, 7 classes per semester, P1–P5), load sample student demo data (15 students, 5 days), or clear local tables.
         </p>
         <div className="flex flex-wrap gap-2 pt-1">
+          <button
+            type="button"
+            onClick={handleRestoreStarterLists}
+            className="h-9 px-3 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[12.5px] font-semibold text-[#103778] inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Load Starter Lists</span>
+          </button>
+
           <button
             type="button"
             onClick={handleResetSample}

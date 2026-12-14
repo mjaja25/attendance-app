@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
-import { Lock, Unlock, X } from "lucide-react";
+import { X } from "lucide-react";
 import {
   buildMonthlyConsolidation,
   getMonogramInitial,
@@ -13,19 +13,22 @@ import {
   formatShortDate,
   formatTimeStampShort,
 } from "@/lib/date-utils";
-import { db, getCurrentYearMonth, isMonthLocked, toggleMonthLock } from "@/lib/db";
+import { db, getCurrentYearMonth, toggleMonthLock } from "@/lib/db";
 import { generateMonthlyStatementPdf } from "@/lib/pdf-generator";
 import type {
   AttendanceRecord,
   AttendanceSessionRecord,
   ClassRecord,
+  LockedMonthRecord,
   PeriodRecord,
   SemesterRecord,
   StudentRecord,
   SubjectRecord,
 } from "@/lib/types";
+import { viewCache, type MonthlyReportSnapshot } from "@/lib/view-cache";
 import { AppShell } from "./AppShell";
 import { useInstitutionSettings } from "./FacultyModal";
+import { LockMonthIcon, PdfExportIcon, UnlockMonthIcon } from "./Icons";
 import { InlineFilterStrip, InlineSelectSlot } from "./InlineFilterStrip";
 import { useAppBootstrap } from "./useAppBootstrap";
 
@@ -51,64 +54,53 @@ export function MonthlyView() {
   const [subjectDisplayMode, setSubjectDisplayMode] = useState<"summary" | "grid">(
     "summary"
   );
+  const [onlyShortage, setOnlyShortage] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const [lockConfirmOpen, setLockConfirmOpen] = useState(false);
   const [lockBusy, setLockBusy] = useState(false);
 
-  const semesters = useLiveQuery(
-    () =>
-      db.semesters
-        .toArray()
-        .then((rows) =>
-          rows
-            .filter((r) => !r.is_archived)
-            .sort((a, b) => a.sort_order - b.sort_order)
-        ),
+  const masterData = useLiveQuery(
+    async () => {
+      const [rawSems, rawClasses, rawSubjects, rawPeriods, rawDateKeys] =
+        await Promise.all([
+          db.semesters.toArray(),
+          db.classes.toArray(),
+          db.subjects.toArray(),
+          db.periods.toArray(),
+          db.attendance_sessions.orderBy("date").uniqueKeys(),
+        ]);
+      const sessionMonths = Array.from(
+        new Set(
+          rawDateKeys
+            .map((k) => String(k).slice(0, 7))
+            .filter((m) => /^\d{4}-\d{2}$/.test(m))
+        )
+      );
+      const snapshot = {
+        semesters: rawSems
+          .filter((r) => !r.is_archived)
+          .sort((a, b) => a.sort_order - b.sort_order),
+        allClasses: rawClasses
+          .filter((r) => !r.is_archived)
+          .sort((a, b) => a.sort_order - b.sort_order),
+        allSubjects: rawSubjects
+          .filter((r) => !r.is_archived)
+          .sort((a, b) => a.sort_order - b.sort_order),
+        periods: rawPeriods,
+        sessionMonths,
+      };
+      viewCache.monthlyMaster = snapshot;
+      return snapshot;
+    },
     [],
-    EMPTY_SEMESTERS
+    viewCache.monthlyMaster ?? undefined
   );
 
-  const allClasses = useLiveQuery(
-    () =>
-      db.classes
-        .toArray()
-        .then((rows) =>
-          rows
-            .filter((r) => !r.is_archived)
-            .sort((a, b) => a.sort_order - b.sort_order)
-        ),
-    [],
-    EMPTY_CLASSES
-  );
-
-  const allSubjects = useLiveQuery(
-    () =>
-      db.subjects
-        .toArray()
-        .then((rows) =>
-          rows
-            .filter((r) => !r.is_archived)
-            .sort((a, b) => a.sort_order - b.sort_order)
-        ),
-    [],
-    EMPTY_SUBJECTS
-  );
-
-  const periods = useLiveQuery(
-    () => db.periods.toArray(),
-    [],
-    EMPTY_PERIODS
-  );
-
-  const allSessions = useLiveQuery(
-    () =>
-      db.attendance_sessions
-        .toArray()
-        .then((rows) => rows.filter((r) => !r.is_archived)),
-    [],
-    EMPTY_SESSIONS
-  );
+  const semesters = masterData?.semesters ?? EMPTY_SEMESTERS;
+  const allClasses = masterData?.allClasses ?? EMPTY_CLASSES;
+  const allSubjects = masterData?.allSubjects ?? EMPTY_SUBJECTS;
+  const periods = masterData?.periods ?? EMPTY_PERIODS;
 
   const activeSemId = useMemo(() => {
     if (semesters.some((s) => s.id === selectedSemId)) return selectedSemId;
@@ -152,59 +144,72 @@ export function MonthlyView() {
     [classesForSem, activeClassId]
   );
 
-  const monthOptions = useMemo(() => {
-    const sessionMonths = allSessions.map((s) => s.date.slice(0, 7));
-    return buildRecentMonthOptions(currentMonth, sessionMonths);
-  }, [currentMonth, allSessions]);
-
-  const monthLockRecord = useLiveQuery(
-    () =>
-      activeClassId
-        ? isMonthLocked(selectedMonth, activeClassId)
-        : Promise.resolve(null),
-    [selectedMonth, activeClassId]
+  const monthOptions = useMemo(
+    () => buildRecentMonthOptions(currentMonth, masterData?.sessionMonths ?? []),
+    [currentMonth, masterData?.sessionMonths]
   );
 
-  const filteredSessions = useMemo(() => {
-    const perMap = new Map(periods.map((p) => [p.id, p]));
-    return allSessions
-      .filter((s) => {
-        if (!s.date.startsWith(selectedMonth)) return false;
-        if (s.class_id !== activeClassId) return false;
-        if (viewMode === "subject" && s.subject_id !== activeSubjectId) {
-          return false;
-        }
-        return true;
-      })
-      .sort((a, b) => {
-        const dCmp = a.date.localeCompare(b.date);
-        if (dCmp !== 0) return dCmp;
-        return (
-          (perMap.get(a.period_id)?.sort_order ?? 99) -
-          (perMap.get(b.period_id)?.sort_order ?? 99)
-        );
-      });
-  }, [allSessions, selectedMonth, activeClassId, viewMode, activeSubjectId, periods]);
+  const reportQueryKey = `${selectedMonth}__${activeClassId}__${viewMode}__${activeSubjectId}`;
 
-  const filteredRecords = useLiveQuery(
-    async (): Promise<AttendanceRecord[]> => {
-      if (filteredSessions.length === 0) return EMPTY_RECORDS;
-      const ids = filteredSessions.map((s) => s.id);
-      return db.attendance_records.where("session_id").anyOf(ids).toArray();
-    },
-    [filteredSessions],
-    EMPTY_RECORDS
-  );
+  const reportData = useLiveQuery(
+    async (): Promise<MonthlyReportSnapshot> => {
+      if (!activeClassId || !selectedMonth) {
+        const emptySnapshot: MonthlyReportSnapshot = {
+          queryKey: reportQueryKey,
+          filteredSessions: EMPTY_SESSIONS,
+          filteredRecords: EMPTY_RECORDS,
+          studentsForReport: EMPTY_STUDENTS,
+          monthLockRecord: null,
+        };
+        viewCache.monthlyReport = emptySnapshot;
+        return emptySnapshot;
+      }
 
-  // Retain active class students + archived + transferred students who have records in this month
-  const studentsForReport = useLiveQuery(
-    async (): Promise<StudentRecord[]> => {
-      if (!activeClassId) return EMPTY_STUDENTS;
-      const inClass = await db.students
-        .where("class_id")
-        .equals(activeClassId)
-        .toArray();
-      const inClassIds = new Set(inClass.map((s) => s.id));
+      const perMap = new Map(periods.map((p) => [p.id, p]));
+      const [classSessions, inClassStudents, specificLock, globalLock] =
+        await Promise.all([
+          db.attendance_sessions
+            .where("class_id")
+            .equals(activeClassId)
+            .toArray(),
+          db.students.where("class_id").equals(activeClassId).toArray(),
+          db.locked_months.get(`${selectedMonth}__${activeClassId}`),
+          db.locked_months.get(`${selectedMonth}__ALL`),
+        ]);
+
+      const monthLockRecord: LockedMonthRecord | null = specificLock?.is_locked
+        ? specificLock
+        : globalLock?.is_locked
+          ? globalLock
+          : null;
+
+      const filteredSessions = classSessions
+        .filter((s) => {
+          if (s.is_archived) return false;
+          if (!s.date.startsWith(selectedMonth)) return false;
+          if (viewMode === "subject" && s.subject_id !== activeSubjectId) {
+            return false;
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const dCmp = a.date.localeCompare(b.date);
+          if (dCmp !== 0) return dCmp;
+          return (
+            (perMap.get(a.period_id)?.sort_order ?? 99) -
+            (perMap.get(b.period_id)?.sort_order ?? 99)
+          );
+        });
+
+      const filteredRecords =
+        filteredSessions.length > 0
+          ? await db.attendance_records
+              .where("session_id")
+              .anyOf(filteredSessions.map((s) => s.id))
+              .toArray()
+          : EMPTY_RECORDS;
+
+      const inClassIds = new Set(inClassStudents.map((s) => s.id));
       const missingIds = Array.from(
         new Set(
           filteredRecords
@@ -212,15 +217,32 @@ export function MonthlyView() {
             .filter((id) => !inClassIds.has(id))
         )
       );
-      if (missingIds.length === 0) return inClass;
-      const extras = (await db.students.bulkGet(missingIds)).filter(
-        (s): s is StudentRecord => Boolean(s)
-      );
-      return [...inClass, ...extras];
+      const extras =
+        missingIds.length > 0
+          ? (await db.students.bulkGet(missingIds)).filter(
+              (s): s is StudentRecord => Boolean(s)
+            )
+          : EMPTY_STUDENTS;
+
+      const snapshot: MonthlyReportSnapshot = {
+        queryKey: reportQueryKey,
+        filteredSessions,
+        filteredRecords,
+        studentsForReport:
+          extras.length > 0 ? [...inClassStudents, ...extras] : inClassStudents,
+        monthLockRecord,
+      };
+      viewCache.monthlyReport = snapshot;
+      return snapshot;
     },
-    [activeClassId, filteredRecords],
-    EMPTY_STUDENTS
+    [reportQueryKey, activeClassId, selectedMonth, viewMode, activeSubjectId, periods],
+    viewCache.monthlyReport ?? undefined
   );
+
+  const monthLockRecord = reportData?.monthLockRecord ?? null;
+  const filteredSessions = reportData?.filteredSessions ?? EMPTY_SESSIONS;
+  const filteredRecords = reportData?.filteredRecords ?? EMPTY_RECORDS;
+  const studentsForReport = reportData?.studentsForReport ?? EMPTY_STUDENTS;
 
   const consolidatedRows = useMemo(
     () =>
@@ -237,6 +259,15 @@ export function MonthlyView() {
   const shortageCount = useMemo(
     () => consolidatedRows.filter((r) => r.isShortage).length,
     [consolidatedRows]
+  );
+
+  const effectiveOnlyShortage = onlyShortage && shortageCount > 0;
+  const displayedRows = useMemo(
+    () =>
+      effectiveOnlyShortage
+        ? consolidatedRows.filter((r) => r.isShortage)
+        : consolidatedRows,
+    [effectiveOnlyShortage, consolidatedRows]
   );
 
   const hasVariableHeld = useMemo(() => {
@@ -260,7 +291,11 @@ export function MonthlyView() {
     if (!activeClassId) return;
     setLockBusy(true);
     try {
-      await toggleMonthLock(selectedMonth, activeClassId, settings.faculty_name);
+      await toggleMonthLock(
+        selectedMonth,
+        activeClassId,
+        settings.faculty_name || "Faculty"
+      );
       setLockConfirmOpen(false);
     } finally {
       setLockBusy(false);
@@ -307,6 +342,7 @@ export function MonthlyView() {
   return (
     <AppShell
       activeRoute="monthly"
+      isBusy={exporting}
       swUpdateReady={swUpdateReady}
       onApplySwUpdate={applySwUpdate}
       onAuthChanged={() => void refreshAuthState()}
@@ -328,12 +364,12 @@ export function MonthlyView() {
         >
           {isLocked ? (
             <>
-              <Lock className="w-3.5 h-3.5 text-[#C93636]" />
+              <LockMonthIcon duotone className="w-[15px] h-[15px] text-[#C93636]" />
               <span>Month Locked</span>
             </>
           ) : (
             <>
-              <Unlock className="w-3.5 h-3.5 text-[#475569]" />
+              <UnlockMonthIcon duotone className="w-[15px] h-[15px] text-[#103778]" />
               <span>Lock Month</span>
             </>
           )}
@@ -415,7 +451,7 @@ export function MonthlyView() {
       )}
 
       <div className="px-4 py-2 bg-white hairline-b flex items-center justify-between gap-2 text-[12px] text-[#64748B]">
-        <div className="tabular-mono">
+        <div className="tabular-mono flex items-center flex-wrap gap-y-1">
           <span>
             {filteredSessions.length}{" "}
             {filteredSessions.length === 1 ? "session" : "sessions"}
@@ -425,9 +461,18 @@ export function MonthlyView() {
           {shortageCount > 0 && (
             <>
               <span className="text-[#CBD5E1] mx-1.5">•</span>
-              <span className="text-[#C93636] font-semibold">
+              <button
+                type="button"
+                aria-pressed={effectiveOnlyShortage}
+                onClick={() => setOnlyShortage((v) => !v)}
+                className={`cursor-pointer transition-colors duration-100 ${
+                  effectiveOnlyShortage
+                    ? "px-1.5 py-0.5 rounded-[4px] bg-[#FDECEC] border border-[#F5C2C2] text-[#C93636] font-bold"
+                    : "text-[#C93636] font-semibold hover:underline"
+                }`}
+              >
                 {shortageCount} below 75%
-              </span>
+              </button>
             </>
           )}
         </div>
@@ -460,6 +505,23 @@ export function MonthlyView() {
         )}
       </div>
 
+      {effectiveOnlyShortage && (
+        <div className="px-4 py-1.5 bg-[#FDECEC]/65 hairline-b flex items-center justify-between gap-2 text-[11.5px] text-[#C93636] font-medium">
+          <span>
+            Showing {displayedRows.length} student
+            {displayedRows.length === 1 ? "" : "s"} below 75% (PDF exports full
+            class roster)
+          </span>
+          <button
+            type="button"
+            onClick={() => setOnlyShortage(false)}
+            className="font-bold text-[#103778] underline cursor-pointer shrink-0"
+          >
+            Show All
+          </button>
+        </div>
+      )}
+
       {exportError && (
         <div
           role="alert"
@@ -483,6 +545,8 @@ export function MonthlyView() {
           <div className="px-4 py-10 text-center text-[13px] text-[#64748B]">
             Calculating monthly statement...
           </div>
+        ) : !masterData || !reportData ? (
+          <div className="min-h-[160px]" aria-hidden="true" />
         ) : consolidatedRows.length === 0 ? (
           <div className="px-4 py-12 text-center">
             <p className="text-[14px] font-semibold text-[#1A2233]">
@@ -529,7 +593,7 @@ export function MonthlyView() {
                 </tr>
               </thead>
               <tbody>
-                {consolidatedRows.map((row) => {
+                {displayedRows.map((row) => {
                   const rowBg = row.isShortage ? "bg-[#FDECEC]" : "bg-white";
                   return (
                     <tr
@@ -620,7 +684,7 @@ export function MonthlyView() {
             </div>
 
             {/* Consolidation Rows */}
-            {consolidatedRows.map((row) => {
+            {displayedRows.map((row) => {
               const avatarColor = row.isShortage ? "#C93636" : "#103778";
               const pctColor =
                 row.held === 0
@@ -707,9 +771,15 @@ export function MonthlyView() {
           type="button"
           onClick={handleExportMonthlyPdf}
           disabled={exporting || consolidatedRows.length === 0}
-          className="btn-navy-cta"
+          data-loading={exporting ? "true" : undefined}
+          className="btn-navy-cta btn-progress-sweep"
         >
-          {exporting ? "Generating A4 Landscape PDF..." : "EXPORT MONTHLY A4 PDF"}
+          <PdfExportIcon duotone={false} className="w-[18px] h-[18px] shrink-0" />
+          <span>
+            {exporting
+              ? "Generating A4 Landscape PDF..."
+              : "EXPORT MONTHLY A4 PDF"}
+          </span>
         </button>
       </div>
 
@@ -749,7 +819,7 @@ export function MonthlyView() {
                   </strong>{" "}
                   freezes all Roll Call edits for this class under{" "}
                   <strong className="text-[#1A2233]">
-                    {settings.faculty_name}
+                    {settings.faculty_name || "Faculty"}
                   </strong>
                   .
                 </>

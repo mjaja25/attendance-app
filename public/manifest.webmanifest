@@ -1,7 +1,7 @@
 {
-  "name": "College Attendance Register",
-  "short_name": "Attendance",
-  "description": "Offline-first College Attendance Management Register & A4 PDF Generator for Faculty",
+  "name": "Mount Tiyi College — Attendance Register",
+  "short_name": "MTC Attend",
+  "description": "Offline-first College Attendance Management Register & A4 PDF Generator for Mount Tiyi College Faculty",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

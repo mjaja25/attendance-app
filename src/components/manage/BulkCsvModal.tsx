@@ -1,10 +1,11 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { Upload, X } from "lucide-react";
+import { X } from "lucide-react";
 import { parseBulkCsvStudents } from "@/lib/attendance-math";
 import { bulkImportStudents } from "@/lib/db";
 import type { ClassRecord, SemesterRecord, StudentRecord } from "@/lib/types";
+import { BulkCsvIcon } from "../Icons";
 
 interface BulkCsvModalProps {
   open: boolean;
@@ -95,13 +96,16 @@ export function BulkCsvModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-4 py-3 hairline-b flex items-center justify-between">
-          <div>
-            <h2 id="bulk-csv-title" className="text-[15px] font-bold text-[#1A2233]">
-              Bulk Paste / CSV Student Import
-            </h2>
-            <p className="text-[12px] text-[#64748B] mt-0.5">
-              One student per line: <span className="tabular-mono">Roll No, Full Name</span>
-            </p>
+          <div className="flex items-center gap-2.5 min-w-0">
+            <BulkCsvIcon duotone className="w-5 h-5 text-[#103778] shrink-0" />
+            <div className="min-w-0">
+              <h2 id="bulk-csv-title" className="text-[15px] font-bold text-[#1A2233]">
+                Bulk Paste / CSV Student Import
+              </h2>
+              <p className="text-[12px] text-[#64748B] mt-0.5">
+                One student per line: <span className="tabular-mono">Roll No, Full Name</span>
+              </p>
+            </div>
           </div>
           <button
             type="button"
@@ -134,7 +138,7 @@ export function BulkCsvModal({
 
             <div className="pt-4">
               <label className="utility-chip cursor-pointer">
-                <Upload className="w-3.5 h-3.5 text-[#475569]" />
+                <BulkCsvIcon duotone className="w-[15px] h-[15px] text-[#103778]" />
                 <span>CSV File</span>
                 <input
                   type="file"
