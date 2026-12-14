@@ -29,11 +29,15 @@ import {
   permanentlyDeleteArchivedStudentLocal,
   saveAttendanceRegister,
   seedDatabaseWithSample,
+  setMasterItemArchived,
   setStudentArchived,
   shouldAcceptRemoteRecord,
   toggleMonthLock,
   updateStudent,
+  upsertClass,
   upsertPeriod,
+  upsertSemester,
+  upsertSubject,
 } from "@/lib/db";
 import {
   addApprovedFacultyEmail,
@@ -2564,6 +2568,99 @@ describe("Archived Student Permanent Deletion & Offline Tombstones", () => {
       // pullFromSupabase skips missing deletion_tombstones table gracefully
       const pullRes = await pullFromSupabase(mockClient, { database: testDb });
       expect(pullRes.appliedCount).toBe(0);
+    } finally {
+      await testDb.delete();
+    }
+  });
+
+  it("prevents duplicate Semester, Class, Subject, and Period names (active, archived, and restore)", async () => {
+    const testDb = new CollegeAttendanceDB(`dup-master-${Date.now()}`);
+    try {
+      await ensureSeeded(testDb);
+
+      // Active duplicate semester (case & whitespace insensitive)
+      await expect(
+        upsertSemester({ name: "  sem   i ", faculty_name: "Admin" }, testDb)
+      ).rejects.toThrow('Semester "Sem I" already exists.');
+
+      // Archived duplicate semester prompts restore instead of duplicate creation
+      await setMasterItemArchived("semesters", "sem-1", true, "Admin", testDb);
+      await expect(
+        upsertSemester({ name: "Sem I", faculty_name: "Admin" }, testDb)
+      ).rejects.toThrow("already exists in Archived");
+
+      // Active duplicate class in same semester blocked, same class name in another semester allowed
+      await expect(
+        upsertClass(
+          {
+            semester_id: "sem-2",
+            name: "  english  (hons) ",
+            faculty_name: "Admin",
+          },
+          testDb
+        )
+      ).rejects.toThrow('Class "English (Hons)" already exists in this semester.');
+
+      // Active duplicate subject in same class blocked; same name allowed in different class
+      const subj1 = await upsertSubject(
+        {
+          semester_id: "sem-2",
+          class_id: "cls-sem-2-english-hons",
+          name: "Poetry I",
+          is_elective: false,
+          elective_student_ids: [],
+          faculty_name: "Admin",
+        },
+        testDb
+      );
+      await expect(
+        upsertSubject(
+          {
+            semester_id: "sem-2",
+            class_id: "cls-sem-2-english-hons",
+            name: " poetry   i ",
+            is_elective: false,
+            elective_student_ids: [],
+            faculty_name: "Admin",
+          },
+          testDb
+        )
+      ).rejects.toThrow('Subject "Poetry I" already exists in this class.');
+
+      // Editing existing subject in-place succeeds
+      await upsertSubject(
+        {
+          id: subj1.id,
+          semester_id: "sem-2",
+          class_id: "cls-sem-2-english-hons",
+          name: "Poetry I",
+          code: "ENG-201",
+          is_elective: false,
+          elective_student_ids: [],
+          faculty_name: "Admin",
+        },
+        testDb
+      );
+
+      // Active duplicate period blocked
+      await expect(
+        upsertPeriod({ name: " p1 ", faculty_name: "Admin" }, testDb)
+      ).rejects.toThrow('Period "P1" already exists.');
+
+      // Restoring an archived duplicate is blocked when an active match exists
+      const nowIso = new Date().toISOString();
+      await testDb.semesters.put({
+        id: "sem-dup-archived",
+        name: "Sem II",
+        sort_order: 99,
+        is_archived: true,
+        created_at: nowIso,
+        updated_at: nowIso,
+        updated_by: "Admin",
+      });
+      await expect(
+        setMasterItemArchived("semesters", "sem-dup-archived", false, "Admin", testDb)
+      ).rejects.toThrow('Cannot restore: active "Sem II" already exists.');
     } finally {
       await testDb.delete();
     }

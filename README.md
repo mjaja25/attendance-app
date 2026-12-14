@@ -45,6 +45,10 @@ This repository exports a static PWA bundle (`out/`) with native security and Se
 4. Either set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` in Cloudflare Pages environment variables, or paste them per device in **Manage → College**.
 5. Faculty sign in via the top-left profile button to enable bidirectional push/pull sync across devices.
 6. **Prevent Free-Tier Auto-Pause:** Add `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY` as GitHub repository secrets so [`.github/workflows/supabase-keepalive.yml`](./.github/workflows/supabase-keepalive.yml) pings `public.keepalive()` every Monday and Thursday.
+7. **Automate Migrations & Edge Functions on Push:** Add two GitHub repository settings so [`.github/workflows/deploy-supabase.yml`](./.github/workflows/deploy-supabase.yml) automatically applies any new SQL files in `supabase/migrations/` (via [`scripts/apply-supabase-migrations.mjs`](./scripts/apply-supabase-migrations.mjs)) and deploys every Edge Function in `supabase/functions/` whenever you push to `main`:
+   - **Secret `SUPABASE_ACCESS_TOKEN`:** Create a scoped personal access token in Supabase Dashboard → **Account → Access Tokens** restricted to this project (database write + edge functions write).
+   - **Variable `SUPABASE_PROJECT_REF`:** Your project ref (e.g. `xpppklekbpkpltpkmthf`).
+   - Run anytime manually from **GitHub → Actions → Deploy Supabase Migrations & Functions → Run workflow**.
 
 ## Install on Faculty Phones
 - **Android Chrome:** Open the HTTPS `*.pages.dev` URL → tap **Install app** (or **⋮ → Add to Home screen**).

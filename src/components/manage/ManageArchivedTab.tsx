@@ -22,7 +22,7 @@ interface ManageArchivedTabProps {
   periods: PeriodRecord[];
   students: StudentRecord[];
   facultyName: string;
-  isAdmin: boolean;
+  canDeleteArchived: boolean;
   isOnline: boolean;
   cloudConfigured: boolean;
   onFeedback: (msg: string, isError?: boolean) => void;
@@ -35,7 +35,7 @@ export function ManageArchivedTab({
   periods,
   students,
   facultyName,
-  isAdmin,
+  canDeleteArchived,
   isOnline,
   cloudConfigured,
   onFeedback,
@@ -145,8 +145,15 @@ export function ManageArchivedTab({
     id: string,
     label: string
   ) => {
-    await setMasterItemArchived(table, id, false, facultyName);
-    onFeedback(`Restored "${label}".`);
+    try {
+      await setMasterItemArchived(table, id, false, facultyName);
+      onFeedback(`Restored "${label}".`);
+    } catch (err) {
+      onFeedback(
+        err instanceof Error ? err.message : `Could not restore "${label}".`,
+        true
+      );
+    }
   };
 
   if (totalCount === 0 && (tombstones?.length ?? 0) === 0) {
@@ -215,7 +222,7 @@ export function ManageArchivedTab({
                       <span>Restore</span>
                     </button>
 
-                    {countsReady && !hasRecords && isAdmin ? (
+                    {countsReady && !hasRecords && canDeleteArchived ? (
                       <button
                         type="button"
                         disabled={isDeleting}
@@ -233,9 +240,9 @@ export function ManageArchivedTab({
                         <Trash2 className="w-3.5 h-3.5" />
                         <span>Delete Permanently</span>
                       </button>
-                    ) : countsReady && !hasRecords && !isAdmin ? (
+                    ) : countsReady && !hasRecords && !canDeleteArchived ? (
                       <span className="text-[11px] font-medium text-[#94A3B8] px-1">
-                        Admin only
+                        HOD / Admin only
                       </span>
                     ) : null}
                   </div>

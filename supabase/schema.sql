@@ -97,6 +97,23 @@ as $$
   );
 $$;
 
+create or replace function private.is_hod_or_admin_faculty()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+    from public.faculty_profiles fp
+    where fp.id = (select auth.uid())
+      and fp.is_active = true
+      and fp.account_status = 'approved'
+      and fp.role in ('hod', 'admin')
+  );
+$$;
+
 create or replace function private.unchanged_faculty_privileges_v2(
   target_id uuid,
   new_role text,
@@ -125,6 +142,9 @@ grant execute on function private.is_active_faculty() to authenticated;
 
 revoke execute on function private.is_admin_faculty() from public, anon;
 grant execute on function private.is_admin_faculty() to authenticated;
+
+revoke execute on function private.is_hod_or_admin_faculty() from public, anon;
+grant execute on function private.is_hod_or_admin_faculty() to authenticated;
 
 revoke execute on function private.unchanged_faculty_privileges_v2(uuid, text, boolean, text) from public, anon;
 grant execute on function private.unchanged_faculty_privileges_v2(uuid, text, boolean, text) to authenticated;
@@ -453,6 +473,10 @@ create table if not exists public.semesters (
   updated_by text not null default 'Faculty'
 );
 
+create unique index if not exists idx_semesters_active_name_unique
+  on public.semesters (lower(trim(name)))
+  where is_archived = false;
+
 create table if not exists public.classes (
   id text primary key,
   semester_id text not null references public.semesters(id) on delete cascade,
@@ -464,6 +488,10 @@ create table if not exists public.classes (
   server_updated_at timestamptz not null default now(),
   updated_by text not null default 'Faculty'
 );
+
+create unique index if not exists idx_classes_active_name_unique
+  on public.classes (semester_id, lower(trim(name)))
+  where is_archived = false;
 
 create table if not exists public.subjects (
   id text primary key,
@@ -481,6 +509,10 @@ create table if not exists public.subjects (
   updated_by text not null default 'Faculty'
 );
 
+create unique index if not exists idx_subjects_active_name_unique
+  on public.subjects (class_id, lower(trim(name)))
+  where is_archived = false;
+
 create table if not exists public.periods (
   id text primary key,
   name text not null,
@@ -492,6 +524,10 @@ create table if not exists public.periods (
   server_updated_at timestamptz not null default now(),
   updated_by text not null default 'Faculty'
 );
+
+create unique index if not exists idx_periods_active_name_unique
+  on public.periods (lower(trim(name)))
+  where is_archived = false;
 
 create table if not exists public.students (
   id text primary key,
@@ -605,7 +641,7 @@ create policy "tombstones_select_active"
   to authenticated
   using ((select private.is_active_faculty()));
 
--- Atomic permanent delete RPC for archived students with zero attendance records (Admin only).
+-- Atomic permanent delete RPC for archived students with zero attendance records (HOD or Admin only).
 -- Locks the student row FOR UPDATE so concurrent attendance inserts cannot race with deletion.
 create or replace function public.delete_archived_student_permanently(
   p_student_id text,
@@ -620,12 +656,12 @@ declare
   stu public.students%rowtype;
   existing_tombstone public.deletion_tombstones%rowtype;
   rec_count bigint := 0;
-  admin_name text := 'Admin';
+  actor_name text := 'Admin';
   tombstone_id text := 'students__' || trim(coalesce(p_student_id, ''));
   saved_tombstone public.deletion_tombstones%rowtype;
 begin
-  if not (select private.is_admin_faculty()) then
-    raise exception 'Only active administrators can permanently delete archived students.';
+  if not (select private.is_hod_or_admin_faculty()) then
+    raise exception 'Only active HODs or administrators can permanently delete archived students.';
   end if;
 
   if trim(coalesce(p_student_id, '')) = '' then
@@ -669,7 +705,7 @@ begin
   end if;
 
   select coalesce(nullif(trim(fp.display_name), ''), 'Admin')
-  into admin_name
+  into actor_name
   from public.faculty_profiles fp
   where fp.id = (select auth.uid());
 
@@ -682,14 +718,14 @@ begin
       where elem <> stu.id
     ), '[]'::jsonb),
     updated_at = now(),
-    updated_by = admin_name
+    updated_by = actor_name
   where s.elective_student_ids ? stu.id;
 
   insert into public.deletion_tombstones (
     id, table_name, record_id, deleted_by, deleted_at
   )
   values (
-    tombstone_id, 'students', stu.id, admin_name, now()
+    tombstone_id, 'students', stu.id, actor_name, now()
   )
   on conflict (table_name, record_id) do update
   set

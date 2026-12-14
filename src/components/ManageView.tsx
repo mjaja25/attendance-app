@@ -252,7 +252,9 @@ export function ManageView() {
           periods={allPeriods}
           students={allStudents}
           facultyName={authState.user?.displayName || settings.faculty_name || "Faculty"}
-          isAdmin={authState.user?.role === "admin"}
+          canDeleteArchived={
+            authState.user?.role === "admin" || authState.user?.role === "hod"
+          }
           isOnline={isOnline}
           cloudConfigured={authState.configured}
           onFeedback={showFeedback}

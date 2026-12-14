@@ -56,6 +56,7 @@ export function ManageListsTab({
   const [isElective, setIsElective] = useState(false);
   const [electiveStudentIds, setElectiveStudentIds] = useState<string[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   const semMap = useMemo(
     () => new Map(semesters.map((s) => [s.id, s.name])),
@@ -160,7 +161,9 @@ export function ManageListsTab({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     setFormError(null);
+    setSaving(true);
     try {
       if (category === "semesters") {
         await upsertSemester({
@@ -202,6 +205,8 @@ export function ManageListsTab({
       onFeedback(editingId ? "List item updated." : "New list item added.");
     } catch (err) {
       setFormError(err instanceof Error ? err.message : "Could not save item.");
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -605,16 +610,18 @@ export function ManageListsTab({
               <div className="pt-2 flex gap-2">
                 <button
                   type="button"
+                  disabled={saving}
                   onClick={() => setModalOpen(false)}
-                  className="flex-1 h-10 rounded-[4px] border border-[#CBD5E1] bg-white text-[13px] font-semibold text-[#475569] cursor-pointer"
+                  className="flex-1 h-10 rounded-[4px] border border-[#CBD5E1] bg-white text-[13px] font-semibold text-[#475569] cursor-pointer disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 h-10 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[13px] font-bold cursor-pointer"
+                  disabled={saving}
+                  className="flex-1 h-10 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[13px] font-bold cursor-pointer disabled:opacity-50"
                 >
-                  {editingId ? "Save Changes" : "Add Item"}
+                  {saving ? "Saving..." : editingId ? "Save Changes" : "Add Item"}
                 </button>
               </div>
             </form>

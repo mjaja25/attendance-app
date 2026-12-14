@@ -1334,12 +1334,17 @@ export async function bulkImportStudents(
   return imported;
 }
 
+function normalizeMasterName(raw: string): string {
+  return raw.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
 export async function upsertSemester(
   params: { id?: string; name: string; faculty_name: string },
   database: CollegeAttendanceDB = db
 ): Promise<SemesterRecord> {
-  const name = params.name.trim();
+  const name = params.name.trim().replace(/\s+/g, " ");
   if (!name) throw new Error("Semester name is required.");
+  const targetKey = normalizeMasterName(name);
 
   const record = await database.transaction(
     "rw",
@@ -1347,6 +1352,27 @@ export async function upsertSemester(
     async () => {
       const existing = params.id ? await database.semesters.get(params.id) : undefined;
       const all = await database.semesters.toArray();
+
+      const activeDup = all.find(
+        (s) =>
+          !s.is_archived &&
+          s.id !== existing?.id &&
+          normalizeMasterName(s.name) === targetKey
+      );
+      if (activeDup) {
+        throw new Error(`Semester "${activeDup.name}" already exists.`);
+      }
+      if (!existing) {
+        const archivedDup = all.find(
+          (s) => s.is_archived && normalizeMasterName(s.name) === targetKey
+        );
+        if (archivedDup) {
+          throw new Error(
+            `Semester "${archivedDup.name}" already exists in Archived. Restore it instead of creating a duplicate.`
+          );
+        }
+      }
+
       const nowIso = new Date().toISOString();
       const next: SemesterRecord = {
         id: existing?.id ?? createId("sem"),
@@ -1376,8 +1402,9 @@ export async function upsertClass(
   params: { id?: string; semester_id: string; name: string; faculty_name: string },
   database: CollegeAttendanceDB = db
 ): Promise<ClassRecord> {
-  const name = params.name.trim();
+  const name = params.name.trim().replace(/\s+/g, " ");
   if (!name) throw new Error("Class name is required.");
+  const targetKey = normalizeMasterName(name);
 
   const record = await database.transaction(
     "rw",
@@ -1385,6 +1412,33 @@ export async function upsertClass(
     async () => {
       const existing = params.id ? await database.classes.get(params.id) : undefined;
       const all = await database.classes.toArray();
+
+      const activeDup = all.find(
+        (c) =>
+          !c.is_archived &&
+          c.id !== existing?.id &&
+          c.semester_id === params.semester_id &&
+          normalizeMasterName(c.name) === targetKey
+      );
+      if (activeDup) {
+        throw new Error(
+          `Class "${activeDup.name}" already exists in this semester.`
+        );
+      }
+      if (!existing) {
+        const archivedDup = all.find(
+          (c) =>
+            c.is_archived &&
+            c.semester_id === params.semester_id &&
+            normalizeMasterName(c.name) === targetKey
+        );
+        if (archivedDup) {
+          throw new Error(
+            `Class "${archivedDup.name}" already exists in Archived for this semester. Restore it instead of creating a duplicate.`
+          );
+        }
+      }
+
       const nowIso = new Date().toISOString();
       const next: ClassRecord = {
         id: existing?.id ?? createId("cls"),
@@ -1424,8 +1478,9 @@ export async function upsertSubject(
   },
   database: CollegeAttendanceDB = db
 ): Promise<SubjectRecord> {
-  const name = params.name.trim();
+  const name = params.name.trim().replace(/\s+/g, " ");
   if (!name) throw new Error("Subject name is required.");
+  const targetKey = normalizeMasterName(name);
 
   const record = await database.transaction(
     "rw",
@@ -1433,6 +1488,33 @@ export async function upsertSubject(
     async () => {
       const existing = params.id ? await database.subjects.get(params.id) : undefined;
       const all = await database.subjects.toArray();
+
+      const activeDup = all.find(
+        (s) =>
+          !s.is_archived &&
+          s.id !== existing?.id &&
+          s.class_id === params.class_id &&
+          normalizeMasterName(s.name) === targetKey
+      );
+      if (activeDup) {
+        throw new Error(
+          `Subject "${activeDup.name}" already exists in this class.`
+        );
+      }
+      if (!existing) {
+        const archivedDup = all.find(
+          (s) =>
+            s.is_archived &&
+            s.class_id === params.class_id &&
+            normalizeMasterName(s.name) === targetKey
+        );
+        if (archivedDup) {
+          throw new Error(
+            `Subject "${archivedDup.name}" already exists in Archived for this class. Restore it instead of creating a duplicate.`
+          );
+        }
+      }
+
       const nowIso = new Date().toISOString();
       const next: SubjectRecord = {
         id: existing?.id ?? createId("subj"),
@@ -1472,8 +1554,9 @@ export async function upsertPeriod(
   },
   database: CollegeAttendanceDB = db
 ): Promise<PeriodRecord> {
-  const name = params.name.trim();
+  const name = params.name.trim().replace(/\s+/g, " ");
   if (!name) throw new Error("Period name is required.");
+  const targetKey = normalizeMasterName(name);
 
   const record = await database.transaction(
     "rw",
@@ -1481,6 +1564,27 @@ export async function upsertPeriod(
     async () => {
       const existing = params.id ? await database.periods.get(params.id) : undefined;
       const all = await database.periods.toArray();
+
+      const activeDup = all.find(
+        (p) =>
+          !p.is_archived &&
+          p.id !== existing?.id &&
+          normalizeMasterName(p.name) === targetKey
+      );
+      if (activeDup) {
+        throw new Error(`Period "${activeDup.name}" already exists.`);
+      }
+      if (!existing) {
+        const archivedDup = all.find(
+          (p) => p.is_archived && normalizeMasterName(p.name) === targetKey
+        );
+        if (archivedDup) {
+          throw new Error(
+            `Period "${archivedDup.name}" already exists in Archived. Restore it instead of creating a duplicate.`
+          );
+        }
+      }
+
       const nowIso = new Date().toISOString();
       const next: PeriodRecord = {
         id: existing?.id ?? createId("per"),
@@ -1527,6 +1631,36 @@ export async function setMasterItemArchived(
         | PeriodRecord
         | undefined;
       if (!item) return;
+
+      if (!isArchived) {
+        const all = (await tbl.toArray()) as Array<
+          SemesterRecord | ClassRecord | SubjectRecord | PeriodRecord
+        >;
+        const targetKey = normalizeMasterName(item.name);
+        const activeDup = all.find((candidate) => {
+          if (candidate.is_archived || candidate.id === item.id) return false;
+          if (normalizeMasterName(candidate.name) !== targetKey) return false;
+          if (table === "classes") {
+            return (
+              (candidate as ClassRecord).semester_id ===
+              (item as ClassRecord).semester_id
+            );
+          }
+          if (table === "subjects") {
+            return (
+              (candidate as SubjectRecord).class_id ===
+              (item as SubjectRecord).class_id
+            );
+          }
+          return true;
+        });
+        if (activeDup) {
+          throw new Error(
+            `Cannot restore: active "${activeDup.name}" already exists.`
+          );
+        }
+      }
+
       const updated = {
         ...item,
         is_archived: isArchived,

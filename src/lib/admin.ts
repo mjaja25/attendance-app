@@ -190,7 +190,7 @@ export async function fetchAdminPortalData(
     const msg = ownErr.message.toLowerCase();
     if (msg.includes("account_status") || msg.includes("phone")) {
       throw new Error(
-        "Database migration required: run supabase/migrations/20261214_auth_wall_and_departments.sql in Supabase SQL Editor."
+        "Database migration required: run supabase/migrations/20261214100000_auth_wall_and_departments.sql in Supabase SQL Editor."
       );
     }
     throw new Error(`Could not verify admin profile: ${ownErr.message}`);
