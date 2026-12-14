@@ -2188,6 +2188,40 @@ describe("Built-in Admin Portal Helpers, Auth Wall & Access Control", () => {
       account_status: "approved",
       department_name: "Department of Economics",
     });
+    expect(updatedPayloads[0]).not.toHaveProperty("display_name");
+
+    await expect(
+      updateFacultyAccount(
+        {
+          id: "u-fac-1",
+          display_name: "   ",
+          role: "faculty",
+          is_active: true,
+          account_status: "approved",
+          department_name: "Department of Economics",
+        },
+        baseProfiles,
+        adminClient
+      )
+    ).rejects.toThrow("Faculty name cannot be empty");
+
+    await updateFacultyAccount(
+      {
+        id: "u-fac-1",
+        display_name: "  Dr. A. Lotha  ",
+        role: "faculty",
+        is_active: true,
+        account_status: "approved",
+        department_name: "Department of Economics",
+      },
+      baseProfiles,
+      adminClient
+    );
+    expect(updatedPayloads[1]).toMatchObject({
+      display_name: "Dr. A. Lotha",
+      role: "faculty",
+      department_name: "Department of Economics",
+    });
 
     await expect(
       deleteFacultyAccount(

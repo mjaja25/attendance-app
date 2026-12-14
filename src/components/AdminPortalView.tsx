@@ -7,6 +7,7 @@ import {
   ArrowUp,
   Check,
   LogOut,
+  Pencil,
   Phone,
   Plus,
   RefreshCw,
@@ -86,6 +87,22 @@ export function AdminPortalView() {
   // Shared Departments form
   const [newDeptName, setNewDeptName] = useState("");
   const [deptBusy, setDeptBusy] = useState(false);
+
+  // Inline faculty display name editor
+  const [editingNameId, setEditingNameId] = useState<string | null>(null);
+  const [editingNameValue, setEditingNameValue] = useState("");
+
+  useEffect(() => {
+    const tab = new URLSearchParams(window.location.search).get("tab");
+    if (
+      tab === "requests" ||
+      tab === "faculty" ||
+      tab === "deactivated" ||
+      tab === "departments"
+    ) {
+      setActiveTab(tab);
+    }
+  }, []);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -210,13 +227,14 @@ export function AdminPortalView() {
   const handleUpdateAccount = async (
     profile: AdminFacultyProfile,
     patch: Partial<{
+      display_name: string;
       role: FacultyRole;
       is_active: boolean;
       account_status: "pending" | "approved" | "deactivated";
       department_name: string;
     }>,
     customSuccess?: string
-  ) => {
+  ): Promise<boolean> => {
     const nextRole = patch.role ?? profile.role;
     const nextStatus =
       patch.account_status ??
@@ -227,6 +245,8 @@ export function AdminPortalView() {
         : resolveProfileAccountStatus(profile));
     const nextActive = nextStatus === "approved";
     const nextDept = patch.department_name ?? profile.department_name;
+    const nextName =
+      patch.display_name !== undefined ? patch.display_name.trim() : undefined;
 
     setBusyId(profile.id);
     setFeedback(null);
@@ -235,6 +255,7 @@ export function AdminPortalView() {
       await updateFacultyAccount(
         {
           id: profile.id,
+          display_name: nextName,
           role: nextRole,
           is_active: nextActive,
           account_status: nextStatus,
@@ -246,19 +267,115 @@ export function AdminPortalView() {
         text:
           customSuccess ??
           (nextStatus === "deactivated"
-            ? `Deactivated ${profile.display_name}. Their access is now blocked.`
-            : `Updated ${profile.display_name} (${nextRole.toUpperCase()}).`),
+            ? `Deactivated ${nextName || profile.display_name}. Their access is now blocked.`
+            : `Updated ${nextName || profile.display_name} (${nextRole.toUpperCase()}).`),
       });
       await refreshAuthState({ force: true });
       await loadData();
+      return true;
     } catch (err) {
       setFeedback({
         text: err instanceof Error ? err.message : "Could not update account.",
         isError: true,
       });
+      return false;
     } finally {
       setBusyId(null);
     }
+  };
+
+  const handleStartEditName = (profile: AdminFacultyProfile) => {
+    setEditingNameId(profile.id);
+    setEditingNameValue(profile.display_name);
+    setFeedback(null);
+  };
+
+  const handleSaveName = async (
+    e: React.FormEvent,
+    profile: AdminFacultyProfile
+  ) => {
+    e.preventDefault();
+    const trimmed = editingNameValue.trim();
+    if (!trimmed) {
+      setFeedback({ text: "Faculty name cannot be empty.", isError: true });
+      return;
+    }
+    if (trimmed === profile.display_name) {
+      setEditingNameId(null);
+      return;
+    }
+    const ok = await handleUpdateAccount(
+      profile,
+      { display_name: trimmed },
+      `Renamed ${profile.display_name} to ${trimmed}.`
+    );
+    if (ok) {
+      setEditingNameId(null);
+    }
+  };
+
+  const renderNameEditor = (
+    profile: AdminFacultyProfile,
+    isBusyRow: boolean,
+    isSelf = false
+  ) => {
+    if (editingNameId === profile.id) {
+      return (
+        <form
+          onSubmit={(e) => void handleSaveName(e, profile)}
+          className="flex flex-wrap items-center gap-1.5 w-full"
+        >
+          <input
+            type="text"
+            autoFocus
+            required
+            maxLength={80}
+            aria-label={`New name for ${profile.display_name}`}
+            value={editingNameValue}
+            onChange={(e) => setEditingNameValue(e.target.value)}
+            disabled={isBusyRow}
+            className="flex-1 min-w-[150px] h-9 px-2.5 text-[16px] md:text-[13.5px] font-medium border border-[#103778] rounded-[4px] bg-white text-[#1A2233] focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={isBusyRow}
+            className="h-9 px-3 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12px] font-bold cursor-pointer disabled:opacity-50"
+          >
+            Save
+          </button>
+          <button
+            type="button"
+            disabled={isBusyRow}
+            onClick={() => setEditingNameId(null)}
+            className="h-9 px-2.5 rounded-[4px] border border-[#CBD5E1] bg-white text-[#475569] text-[12px] font-semibold cursor-pointer disabled:opacity-50"
+          >
+            Cancel
+          </button>
+        </form>
+      );
+    }
+    return (
+      <div className="flex items-center gap-1.5 min-w-0">
+        <span className="text-[14.5px] font-semibold text-[#1A2233] truncate">
+          {profile.display_name}
+        </span>
+        {isSelf && (
+          <span className="px-1.5 py-0.5 rounded-[4px] bg-[#F6F8FB] border border-[#E5E9F0] text-[10px] font-semibold text-[#64748B] shrink-0">
+            You
+          </span>
+        )}
+        <button
+          type="button"
+          disabled={isBusyRow}
+          onClick={() => handleStartEditName(profile)}
+          aria-label={`Edit name for ${profile.display_name}`}
+          title="Edit faculty name"
+          className="w-7 h-7 inline-flex items-center justify-center rounded-[4px] text-[#64748B] hover:text-[#103778] hover:bg-[#F6F8FB] shrink-0 cursor-pointer disabled:opacity-45"
+        >
+          <Pencil className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    );
   };
 
   const handleDeleteUser = async (
@@ -622,10 +739,8 @@ export function AdminPortalView() {
                       className="px-4 py-3 hairline-b space-y-2.5"
                     >
                       <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0 space-y-0.5">
-                          <div className="text-[14.5px] font-semibold text-[#1A2233] truncate">
-                            {profile.display_name}
-                          </div>
+                        <div className="flex-1 min-w-0 space-y-0.5">
+                          {renderNameEditor(profile, isBusyRow)}
                           <div className="text-[12px] text-[#64748B] tabular-mono truncate">
                             {profile.email}
                           </div>
@@ -790,17 +905,8 @@ export function AdminPortalView() {
                       className="px-4 py-3 hairline-b space-y-2.5"
                     >
                       <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0 space-y-0.5">
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-[14.5px] font-semibold text-[#1A2233] truncate">
-                              {profile.display_name}
-                            </span>
-                            {isSelf && (
-                              <span className="px-1.5 py-0.5 rounded-[4px] bg-[#F6F8FB] border border-[#E5E9F0] text-[10px] font-semibold text-[#64748B] shrink-0">
-                                You
-                              </span>
-                            )}
-                          </div>
+                        <div className="flex-1 min-w-0 space-y-0.5">
+                          {renderNameEditor(profile, isBusyRow, isSelf)}
                           <div className="text-[12px] text-[#64748B] tabular-mono truncate">
                             {profile.email}
                           </div>
@@ -1057,10 +1163,8 @@ export function AdminPortalView() {
                       className="px-4 py-3 hairline-b space-y-2.5"
                     >
                       <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0 space-y-0.5">
-                          <div className="text-[14.5px] font-semibold text-[#1A2233] truncate">
-                            {profile.display_name}
-                          </div>
+                        <div className="flex-1 min-w-0 space-y-0.5">
+                          {renderNameEditor(profile, isBusyRow)}
                           <div className="text-[12px] text-[#64748B] tabular-mono truncate">
                             {profile.email}
                           </div>

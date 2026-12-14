@@ -291,6 +291,7 @@ export async function fetchAdminPortalData(
 export async function updateFacultyAccount(
   params: {
     id: string;
+    display_name?: string;
     role: FacultyRole;
     is_active: boolean;
     account_status?: AccountStatus;
@@ -302,6 +303,12 @@ export async function updateFacultyAccount(
   const client = clientOverride ?? getSupabaseClient();
   if (!client) {
     throw new Error("Supabase is not configured.");
+  }
+
+  const trimmedDisplayName =
+    params.display_name !== undefined ? params.display_name.trim() : undefined;
+  if (trimmedDisplayName !== undefined && !trimmedDisplayName) {
+    throw new Error("Faculty name cannot be empty.");
   }
 
   const nextStatus: AccountStatus =
@@ -319,15 +326,27 @@ export async function updateFacultyAccount(
     throw new Error("Cannot deactivate or demote the last active administrator.");
   }
 
+  const updatePayload: {
+    display_name?: string;
+    role: FacultyRole;
+    is_active: boolean;
+    account_status: AccountStatus;
+    department_name: string;
+    updated_at: string;
+  } = {
+    role: params.role,
+    is_active: nextIsActive,
+    account_status: nextStatus,
+    department_name: params.department_name.trim(),
+    updated_at: new Date().toISOString(),
+  };
+  if (trimmedDisplayName !== undefined) {
+    updatePayload.display_name = trimmedDisplayName;
+  }
+
   const { error } = await client
     .from("faculty_profiles")
-    .update({
-      role: params.role,
-      is_active: nextIsActive,
-      account_status: nextStatus,
-      department_name: params.department_name.trim(),
-      updated_at: new Date().toISOString(),
-    })
+    .update(updatePayload)
     .eq("id", params.id);
 
   if (error) {

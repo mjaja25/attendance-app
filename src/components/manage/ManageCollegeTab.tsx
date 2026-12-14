@@ -589,7 +589,7 @@ export function ManageCollegeTab({
                     Close
                   </button>
                   <Link
-                    href="/admin"
+                    href="/admin?tab=faculty"
                     onClick={() => setLockedDialogField(null)}
                     className="flex-1 h-10 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[13px] font-bold inline-flex items-center justify-center"
                   >
