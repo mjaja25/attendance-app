@@ -10,6 +10,7 @@ import {
   ShieldCheck,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import {
   clearAllDatabaseData,
@@ -55,10 +56,21 @@ export function ManageCollegeTab({
   );
   const [syncing, setSyncing] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [lockedDialogField, setLockedDialogField] = useState<
+    "College Name" | "Department" | "Faculty Name" | null
+  >(null);
   const [sharedDepartments, setSharedDepartments] = useState<SharedDepartment[]>([]);
 
-  const isInstitutionLocked =
-    Boolean(authState.user) && authState.user?.role !== "admin";
+  const isSignedIn = Boolean(authState.user);
+  const isAdmin = authState.user?.role === "admin";
+  const isInstitutionLocked = isSignedIn && !isAdmin;
+  const isFacultyNameLocked = isSignedIn;
+  const roleBadgeLabel =
+    authState.user?.role === "admin"
+      ? "Admin"
+      : authState.user?.role === "hod"
+        ? "HOD"
+        : null;
 
   useEffect(() => {
     setFacultyName(authState.user?.displayName || settings.faculty_name);
@@ -175,6 +187,8 @@ export function ManageCollegeTab({
   };
 
   const cloudConfigured = isSupabaseConfigured();
+  const showCloudSetup = !cloudConfigured || !isSignedIn;
+  const showSaveButton = !isInstitutionLocked || showCloudSetup;
 
   return (
     <div className="flex-1 bg-white divide-y divide-[#E5E9F0]">
@@ -213,22 +227,33 @@ export function ManageCollegeTab({
             >
               College Name
             </label>
-            <input
-              id="college-name-input"
-              type="text"
-              readOnly={isInstitutionLocked}
-              aria-readonly={isInstitutionLocked || undefined}
-              value={collegeName}
-              onChange={(e) => {
-                if (isInstitutionLocked) return;
-                setCollegeName(e.target.value);
-              }}
-              className={`w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] focus:outline-none focus:border-[#103778] ${
-                isInstitutionLocked
-                  ? "bg-[#F6F8FB] text-[#475569] cursor-not-allowed"
-                  : "bg-white text-[#1A2233]"
-              }`}
-            />
+            <div className="relative">
+              <input
+                id="college-name-input"
+                type="text"
+                readOnly={isInstitutionLocked}
+                tabIndex={isInstitutionLocked ? -1 : undefined}
+                aria-hidden={isInstitutionLocked || undefined}
+                value={collegeName}
+                onChange={(e) => {
+                  if (isInstitutionLocked) return;
+                  setCollegeName(e.target.value);
+                }}
+                className={`w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] focus:outline-none focus:border-[#103778] ${
+                  isInstitutionLocked
+                    ? "bg-[#F6F8FB] text-[#475569] pointer-events-none"
+                    : "bg-white text-[#1A2233]"
+                }`}
+              />
+              {isInstitutionLocked && (
+                <button
+                  type="button"
+                  onClick={() => setLockedDialogField("College Name")}
+                  aria-label={`College Name: ${collegeName}. Managed by Admin. Tap for details.`}
+                  className="absolute inset-0 w-full h-full bg-transparent border-0 rounded-[4px] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#103778]"
+                />
+              )}
+            </div>
           </div>
           <div>
             <label
@@ -237,156 +262,198 @@ export function ManageCollegeTab({
             >
               Department
             </label>
-            <select
-              id="shared-dept-select"
-              disabled={isInstitutionLocked}
-              value={departmentName}
-              onChange={(e) => {
-                if (isInstitutionLocked) return;
-                setDepartmentName(e.target.value);
-              }}
-              className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778] disabled:bg-[#F6F8FB] disabled:text-[#475569] disabled:cursor-not-allowed disabled:opacity-100"
-            >
-              <option value="">No department selected</option>
-              {departmentOptions.map((dept) => (
-                <option key={dept} value={dept}>
-                  {dept}
-                </option>
-              ))}
-            </select>
+            <div className="relative">
+              <select
+                id="shared-dept-select"
+                disabled={isInstitutionLocked}
+                tabIndex={isInstitutionLocked ? -1 : undefined}
+                aria-hidden={isInstitutionLocked || undefined}
+                value={departmentName}
+                onChange={(e) => {
+                  if (isInstitutionLocked) return;
+                  setDepartmentName(e.target.value);
+                }}
+                className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778] disabled:bg-[#F6F8FB] disabled:text-[#475569] disabled:pointer-events-none disabled:opacity-100"
+              >
+                <option value="">No department selected</option>
+                {departmentOptions.map((dept) => (
+                  <option key={dept} value={dept}>
+                    {dept}
+                  </option>
+                ))}
+              </select>
+              {isInstitutionLocked && (
+                <button
+                  type="button"
+                  onClick={() => setLockedDialogField("Department")}
+                  aria-label={`Department: ${departmentName || "No department selected"}. Managed by Admin. Tap for details.`}
+                  className="absolute inset-0 w-full h-full bg-transparent border-0 rounded-[4px] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#103778]"
+                />
+              )}
+            </div>
           </div>
         </div>
-        {isInstitutionLocked && (
-          <p className="text-[11.5px] text-[#64748B] -mt-1.5">
-            College name and department are managed by your Admin.
-          </p>
-        )}
 
         <div>
-          <label className="block text-[12px] font-semibold text-[#475569] mb-1">
-            Active Faculty Display Name (Audit Stamps &amp; PDF Signature)
-          </label>
-          <input
-            type="text"
-            readOnly={Boolean(authState.user)}
-            value={facultyName}
-            onChange={(e) => setFacultyName(e.target.value)}
-            placeholder="Stamped from your approved faculty account"
-            className={`w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778] ${
-              authState.user ? "bg-[#F6F8FB] cursor-not-allowed" : "bg-white"
-            }`}
-          />
-          {authState.user && (
-            <p className="text-[11.5px] text-[#64748B] mt-1">
-              Stamped automatically from your signed-in approved faculty account.
-            </p>
-          )}
+          <div className="flex items-center gap-2 mb-1">
+            <label
+              htmlFor="faculty-name-input"
+              className="text-[12px] font-semibold text-[#475569]"
+            >
+              Faculty Name
+            </label>
+            {roleBadgeLabel && (
+              <span
+                className={`px-1.5 py-[1px] rounded-[4px] border text-[10px] font-bold uppercase tracking-[0.04em] leading-tight ${
+                  authState.user?.role === "admin"
+                    ? "bg-[#EDF2F9] border-[#C5D4EB] text-[#103778]"
+                    : "bg-[#FEF5E7] border-[#F5D0A9] text-[#B45309]"
+                }`}
+              >
+                {roleBadgeLabel}
+              </span>
+            )}
+          </div>
+          <div className="relative">
+            <input
+              id="faculty-name-input"
+              type="text"
+              readOnly={isFacultyNameLocked}
+              tabIndex={isFacultyNameLocked ? -1 : undefined}
+              aria-hidden={isFacultyNameLocked || undefined}
+              value={facultyName}
+              onChange={(e) => {
+                if (isFacultyNameLocked) return;
+                setFacultyName(e.target.value);
+              }}
+              placeholder="Stamped from your approved faculty account"
+              className={`w-full h-10 px-3 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778] ${
+                isFacultyNameLocked
+                  ? "bg-[#F6F8FB] text-[#475569] pointer-events-none"
+                  : "bg-white text-[#1A2233]"
+              }`}
+            />
+            {isFacultyNameLocked && (
+              <button
+                type="button"
+                onClick={() => setLockedDialogField("Faculty Name")}
+                aria-label={`Faculty Name: ${facultyName}. Managed by Admin. Tap for details.`}
+                className="absolute inset-0 w-full h-full bg-transparent border-0 rounded-[4px] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#103778]"
+              />
+            )}
+          </div>
         </div>
 
-        {/* Optional Supabase Sync */}
-        <div className="pt-2 hairline-t">
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#475569]">
-              Multi-Teacher Cloud Sync & Auth (Supabase)
-            </span>
-            <span className="text-[11.5px] tabular-mono text-[#64748B]">
-              {cloudConfigured ? `${pendingCount} queued` : "Local Offline Only"}
-            </span>
-          </div>
-
-          {cloudConfigured && (
-            <div className="mb-2.5 px-3 py-2 rounded-[4px] bg-[#F6F8FB] border border-[#E5E9F0] flex items-center justify-between gap-2 text-[12px]">
-              {authState.user ? (
-                <span className="inline-flex items-center gap-1.5 text-[#1A2233] font-medium truncate">
-                  <ShieldCheck className="w-4 h-4 text-[#3CB381] shrink-0" />
-                  <span className="truncate">
-                    Signed in as <strong>{authState.user.email}</strong> (
-                    {authState.user.role})
-                  </span>
-                </span>
-              ) : (
-                <span className="text-[#B45309] font-semibold">
-                  Not signed in — sign in to enable cloud sync
-                </span>
-              )}
-              <div className="flex items-center gap-3 shrink-0">
-                {authState.user?.role === "admin" && (
-                  <Link
-                    href="/admin"
-                    className="font-bold text-[#103778] hover:underline inline-flex items-center gap-1.5"
-                  >
-                    <span>Admin Portal</span>
-                    {pendingAdminCount > 0 && (
-                      <span className="px-1.5 py-0.5 rounded-[4px] bg-[#FEF5E7] border border-[#F5D0A9] text-[#B45309] text-[10px] font-bold tabular-mono leading-none">
-                        {pendingAdminCount}
-                      </span>
-                    )}
-                  </Link>
-                )}
-                {onOpenAuthModal && (
-                  <button
-                    type="button"
-                    onClick={onOpenAuthModal}
-                    className="font-bold text-[#103778] hover:underline cursor-pointer"
-                  >
-                    {authState.user ? "Account" : "Sign In"}
-                  </button>
-                )}
-              </div>
+        {/* Optional Supabase Sync Setup (only shown when unconfigured or signed out) */}
+        {showCloudSetup && (
+          <div className="pt-2 hairline-t">
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#475569]">
+                Multi-Teacher Cloud Sync & Auth (Supabase)
+              </span>
+              <span className="text-[11.5px] tabular-mono text-[#64748B]">
+                {cloudConfigured ? `${pendingCount} queued` : "Local Offline Only"}
+              </span>
             </div>
-          )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <input
-              id="supabase-url-input"
-              name="supabase_url"
-              type="url"
-              value={supabaseUrl}
-              onChange={(e) => setSupabaseUrl(e.target.value)}
-              placeholder="Supabase Project URL (optional)"
-              className="w-full h-10 px-2.5 text-[16px] md:text-[12.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
-            />
-            <input
-              id="supabase-anon-key-input"
-              name="supabase_anon_key"
-              type="password"
-              value={supabaseAnonKey}
-              onChange={(e) => setSupabaseAnonKey(e.target.value)}
-              placeholder="Supabase Anon Key (optional)"
-              className="w-full h-10 px-2.5 text-[16px] md:text-[12.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
-            />
+            {cloudConfigured && (
+              <div className="mb-2.5 px-3 py-2 rounded-[4px] bg-[#F6F8FB] border border-[#E5E9F0] flex items-center justify-between gap-2 text-[12px]">
+                {authState.user ? (
+                  <span className="inline-flex items-center gap-1.5 text-[#1A2233] font-medium truncate">
+                    <ShieldCheck className="w-4 h-4 text-[#3CB381] shrink-0" />
+                    <span className="truncate">
+                      Signed in as <strong>{authState.user.email}</strong> (
+                      {authState.user.role})
+                    </span>
+                  </span>
+                ) : (
+                  <span className="text-[#B45309] font-semibold">
+                    Not signed in — sign in to enable cloud sync
+                  </span>
+                )}
+                <div className="flex items-center gap-3 shrink-0">
+                  {authState.user?.role === "admin" && (
+                    <Link
+                      href="/admin"
+                      className="font-bold text-[#103778] hover:underline inline-flex items-center gap-1.5"
+                    >
+                      <span>Admin Portal</span>
+                      {pendingAdminCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded-[4px] bg-[#FEF5E7] border border-[#F5D0A9] text-[#B45309] text-[10px] font-bold tabular-mono leading-none">
+                          {pendingAdminCount}
+                        </span>
+                      )}
+                    </Link>
+                  )}
+                  {onOpenAuthModal && (
+                    <button
+                      type="button"
+                      onClick={onOpenAuthModal}
+                      className="font-bold text-[#103778] hover:underline cursor-pointer"
+                    >
+                      {authState.user ? "Account" : "Sign In"}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <input
+                id="supabase-url-input"
+                name="supabase_url"
+                type="url"
+                value={supabaseUrl}
+                onChange={(e) => setSupabaseUrl(e.target.value)}
+                placeholder="Supabase Project URL (optional)"
+                className="w-full h-10 px-2.5 text-[16px] md:text-[12.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
+              />
+              <input
+                id="supabase-anon-key-input"
+                name="supabase_anon_key"
+                type="password"
+                value={supabaseAnonKey}
+                onChange={(e) => setSupabaseAnonKey(e.target.value)}
+                placeholder="Supabase Anon Key (optional)"
+                className="w-full h-10 px-2.5 text-[16px] md:text-[12.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
+              />
+            </div>
           </div>
-        </div>
+        )}
 
-        <div className="flex flex-wrap items-center gap-2 pt-1">
-          <button
-            type="submit"
-            className="h-10 px-4 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[13px] font-bold cursor-pointer"
-          >
-            Save Settings
-          </button>
-          <button
-            type="button"
-            disabled={syncing}
-            onClick={handleRunSync}
-            className="h-10 px-3 rounded-[4px] border border-[#CBD5E1] bg-[#F6F8FB] text-[12.5px] font-semibold text-[#1A2233] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-          >
-            <SyncCloudIcon
-              state={
-                syncing
-                  ? "syncing"
-                  : !cloudConfigured || !authState.user
-                    ? "offline"
-                    : pendingCount > 0
-                      ? "pending"
-                      : "synced"
-              }
-              duotone
-              className="w-4 h-4 shrink-0"
-            />
-            <span>Sync Cloud Now</span>
-          </button>
-        </div>
+        {showSaveButton && (
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="submit"
+              className="h-10 px-4 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[13px] font-bold cursor-pointer"
+            >
+              Save Settings
+            </button>
+            {showCloudSetup && (
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={handleRunSync}
+                className="h-10 px-3 rounded-[4px] border border-[#CBD5E1] bg-[#F6F8FB] text-[12.5px] font-semibold text-[#1A2233] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <SyncCloudIcon
+                  state={
+                    syncing
+                      ? "syncing"
+                      : !cloudConfigured || !authState.user
+                        ? "offline"
+                        : pendingCount > 0
+                          ? "pending"
+                          : "synced"
+                  }
+                  duotone
+                  className="w-4 h-4 shrink-0"
+                />
+                <span>Sync Cloud Now</span>
+              </button>
+            )}
+          </div>
+        )}
       </form>
 
       {/* Local JSON Backup & Restore */}
@@ -476,6 +543,72 @@ export function ManageCollegeTab({
           )}
         </div>
       </div>
+
+      {/* Contact Admin Dialog for Locked Institution / Account Fields */}
+      {lockedDialogField && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#1A2233]/35 p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="locked-field-dialog-title"
+          onClick={() => setLockedDialogField(null)}
+        >
+          <div
+            className="modal-panel w-full sm:max-w-[360px] p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-2.5 hairline-b">
+              <h2
+                id="locked-field-dialog-title"
+                className="text-[15px] font-bold text-[#1A2233]"
+              >
+                {isAdmin ? "Managed in Admin Portal" : "Contact Admin"}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setLockedDialogField(null)}
+                aria-label="Close dialog"
+                className="w-9 h-9 inline-flex items-center justify-center text-[#475569] hover:text-[#1A2233] cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-[13px] text-[#475569] leading-[1.5] py-3">
+              {isAdmin
+                ? `Your ${lockedDialogField.toLowerCase()} is synced from your account. Update it in the Admin Portal.`
+                : `Please contact your Admin for any changes to your ${lockedDialogField.toLowerCase()}.`}
+            </p>
+            <div className="flex gap-2">
+              {isAdmin ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setLockedDialogField(null)}
+                    className="flex-1 h-10 rounded-[4px] border border-[#CBD5E1] bg-white text-[13px] font-semibold text-[#475569] cursor-pointer"
+                  >
+                    Close
+                  </button>
+                  <Link
+                    href="/admin"
+                    onClick={() => setLockedDialogField(null)}
+                    className="flex-1 h-10 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[13px] font-bold inline-flex items-center justify-center"
+                  >
+                    Open Admin Portal
+                  </Link>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setLockedDialogField(null)}
+                  className="w-full h-10 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[13px] font-bold cursor-pointer"
+                >
+                  OK
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
