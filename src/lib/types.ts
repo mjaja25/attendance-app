@@ -137,6 +137,15 @@ export interface InstitutionSettings {
   auth_status?: AccountStatus;
 }
 
+export interface DeletionTombstoneRecord {
+  id: string; // deterministic: `${table_name}__${record_id}`
+  table_name: "students";
+  record_id: string;
+  deleted_by: string;
+  deleted_at: string;
+  server_updated_at?: string;
+}
+
 export interface RemoteSyncSnapshot {
   semesters?: SemesterRecord[];
   classes?: ClassRecord[];
@@ -146,6 +155,7 @@ export interface RemoteSyncSnapshot {
   attendance_sessions?: AttendanceSessionRecord[];
   attendance_records?: AttendanceRecord[];
   locked_months?: LockedMonthRecord[];
+  deletion_tombstones?: DeletionTombstoneRecord[];
 }
 
 export interface AttendanceSummary {

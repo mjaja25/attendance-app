@@ -38,7 +38,7 @@ const SUB_TABS: Array<{ id: ManageSubTab; label: string }> = [
 ];
 
 export function ManageView() {
-  const { ready, swUpdateReady, applySwUpdate, refreshAuthState } =
+  const { ready, isOnline, authState, swUpdateReady, applySwUpdate, refreshAuthState } =
     useAppBootstrap();
   const settings = useInstitutionSettings();
 
@@ -251,7 +251,10 @@ export function ManageView() {
           subjects={allSubjects}
           periods={allPeriods}
           students={allStudents}
-          facultyName={settings.faculty_name || "Faculty"}
+          facultyName={authState.user?.displayName || settings.faculty_name || "Faculty"}
+          isAdmin={authState.user?.role === "admin"}
+          isOnline={isOnline}
+          cloudConfigured={authState.configured}
           onFeedback={showFeedback}
         />
       ) : (

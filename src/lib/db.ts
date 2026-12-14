@@ -16,6 +16,7 @@ import type {
   AttendanceSessionRecord,
   AttendanceStatus,
   ClassRecord,
+  DeletionTombstoneRecord,
   InstitutionSettings,
   LockedMonthRecord,
   PeriodRecord,
@@ -37,6 +38,7 @@ export class CollegeAttendanceDB extends Dexie {
   attendance_records!: Table<AttendanceRecord, string>;
   locked_months!: Table<LockedMonthRecord, string>;
   sync_queue!: Table<SyncQueueItem, string>;
+  deletion_tombstones!: Table<DeletionTombstoneRecord, string>;
 
   constructor(name = "college_attendance_register_v1") {
     super(name);
@@ -52,6 +54,20 @@ export class CollegeAttendanceDB extends Dexie {
         "id, session_id, student_id, [session_id+student_id], status, updated_at",
       locked_months: "id, month, class_id, [month+class_id], is_locked",
       sync_queue: "id, table_name, record_id, status, created_at",
+    });
+    this.version(2).stores({
+      semesters: "id, sort_order, is_archived, updated_at",
+      classes: "id, semester_id, sort_order, is_archived, updated_at",
+      subjects: "id, semester_id, class_id, is_elective, sort_order, is_archived, updated_at",
+      periods: "id, sort_order, is_archived, updated_at",
+      students: "id, class_id, roll_no, [class_id+is_archived], is_archived, updated_at",
+      attendance_sessions:
+        "id, date, semester_id, class_id, subject_id, period_id, [date+class_id+subject_id+period_id], [date+class_id], [date+period_id], is_archived, updated_at",
+      attendance_records:
+        "id, session_id, student_id, [session_id+student_id], status, updated_at",
+      locked_months: "id, month, class_id, [month+class_id], is_locked",
+      sync_queue: "id, table_name, record_id, status, created_at",
+      deletion_tombstones: "id, table_name, record_id, deleted_at",
     });
   }
 }
@@ -740,6 +756,7 @@ export async function seedDatabaseWithSample(
       database.attendance_records,
       database.locked_months,
       database.sync_queue,
+      database.deletion_tombstones,
     ],
     async () => {
       await database.semesters.clear();
@@ -751,6 +768,7 @@ export async function seedDatabaseWithSample(
       await database.attendance_records.clear();
       await database.locked_months.clear();
       await database.sync_queue.clear();
+      await database.deletion_tombstones.clear();
 
       await database.semesters.bulkPut(sample.semesters);
       await database.classes.bulkPut(sample.classes);
@@ -782,6 +800,7 @@ export async function clearAllDatabaseData(
       database.attendance_records,
       database.locked_months,
       database.sync_queue,
+      database.deletion_tombstones,
     ],
     async () => {
       await database.semesters.clear();
@@ -793,6 +812,7 @@ export async function clearAllDatabaseData(
       await database.attendance_records.clear();
       await database.locked_months.clear();
       await database.sync_queue.clear();
+      await database.deletion_tombstones.clear();
     }
   );
   setSeedPreference("cleared");
@@ -1125,6 +1145,129 @@ export async function setStudentArchived(
   );
   notifyLocalMutation(database);
   return updated;
+}
+
+export async function getStudentAttendanceRecordCount(
+  studentId: string,
+  database: CollegeAttendanceDB = db
+): Promise<number> {
+  return database.attendance_records
+    .where("student_id")
+    .equals(studentId)
+    .count();
+}
+
+export async function permanentlyDeleteArchivedStudentLocal(
+  params: {
+    studentId: string;
+    confirmName: string;
+    deletedBy: string;
+    enqueueForSync?: boolean;
+    serverTombstone?: DeletionTombstoneRecord;
+  },
+  database: CollegeAttendanceDB = db
+): Promise<DeletionTombstoneRecord> {
+  const enqueue = params.enqueueForSync ?? true;
+
+  const tombstone = await database.transaction(
+    "rw",
+    [
+      database.students,
+      database.subjects,
+      database.attendance_records,
+      database.deletion_tombstones,
+      database.sync_queue,
+    ],
+    async () => {
+      const existing = await database.students.get(params.studentId);
+      if (!existing && !params.serverTombstone) {
+        throw new Error("Student not found.");
+      }
+
+      if (existing) {
+        if (!existing.is_archived) {
+          throw new Error("Archive the student before permanently deleting them.");
+        }
+        if (
+          params.confirmName.trim().toLowerCase() !==
+          existing.name.trim().toLowerCase()
+        ) {
+          throw new Error(`Type "${existing.name}" exactly to confirm deletion.`);
+        }
+        const recordCount = await database.attendance_records
+          .where("student_id")
+          .equals(existing.id)
+          .count();
+        if (recordCount > 0) {
+          throw new Error(
+            `Cannot permanently delete: student has ${recordCount} attendance record(s). Keep them archived to preserve history.`
+          );
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const record: DeletionTombstoneRecord = params.serverTombstone ?? {
+        id: `students__${params.studentId}`,
+        table_name: "students",
+        record_id: params.studentId,
+        deleted_by: params.deletedBy.trim() || "Admin",
+        deleted_at: nowIso,
+      };
+
+      // Clean up references inside elective subjects
+      const allSubjects = await database.subjects.toArray();
+      for (const subj of allSubjects) {
+        if (subj.elective_student_ids?.includes(params.studentId)) {
+          const nextSubj: SubjectRecord = {
+            ...subj,
+            elective_student_ids: subj.elective_student_ids.filter(
+              (id) => id !== params.studentId
+            ),
+            updated_at: nowIso,
+            updated_by: record.deleted_by,
+          };
+          await database.subjects.put(nextSubj);
+          if (enqueue) {
+            await enqueueSync(
+              database,
+              "subjects",
+              nextSubj.id,
+              "upsert",
+              nextSubj as unknown as Record<string, unknown>
+            );
+          }
+        }
+      }
+
+      // Drop any pending student sync entries so stale upserts never resurrect the row
+      const staleQueue = await database.sync_queue
+        .where("record_id")
+        .equals(params.studentId)
+        .toArray();
+      const staleIds = staleQueue
+        .filter((item) => item.table_name === "students")
+        .map((item) => item.id);
+      if (staleIds.length > 0) {
+        await database.sync_queue.bulkDelete(staleIds);
+      }
+
+      await database.deletion_tombstones.put(record);
+      await database.students.delete(params.studentId);
+
+      if (enqueue) {
+        await enqueueSync(database, "students", params.studentId, "delete", {
+          confirm_name: params.confirmName.trim(),
+          deleted_by: record.deleted_by,
+          deleted_at: record.deleted_at,
+        });
+      }
+
+      return record;
+    }
+  );
+
+  notifyLocalMutation(database);
+  return tombstone;
 }
 
 export async function bulkImportStudents(
@@ -1468,6 +1611,7 @@ export interface FullBackupPayload {
     attendance_sessions: AttendanceSessionRecord[];
     attendance_records: AttendanceRecord[];
     locked_months: LockedMonthRecord[];
+    deletion_tombstones?: DeletionTombstoneRecord[];
   };
 }
 
@@ -1483,6 +1627,7 @@ export async function exportFullBackupJson(
     attendance_sessions,
     attendance_records,
     locked_months,
+    deletion_tombstones,
   ] = await Promise.all([
     database.semesters.toArray(),
     database.classes.toArray(),
@@ -1492,6 +1637,7 @@ export async function exportFullBackupJson(
     database.attendance_sessions.toArray(),
     database.attendance_records.toArray(),
     database.locked_months.toArray(),
+    database.deletion_tombstones.toArray(),
   ]);
 
   return {
@@ -1507,6 +1653,7 @@ export async function exportFullBackupJson(
       attendance_sessions,
       attendance_records,
       locked_months,
+      deletion_tombstones,
     },
   };
 }
@@ -1549,6 +1696,7 @@ export async function importFullBackupJson(
       database.attendance_records,
       database.locked_months,
       database.sync_queue,
+      database.deletion_tombstones,
     ],
     async () => {
       await database.semesters.clear();
@@ -1560,15 +1708,31 @@ export async function importFullBackupJson(
       await database.attendance_records.clear();
       await database.locked_months.clear();
       await database.sync_queue.clear();
+      await database.deletion_tombstones.clear();
+
+      const tombstones = Array.isArray(data.deletion_tombstones)
+        ? data.deletion_tombstones
+        : [];
+      const tombstonedStudentIds = new Set(
+        tombstones
+          .filter((t) => t.table_name === "students")
+          .map((t) => t.record_id)
+      );
+      const filteredStudents = data.students.filter(
+        (s) => !tombstonedStudentIds.has(s.id)
+      );
 
       await database.semesters.bulkPut(data.semesters);
       await database.classes.bulkPut(data.classes);
       await database.subjects.bulkPut(data.subjects);
       await database.periods.bulkPut(data.periods);
-      await database.students.bulkPut(data.students);
+      await database.students.bulkPut(filteredStudents);
       await database.attendance_sessions.bulkPut(data.attendance_sessions);
       await database.attendance_records.bulkPut(data.attendance_records);
       await database.locked_months.bulkPut(data.locked_months);
+      if (tombstones.length > 0) {
+        await database.deletion_tombstones.bulkPut(tombstones);
+      }
 
       if (enqueueForSync) {
         const createdAt = new Date().toISOString();
@@ -1660,96 +1824,156 @@ export async function applyRemoteSyncSnapshot(
   snapshot: RemoteSyncSnapshot,
   database: CollegeAttendanceDB = db
 ): Promise<number> {
+  const incomingTombstones = Array.isArray(snapshot.deletion_tombstones)
+    ? snapshot.deletion_tombstones
+    : [];
   const nonEmptyTables = SYNC_SNAPSHOT_TABLE_ORDER.filter((tableName) => {
     const rows = snapshot[tableName];
     return Array.isArray(rows) && rows.length > 0;
   });
 
-  if (nonEmptyTables.length === 0) {
+  if (nonEmptyTables.length === 0 && incomingTombstones.length === 0) {
     return 0;
   }
 
   let appliedCount = 0;
 
-  await database.transaction(
-    "rw",
-    [
-      database.sync_queue,
-      ...nonEmptyTables.map((tableName) => database.table(tableName)),
-    ],
-    async () => {
-      const pendingItems = await database.sync_queue
-        .where("status")
-        .anyOf(["pending", "error"])
-        .toArray();
-      const pendingMap = new Map<string, string>();
-      for (const item of pendingItems) {
-        const key = `${item.table_name}__${item.record_id}`;
-        const existingTs = pendingMap.get(key);
-        if (!existingTs || item.created_at > existingTs) {
-          pendingMap.set(key, item.created_at);
-        }
+  const tablesToOpen = new Set<Table>([
+    database.sync_queue,
+    database.deletion_tombstones,
+    ...nonEmptyTables.map((tableName) => database.table(tableName)),
+  ]);
+  if (incomingTombstones.length > 0) {
+    tablesToOpen.add(database.students);
+  }
+
+  await database.transaction("rw", Array.from(tablesToOpen), async () => {
+    const stripServerSyncFields = <T extends object>(row: T): T => {
+      if ("server_updated_at" in row) {
+        const clone = { ...row } as Record<string, unknown>;
+        delete clone.server_updated_at;
+        return clone as T;
       }
+      return row;
+    };
 
-      const stripServerSyncFields = <T extends object>(row: T): T => {
-        if ("server_updated_at" in row) {
-          const clone = { ...row } as Record<string, unknown>;
-          delete clone.server_updated_at;
-          return clone as T;
-        }
-        return row;
-      };
+    // 1. Apply incoming deletion tombstones FIRST so deleted students vanish on offline devices
+    if (incomingTombstones.length > 0) {
+      await database.deletion_tombstones.bulkPut(
+        incomingTombstones.map((t) => stripServerSyncFields(t))
+      );
 
-      const mergeTable = async <T extends { id: string; updated_at?: string }>(
-        tableName: SyncableTableName,
-        rows: T[] | undefined
-      ) => {
-        if (!rows || rows.length === 0) return;
-        const tbl = database.table<T, string>(tableName);
-        const existingRows = await tbl.bulkGet(rows.map((r) => r.id));
-        const toPut: T[] = [];
+      const studentIdsToDelete = incomingTombstones
+        .filter((t) => t.table_name === "students")
+        .map((t) => t.record_id);
 
-        for (let i = 0; i < rows.length; i++) {
-          const remote = rows[i]!;
-          const local = existingRows[i];
-          const pendingTs = pendingMap.get(`${tableName}__${remote.id}`);
-          if (
-            shouldAcceptRemoteRecord(
-              local?.updated_at,
-              remote.updated_at,
-              pendingTs
-            )
-          ) {
-            toPut.push(stripServerSyncFields(remote));
-          }
+      if (studentIdsToDelete.length > 0) {
+        const existingToDelete =
+          await database.students.bulkGet(studentIdsToDelete);
+        const presentIds = existingToDelete
+          .filter((row): row is StudentRecord => Boolean(row))
+          .map((row) => row.id);
+        if (presentIds.length > 0) {
+          await database.students.bulkDelete(presentIds);
+          appliedCount += presentIds.length;
         }
 
-        if (toPut.length > 0) {
-          await tbl.bulkPut(toPut);
-          appliedCount += toPut.length;
+        const deleteSet = new Set(studentIdsToDelete);
+        const pendingAll = await database.sync_queue.toArray();
+        const staleUpsertIds = pendingAll
+          .filter(
+            (item) =>
+              item.table_name === "students" &&
+              item.operation === "upsert" &&
+              deleteSet.has(item.record_id)
+          )
+          .map((item) => item.id);
+        if (staleUpsertIds.length > 0) {
+          await database.sync_queue.bulkDelete(staleUpsertIds);
         }
-      };
-
-      for (const tableName of nonEmptyTables) {
-        if (tableName === "semesters")
-          await mergeTable("semesters", snapshot.semesters);
-        else if (tableName === "classes")
-          await mergeTable("classes", snapshot.classes);
-        else if (tableName === "subjects")
-          await mergeTable("subjects", snapshot.subjects);
-        else if (tableName === "periods")
-          await mergeTable("periods", snapshot.periods);
-        else if (tableName === "students")
-          await mergeTable("students", snapshot.students);
-        else if (tableName === "attendance_sessions")
-          await mergeTable("attendance_sessions", snapshot.attendance_sessions);
-        else if (tableName === "attendance_records")
-          await mergeTable("attendance_records", snapshot.attendance_records);
-        else if (tableName === "locked_months")
-          await mergeTable("locked_months", snapshot.locked_months);
       }
     }
-  );
+
+    if (nonEmptyTables.length === 0) {
+      return;
+    }
+
+    const tombstonedStudentRows = await database.deletion_tombstones
+      .where("table_name")
+      .equals("students")
+      .toArray();
+    const tombstonedStudentIds = new Set(
+      tombstonedStudentRows.map((t) => t.record_id)
+    );
+
+    const pendingItems = await database.sync_queue
+      .where("status")
+      .anyOf(["pending", "error"])
+      .toArray();
+    const pendingMap = new Map<string, string>();
+    for (const item of pendingItems) {
+      const key = `${item.table_name}__${item.record_id}`;
+      const existingTs = pendingMap.get(key);
+      if (!existingTs || item.created_at > existingTs) {
+        pendingMap.set(key, item.created_at);
+      }
+    }
+
+    const mergeTable = async <T extends { id: string; updated_at?: string }>(
+      tableName: SyncableTableName,
+      rows: T[] | undefined
+    ) => {
+      if (!rows || rows.length === 0) return;
+      const tbl = database.table<T, string>(tableName);
+      const filteredRows =
+        tableName === "students" && tombstonedStudentIds.size > 0
+          ? rows.filter((r) => !tombstonedStudentIds.has(r.id))
+          : rows;
+      if (filteredRows.length === 0) return;
+
+      const existingRows = await tbl.bulkGet(filteredRows.map((r) => r.id));
+      const toPut: T[] = [];
+
+      for (let i = 0; i < filteredRows.length; i++) {
+        const remote = filteredRows[i]!;
+        const local = existingRows[i];
+        const pendingTs = pendingMap.get(`${tableName}__${remote.id}`);
+        if (
+          shouldAcceptRemoteRecord(
+            local?.updated_at,
+            remote.updated_at,
+            pendingTs
+          )
+        ) {
+          toPut.push(stripServerSyncFields(remote));
+        }
+      }
+
+      if (toPut.length > 0) {
+        await tbl.bulkPut(toPut);
+        appliedCount += toPut.length;
+      }
+    };
+
+    for (const tableName of nonEmptyTables) {
+      if (tableName === "semesters")
+        await mergeTable("semesters", snapshot.semesters);
+      else if (tableName === "classes")
+        await mergeTable("classes", snapshot.classes);
+      else if (tableName === "subjects")
+        await mergeTable("subjects", snapshot.subjects);
+      else if (tableName === "periods")
+        await mergeTable("periods", snapshot.periods);
+      else if (tableName === "students")
+        await mergeTable("students", snapshot.students);
+      else if (tableName === "attendance_sessions")
+        await mergeTable("attendance_sessions", snapshot.attendance_sessions);
+      else if (tableName === "attendance_records")
+        await mergeTable("attendance_records", snapshot.attendance_records);
+      else if (tableName === "locked_months")
+        await mergeTable("locked_months", snapshot.locked_months);
+    }
+  });
 
   if (appliedCount > 0 && database === db) {
     invalidateDataViewCaches();

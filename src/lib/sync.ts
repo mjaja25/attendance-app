@@ -4,6 +4,7 @@ import {
   clearAllDatabaseData,
   CollegeAttendanceDB,
   db,
+  permanentlyDeleteArchivedStudentLocal,
 } from "./db";
 import { isValidPhoneNumber, normalizePhoneNumber } from "./departments";
 import { getInstitutionSettings, updateInstitutionSettings } from "./settings";
@@ -12,6 +13,7 @@ import type {
   AttendanceRecord,
   AttendanceSessionRecord,
   ClassRecord,
+  DeletionTombstoneRecord,
   FacultyRole,
   LockedMonthRecord,
   PeriodRecord,
@@ -614,6 +616,138 @@ function sanitizeSyncPayload(payload: Record<string, unknown>): Record<string, u
   return copy;
 }
 
+function isMissingTombstoneTableError(err: { code?: string; message?: string }): boolean {
+  const code = (err.code ?? "").toUpperCase();
+  const msg = (err.message ?? "").toLowerCase();
+  return (
+    code === "42P01" ||
+    code === "PGRST205" ||
+    msg.includes("does not exist") ||
+    msg.includes("could not find the table")
+  );
+}
+
+function parseReturnedTombstone(
+  rpcData: unknown,
+  fallbackStudentId: string,
+  fallbackDeletedBy: string
+): DeletionTombstoneRecord {
+  const raw =
+    rpcData && typeof rpcData === "object" && "tombstone" in rpcData
+      ? (rpcData as { tombstone?: Record<string, unknown> }).tombstone
+      : undefined;
+  const recordId =
+    typeof raw?.record_id === "string" && raw.record_id
+      ? raw.record_id
+      : fallbackStudentId;
+  return {
+    id:
+      typeof raw?.id === "string" && raw.id
+        ? raw.id
+        : `students__${recordId}`,
+    table_name: "students",
+    record_id: recordId,
+    deleted_by:
+      typeof raw?.deleted_by === "string" && raw.deleted_by
+        ? raw.deleted_by
+        : fallbackDeletedBy,
+    deleted_at:
+      typeof raw?.deleted_at === "string" && raw.deleted_at
+        ? raw.deleted_at
+        : new Date().toISOString(),
+  };
+}
+
+/**
+ * Permanently deletes an archived student with zero attendance records.
+ * When cloud sync is configured, requires an online atomic Postgres RPC check
+ * (`delete_archived_student_permanently`) so concurrent records from other devices
+ * can never be silently wiped, and records a tombstone for offline devices.
+ */
+export async function deleteArchivedStudentWithSync(
+  params: {
+    studentId: string;
+    confirmName: string;
+    deletedBy: string;
+  },
+  options?: {
+    clientOverride?: SupabaseClient;
+    database?: CollegeAttendanceDB;
+  }
+): Promise<DeletionTombstoneRecord> {
+  const targetDb = options?.database ?? db;
+  const existing = await targetDb.students.get(params.studentId);
+  if (!existing) {
+    throw new Error("Student not found.");
+  }
+  if (!existing.is_archived) {
+    throw new Error("Archive the student before permanently deleting them.");
+  }
+  if (
+    params.confirmName.trim().toLowerCase() !==
+    existing.name.trim().toLowerCase()
+  ) {
+    throw new Error(`Type "${existing.name}" exactly to confirm deletion.`);
+  }
+  const localRecordCount = await targetDb.attendance_records
+    .where("student_id")
+    .equals(existing.id)
+    .count();
+  if (localRecordCount > 0) {
+    throw new Error(
+      `Cannot permanently delete: student has ${localRecordCount} attendance record(s). Keep them archived to preserve history.`
+    );
+  }
+
+  const client = options?.clientOverride ?? getSupabaseClient();
+  if (!client) {
+    return permanentlyDeleteArchivedStudentLocal(
+      {
+        studentId: params.studentId,
+        confirmName: params.confirmName,
+        deletedBy: params.deletedBy,
+        enqueueForSync: true,
+      },
+      targetDb
+    );
+  }
+
+  const isOnline =
+    typeof navigator === "undefined" || navigator.onLine !== false;
+  if (!isOnline) {
+    throw new Error(
+      "Connect to the internet to verify zero cloud attendance records before permanently deleting this student."
+    );
+  }
+
+  const { data, error } = await client.rpc(
+    "delete_archived_student_permanently",
+    {
+      p_student_id: params.studentId,
+      p_confirm_name: params.confirmName.trim(),
+    }
+  );
+  if (error) {
+    throw new Error(error.message);
+  }
+
+  const tombstone = parseReturnedTombstone(
+    data,
+    params.studentId,
+    params.deletedBy
+  );
+  return permanentlyDeleteArchivedStudentLocal(
+    {
+      studentId: params.studentId,
+      confirmName: params.confirmName,
+      deletedBy: params.deletedBy,
+      enqueueForSync: false,
+      serverTombstone: tombstone,
+    },
+    targetDb
+  );
+}
+
 export async function pushPendingQueue(
   client: SupabaseClient,
   database: CollegeAttendanceDB = db
@@ -645,11 +779,26 @@ export async function pushPendingQueue(
   const pushSingleItem = async (item: SyncQueueItem) => {
     try {
       if (item.operation === "delete") {
-        const { error } = await client
-          .from(item.table_name)
-          .delete()
-          .eq("id", item.record_id);
-        if (error) throw error;
+        if (item.table_name === "students") {
+          const confirmName =
+            typeof item.payload?.confirm_name === "string"
+              ? item.payload.confirm_name
+              : "";
+          const { error } = await client.rpc(
+            "delete_archived_student_permanently",
+            {
+              p_student_id: item.record_id,
+              p_confirm_name: confirmName,
+            }
+          );
+          if (error) throw error;
+        } else {
+          const { error } = await client
+            .from(item.table_name)
+            .delete()
+            .eq("id", item.record_id);
+          if (error) throw error;
+        }
       } else {
         const { error } = await client
           .from(item.table_name)
@@ -702,6 +851,12 @@ export async function pushPendingQueue(
 
     for (let i = 0; i < deletes.length; i += PUSH_BATCH_SIZE) {
       const chunk = deletes.slice(i, i + PUSH_BATCH_SIZE);
+      if (tableName === "students") {
+        for (const item of chunk) {
+          await pushSingleItem(item);
+        }
+        continue;
+      }
       const { error } = await client
         .from(tableName)
         .delete()
@@ -761,16 +916,59 @@ export async function pullFromSupabase(
       ? new Date(Math.max(0, sinceMs - 10_000)).toISOString()
       : sinceIso;
 
-  const tableResults = await Promise.all(
-    SYNC_TABLES.map(async (tableName) => {
-      const allRows: Record<string, unknown>[] = [];
-      let tableMaxTs: string | null = null;
+  const [tableResults, tombstoneResult] = await Promise.all([
+    Promise.all(
+      SYNC_TABLES.map(async (tableName) => {
+        const allRows: Record<string, unknown>[] = [];
+        let tableMaxTs: string | null = null;
+        let from = 0;
+
+        while (true) {
+          let query = client
+            .from(tableName)
+            .select("*")
+            .order("server_updated_at", { ascending: true })
+            .order("id", { ascending: true })
+            .range(from, from + PULL_PAGE_SIZE - 1);
+
+          if (overlapIso) {
+            query = query.gte("server_updated_at", overlapIso);
+          }
+
+          const { data, error } = await query;
+          if (error) {
+            throw new Error(`Failed pulling ${tableName}: ${error.message}`);
+          }
+          if (!data || data.length === 0) break;
+
+          for (const row of data) {
+            const srvTs = (row as { server_updated_at?: unknown }).server_updated_at;
+            if (
+              typeof srvTs === "string" &&
+              srvTs.length > 0 &&
+              isNewerIsoTimestamp(srvTs, tableMaxTs)
+            ) {
+              tableMaxTs = srvTs;
+            }
+            allRows.push(row as Record<string, unknown>);
+          }
+
+          if (data.length < PULL_PAGE_SIZE) break;
+          from += PULL_PAGE_SIZE;
+        }
+
+        return { tableName, rows: allRows, maxTs: tableMaxTs };
+      })
+    ),
+    (async () => {
+      const allTombstones: DeletionTombstoneRecord[] = [];
+      let tombstoneMaxTs: string | null = null;
       let from = 0;
 
       while (true) {
         let query = client
-          .from(tableName)
-          .select("*")
+          .from("deletion_tombstones")
+          .select("id, table_name, record_id, deleted_by, deleted_at, server_updated_at")
           .order("server_updated_at", { ascending: true })
           .order("id", { ascending: true })
           .range(from, from + PULL_PAGE_SIZE - 1);
@@ -781,7 +979,10 @@ export async function pullFromSupabase(
 
         const { data, error } = await query;
         if (error) {
-          throw new Error(`Failed pulling ${tableName}: ${error.message}`);
+          if (isMissingTombstoneTableError(error)) {
+            return { rows: [] as DeletionTombstoneRecord[], maxTs: null };
+          }
+          throw new Error(`Failed pulling deletion_tombstones: ${error.message}`);
         }
         if (!data || data.length === 0) break;
 
@@ -790,23 +991,30 @@ export async function pullFromSupabase(
           if (
             typeof srvTs === "string" &&
             srvTs.length > 0 &&
-            isNewerIsoTimestamp(srvTs, tableMaxTs)
+            isNewerIsoTimestamp(srvTs, tombstoneMaxTs)
           ) {
-            tableMaxTs = srvTs;
+            tombstoneMaxTs = srvTs;
           }
-          allRows.push(row as Record<string, unknown>);
+          allTombstones.push(row as DeletionTombstoneRecord);
         }
 
         if (data.length < PULL_PAGE_SIZE) break;
         from += PULL_PAGE_SIZE;
       }
 
-      return { tableName, rows: allRows, maxTs: tableMaxTs };
-    })
-  );
+      return { rows: allTombstones, maxTs: tombstoneMaxTs };
+    })(),
+  ]);
 
   const snapshot: RemoteSyncSnapshot = {};
   let maxServerUpdatedAt: string | null = null;
+
+  if (tombstoneResult.maxTs && isNewerIsoTimestamp(tombstoneResult.maxTs, maxServerUpdatedAt)) {
+    maxServerUpdatedAt = tombstoneResult.maxTs;
+  }
+  if (tombstoneResult.rows.length > 0) {
+    snapshot.deletion_tombstones = tombstoneResult.rows;
+  }
 
   for (const { tableName, rows, maxTs } of tableResults) {
     if (maxTs && isNewerIsoTimestamp(maxTs, maxServerUpdatedAt)) {

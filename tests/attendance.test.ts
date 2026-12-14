@@ -26,6 +26,7 @@ import {
   exportFullBackupJson,
   importFullBackupJson,
   makeDeterministicSessionId,
+  permanentlyDeleteArchivedStudentLocal,
   saveAttendanceRegister,
   seedDatabaseWithSample,
   setStudentArchived,
@@ -57,6 +58,7 @@ import {
   normalizePhoneNumber,
 } from "@/lib/departments";
 import {
+  deleteArchivedStudentWithSync,
   pullFromSupabase,
   pushPendingQueue,
   sortAndDedupeSyncQueue,
@@ -2276,5 +2278,294 @@ describe("Built-in Admin Portal Helpers, Auth Wall & Access Control", () => {
       col: "id",
       val: createdDept.id,
     });
+  });
+});
+
+describe("Archived Student Permanent Deletion & Offline Tombstones", () => {
+  it("guards local permanent deletion and records a tombstone while cleaning references", async () => {
+    const testDb = new CollegeAttendanceDB(`tombstone-local-${Date.now()}`);
+    try {
+      await seedDatabaseWithSample(testDb, "2026-12-10");
+      const activeStudent = await addStudent(
+        {
+          class_id: "cls-bsc-cs-2",
+          roll_no: "999ERR1",
+          name: "Mistake Entry",
+          faculty_name: "Vice Principal",
+        },
+        testDb
+      );
+
+      // Attach mistaken student to an elective subject roster
+      const allSubjs = await testDb.subjects.toArray();
+      const elective = allSubjs.find((s) => s.is_elective)!;
+      await testDb.subjects.put({
+        ...elective,
+        elective_student_ids: [...elective.elective_student_ids, activeStudent.id],
+      });
+
+      // Cannot delete while still active
+      await expect(
+        permanentlyDeleteArchivedStudentLocal(
+          {
+            studentId: activeStudent.id,
+            confirmName: "Mistake Entry",
+            deletedBy: "Vice Principal",
+          },
+          testDb
+        )
+      ).rejects.toThrow("Archive the student");
+
+      await setStudentArchived(activeStudent.id, true, "Vice Principal", testDb);
+
+      // Cannot delete with mismatched confirmation name
+      await expect(
+        permanentlyDeleteArchivedStudentLocal(
+          {
+            studentId: activeStudent.id,
+            confirmName: "Wrong Name",
+            deletedBy: "Vice Principal",
+          },
+          testDb
+        )
+      ).rejects.toThrow('Type "Mistake Entry"');
+
+      // Cannot delete an archived student who already has attendance records
+      const studentWithHistory = (await testDb.students.toArray()).find(
+        (s) => s.id !== activeStudent.id
+      )!;
+      await setStudentArchived(studentWithHistory.id, true, "Vice Principal", testDb);
+      await expect(
+        permanentlyDeleteArchivedStudentLocal(
+          {
+            studentId: studentWithHistory.id,
+            confirmName: studentWithHistory.name,
+            deletedBy: "Vice Principal",
+          },
+          testDb
+        )
+      ).rejects.toThrow("attendance record(s)");
+
+      // Succeeds for archived student with 0 records (case-insensitive trimmed name)
+      const tombstone = await permanentlyDeleteArchivedStudentLocal(
+        {
+          studentId: activeStudent.id,
+          confirmName: "  mistake entry ",
+          deletedBy: "Vice Principal",
+        },
+        testDb
+      );
+
+      expect(tombstone.id).toBe(`students__${activeStudent.id}`);
+      expect(await testDb.students.get(activeStudent.id)).toBeUndefined();
+      expect(await testDb.deletion_tombstones.get(tombstone.id)).toBeTruthy();
+
+      const updatedElective = await testDb.subjects.get(elective.id);
+      expect(updatedElective?.elective_student_ids).not.toContain(activeStudent.id);
+
+      const queueForStudent = (await testDb.sync_queue.toArray()).filter(
+        (q) => q.table_name === "students" && q.record_id === activeStudent.id
+      );
+      expect(queueForStudent).toHaveLength(1);
+      expect(queueForStudent[0]?.operation).toBe("delete");
+      expect(queueForStudent[0]?.payload).toMatchObject({
+        confirm_name: "mistake entry",
+      });
+
+      // Backup preserves deletion_tombstones and drops tombstoned students on restore
+      const backup = await exportFullBackupJson(testDb);
+      expect(backup.data.deletion_tombstones).toHaveLength(1);
+    } finally {
+      await testDb.delete();
+    }
+  });
+
+  it("prevents zombie resurrection when remote snapshots include tombstoned students", async () => {
+    const testDb = new CollegeAttendanceDB(`tombstone-sync-${Date.now()}`);
+    try {
+      await seedDatabaseWithSample(testDb, "2026-12-10");
+      const victim = await addStudent(
+        {
+          class_id: "cls-bsc-cs-2",
+          roll_no: "999DEL1",
+          name: "Duplicate Student",
+          faculty_name: "Teacher",
+        },
+        testDb
+      );
+
+      const deletedAt = "2026-12-14T12:00:00.000Z";
+      await applyRemoteSyncSnapshot(
+        {
+          deletion_tombstones: [
+            {
+              id: `students__${victim.id}`,
+              table_name: "students",
+              record_id: victim.id,
+              deleted_by: "Vice Principal",
+              deleted_at: deletedAt,
+              server_updated_at: deletedAt,
+            },
+          ],
+          students: [
+            {
+              ...victim,
+              updated_at: "2026-12-14T12:05:00.000Z",
+            },
+          ],
+        },
+        testDb
+      );
+
+      expect(await testDb.students.get(victim.id)).toBeUndefined();
+      const staleUpserts = (await testDb.sync_queue.toArray()).filter(
+        (q) =>
+          q.table_name === "students" &&
+          q.record_id === victim.id &&
+          q.operation === "upsert"
+      );
+      expect(staleUpserts).toHaveLength(0);
+
+      // A later pull still cannot resurrect the tombstoned student
+      await applyRemoteSyncSnapshot(
+        {
+          students: [{ ...victim, updated_at: "2026-12-15T00:00:00.000Z" }],
+        },
+        testDb
+      );
+      expect(await testDb.students.get(victim.id)).toBeUndefined();
+    } finally {
+      await testDb.delete();
+    }
+  });
+
+  it("uses delete_archived_student_permanently RPC for online deletes, pushPendingQueue, and pulls tombstones", async () => {
+    const testDb = new CollegeAttendanceDB(`tombstone-rpc-${Date.now()}`);
+    try {
+      await seedDatabaseWithSample(testDb, "2026-12-10");
+      const stu = await addStudent(
+        {
+          class_id: "cls-bsc-cs-2",
+          roll_no: "999RPC1",
+          name: "Typo Name",
+          faculty_name: "Vice Principal",
+        },
+        testDb
+      );
+      await setStudentArchived(stu.id, true, "Vice Principal", testDb);
+
+      const rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
+      let rpcError: { message: string } | null = null;
+      const mockClient = {
+        rpc: async (fn: string, args: Record<string, unknown>) => {
+          rpcCalls.push({ fn, args });
+          if (rpcError) return { data: null, error: rpcError };
+          return {
+            data: {
+              ok: true,
+              tombstone: {
+                id: `students__${args.p_student_id}`,
+                table_name: "students",
+                record_id: args.p_student_id,
+                deleted_by: "Vice Principal",
+                deleted_at: "2026-12-14T12:10:00.000Z",
+              },
+            },
+            error: null,
+          };
+        },
+        from: (table: string) => ({
+          select: () => {
+            const chain = {
+              order: () => chain,
+              range: () => chain,
+              gte: () => chain,
+              then: (
+                resolve: (val: {
+                  data: unknown[];
+                  error: { code?: string; message: string } | null;
+                }) => void
+              ) => {
+                if (table === "deletion_tombstones") {
+                  resolve({
+                    data: [],
+                    error: { code: "PGRST205", message: "Could not find the table" },
+                  });
+                  return;
+                }
+                resolve({ data: [], error: null });
+              },
+            };
+            return chain;
+          },
+        }),
+      } as unknown as SupabaseClient;
+
+      // Server refusal aborts deletion locally
+      rpcError = {
+        message: "Cannot permanently delete: student has 2 attendance record(s).",
+      };
+      await expect(
+        deleteArchivedStudentWithSync(
+          {
+            studentId: stu.id,
+            confirmName: "Typo Name",
+            deletedBy: "Vice Principal",
+          },
+          { clientOverride: mockClient, database: testDb }
+        )
+      ).rejects.toThrow("2 attendance record(s)");
+      expect(await testDb.students.get(stu.id)).toBeTruthy();
+
+      // Server success deletes locally and records tombstone without queueing another delete
+      rpcError = null;
+      await deleteArchivedStudentWithSync(
+        {
+          studentId: stu.id,
+          confirmName: "Typo Name",
+          deletedBy: "Vice Principal",
+        },
+        { clientOverride: mockClient, database: testDb }
+      );
+      expect(rpcCalls.at(-1)).toEqual({
+        fn: "delete_archived_student_permanently",
+        args: { p_student_id: stu.id, p_confirm_name: "Typo Name" },
+      });
+      expect(await testDb.students.get(stu.id)).toBeUndefined();
+      expect(await testDb.deletion_tombstones.get(`students__${stu.id}`)).toBeTruthy();
+
+      // Queued local student delete routes through RPC in pushPendingQueue
+      const queuedStu = await addStudent(
+        {
+          class_id: "cls-bsc-cs-2",
+          roll_no: "999QUE1",
+          name: "Queued Typo",
+          faculty_name: "Vice Principal",
+        },
+        testDb
+      );
+      await setStudentArchived(queuedStu.id, true, "Vice Principal", testDb);
+      await permanentlyDeleteArchivedStudentLocal(
+        {
+          studentId: queuedStu.id,
+          confirmName: "Queued Typo",
+          deletedBy: "Vice Principal",
+          enqueueForSync: true,
+        },
+        testDb
+      );
+      const pushRes = await pushPendingQueue(mockClient, testDb);
+      expect(pushRes.failedCount).toBe(0);
+      expect(rpcCalls.at(-1)).toEqual({
+        fn: "delete_archived_student_permanently",
+        args: { p_student_id: queuedStu.id, p_confirm_name: "Queued Typo" },
+      });
+
+      // pullFromSupabase skips missing deletion_tombstones table gracefully
+      const pullRes = await pullFromSupabase(mockClient, { database: testDb });
+      expect(pullRes.appliedCount).toBe(0);
+    } finally {
+      await testDb.delete();
+    }
   });
 });
