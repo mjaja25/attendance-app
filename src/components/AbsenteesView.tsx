@@ -2,11 +2,10 @@
 
 import { useMemo, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
-import { AlertTriangle, Check, ChevronDown, X } from "lucide-react";
+import { AlertTriangle, ChevronDown, X } from "lucide-react";
 import {
   buildDailyAbsenteesReport,
   detectDayScheduleConflicts,
-  formatWhatsAppAbsenteesText,
   getMonogramInitial,
 } from "@/lib/attendance-math";
 import { formatLongDate, formatShortDate } from "@/lib/date-utils";
@@ -26,7 +25,7 @@ import type {
 } from "@/lib/types";
 import { AppShell } from "./AppShell";
 import { useInstitutionSettings } from "./FacultyModal";
-import { CopyWhatsAppIcon, PdfExportIcon } from "./Icons";
+import { PdfExportIcon } from "./Icons";
 import { InlineFilterStrip, InlineSelectSlot } from "./InlineFilterStrip";
 import { useAppBootstrap } from "./useAppBootstrap";
 
@@ -74,7 +73,6 @@ export function AbsenteesView() {
   const [selectedSemId, setSelectedSemId] = useState<string>("ALL");
   const [selectedClassId, setSelectedClassId] = useState<string>("ALL");
   const [selectedPeriodId, setSelectedPeriodId] = useState<string>("ALL");
-  const [copied, setCopied] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
 
@@ -301,33 +299,6 @@ export function AbsenteesView() {
     groupMode,
   ]);
 
-  const handleCopyWhatsApp = async () => {
-    const text = formatWhatsAppAbsenteesText({
-      date: formatLongDate(selectedDate),
-      collegeName: settings.college_name,
-      departmentName: settings.department_name,
-      scopeLabel,
-      absentList: report.absentItems,
-      leaveList: report.leaveItems,
-    });
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2400);
-    } catch {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2400);
-    }
-  };
-
   const handleExportPdf = async () => {
     setExportError(null);
     setExporting(true);
@@ -447,25 +418,6 @@ export function AbsenteesView() {
       swUpdateReady={swUpdateReady}
       onApplySwUpdate={applySwUpdate}
       onAuthChanged={() => void refreshAuthState()}
-      rightUtilityChip={
-        <button
-          type="button"
-          onClick={handleCopyWhatsApp}
-          className="utility-chip"
-        >
-          {copied ? (
-            <>
-              <Check className="w-3.5 h-3.5 text-[#1E7E57]" />
-              <span className="text-[#1E7E57]">Copied!</span>
-            </>
-          ) : (
-            <>
-              <CopyWhatsAppIcon duotone className="w-[15px] h-[15px] text-[#1E7E57]" />
-              <span>Copy WhatsApp</span>
-            </>
-          )}
-        </button>
-      }
     >
       {/* Borderless Combined Inline Filter Strip: Date | Sem | Class | Period */}
       <InlineFilterStrip className="monthly-filter-strip">

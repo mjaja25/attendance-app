@@ -1,52 +1,68 @@
-You are building a production-grade, offline-first College Attendance Management System PWA (installable on Android & iOS) for college faculty.
+# AGENTS.md — Living Repository Contract
 
-Before writing any code, read both `AGENTS.md` and `DESIGN-SPECS.md` in the project root completely. Treat `AGENTS.md` as the hard engineering/domain contract and `DESIGN-SPECS.md` as the hard visual contract. Strictly adhere to the polished legacy institutional ERP aesthetic (deep navy `#1B3B6F` header, cool steel-grey `#EDF1F5` backdrop, crisp `1px` bordered white panels, tight `2px–4px` corners, full-gridline zebra tables, `IBM Plex Sans` + `IBM Plex Mono`, zero gradients or puffy SaaS cards) and the `Leave = Present` calculation rules.
+This file is a **tiered living document**, not a frozen build prompt. Follow existing foundations, keep factual sections aligned with the code, and change core invariants only with explicit user approval.
 
-Execute the build in 5 sequential phases, verifying each phase before moving on:
+---
 
-### Phase 1 — Scaffold, Institutional Design System & Offline Database
-1. Initialize Next.js (App Router, TypeScript strict, Tailwind CSS) loading `IBM Plex Sans` and `IBM Plex Mono` via `next/font/google`.
-2. Add all CSS custom properties and table/button utility styles from `DESIGN-SPECS.md` in `globals.css`.
-3. Configure PWA support (`manifest.webmanifest`, offline app-shell service worker, iOS Home Screen meta tags with `#1B3B6F` theme color).
-4. Implement the Dexie.js IndexedDB layer (`src/lib/db.ts`) for all 9 tables in `AGENTS.md`:
-   - Natural roll-number sorting (`compareRollNumbers`).
-   - Realistic pre-seeded college demo dataset (2 Semesters, 2 Classes, 4 Subjects including 1 Elective, 5 Periods, 15 Students, and 5 days of P/A/L sessions) auto-seeded on first launch with a 1-click "Reset / Clear Sample Data" control in Manage.
-   - `sync_queue` + optional Supabase sync adapter (`src/lib/sync.ts`) + `supabase/schema.sql`.
-5. Build pure math helpers (`src/lib/attendance-math.ts`) enforcing `Leave = Present` (`((P + L) / (P + A + L)) * 100`) and write Vitest unit tests covering all edge cases.
+## Tier 1 — Core Invariants *(change only with explicit user approval)*
 
-### Phase 2 — Screen 1: Daily Roll Call (`Take Attendance`)
-1. Build the solid navy `#1B3B6F` Institutional Header (`COLLEGE ATTENDANCE SYSTEM`, college/department subtitle, online/offline sync badge, and quick faculty profile switcher for audit stamps) + responsive navigation (horizontal tab bar on desktop, fixed 4-tab bar on mobile).
-2. Build the bordered `SESSION SELECTION` panel with explicit labels above crisp dropdowns for **Semester -> Class -> Subject -> Period** plus **Date**, with a quick `+ Edit Lists` link.
-3. Build the segmented 5-metric summary bar (`Total | Present | Absent | Leave | Attendance %`).
-4. Build the full-gridline zebra-striped student register table:
-   - Auto-loads active students for the selected Class (respecting Elective custom student subset if enabled), sorted naturally by Roll No.
-   - Loads saved statuses when `(date, class_id, subject_id, period_id)` already exists (showing an inline `"Editing Saved Register"` notice); defaults new sessions to `P`.
-   - Crisp `3px`-radius boxed `P` (`#1E7E4D`), `A` (`#C62828`), and `L` (`#1D6FA5`) toggles with subtle `#FDECEC` tint on absent rows.
-   - Inline toolbar for Roll/Name search, `Mark All Present`, and `+ Add Student` modal.
-5. Sticky bottom action bar: solid navy `Save Register` + bordered `Export A4 PDF` (supporting class-wise, period-wise, and date-wise daily exports). Respect locked months cleanly.
+1. **Offline-First & Static Export:** Next.js App Router is configured with `output: "export"` (`images.unoptimized: true`). All domain data lives locally in IndexedDB via Dexie. Optional Supabase sync must remain additive and must never break offline workflows.
+2. **Attendance Math (`Leave = Present`):**
+   - `held = P + A + L`, `attended = P + L`
+   - `percentage = held === 0 ? 0 : Math.round((attended / held) * 1000) / 10` (UI may display `—` when `held === 0`)
+   - Shortage threshold: `percentage < 75` (`src/lib/attendance-math.ts`)
+3. **Roll Numbers & Roster Ordering:** Natural numeric sorting (`compareRollNumbers`). Active roll numbers must be unique per class (case-insensitive, trimmed). Archived students do not block roll-number reuse.
+4. **History Preservation & Safe Deletion:** Default to soft-archive (`is_archived`) with restore. Permanent deletion is allowed **only** for already-archived students or subjects with zero linked attendance records/sessions, exact name confirmation, a `deletion_tombstones` record, and required role/ownership checks.
+5. **Month Locks & Audit Stamps:** Locked months must guard attendance edits/saves and record audit metadata (`updated_by`, lock actor/timestamps).
+6. **Client-Side Offline A4 PDFs:** Daily Register, Daily Absentees, and Monthly Consolidated PDFs are generated client-side with `pdfmake` and must work offline.
+7. **Explicit Exclusions:**
+   - **No plain-text WhatsApp copy feature** on Absentees — the A4 PDF export is used for sharing in groups. Do not re-add it unless explicitly requested.
 
-### Phase 3 — Screen 2: Daily Absentees & Screen 3: Monthly Consolidation
-1. **Daily Absentees Screen:**
-   - Filter by Date + mode switch between **Class-wise** (all periods of a class on that date, grouped by period) and **Period-wise** (all classes for a chosen period/date).
-   - Render **`Absent (A)`** students in the primary gridded table, followed by a clearly separated **`On Leave (L) — Counted as Present`** table beneath it.
-   - 1-tap **"Copy for WhatsApp"** plain-text formatter and 1-tap **"Export Absentees PDF"**.
-2. **Monthly Consolidation Screen:**
-   - Filter by Month (`YYYY-MM`), Semester, Class, and report type: **Class-wise (All Subjects Combined)** vs. **Subject-wise (Date/Session Matrix + Summary)**.
-   - Full-gridline tabular table showing `Roll | Student Name | Held | P | L | A | %` with `<75%` rows softly highlighted in `#FDECEC`.
-   - Include **"Lock / Unlock Month"** toggle with audit stamp and 1-tap **"Export Monthly A4 PDF"** (Landscape).
+---
 
-### Phase 4 — Screen 4: Master Data Manager (`Manage`)
-1. Clean classic sub-tabs: **Students**, **Dropdown Lists (Semesters / Classes / Subjects / Periods)**, **Recently Archived**, and **Institution & Backup**.
-2. **Students Tab:** Filter by Semester/Class, inline edit Name & Roll No, enforce unique active roll numbers per class, soft-archive action (never hard delete), display `Last edited by ...` audit stamp, and **Bulk Paste / CSV Import** modal (`Roll, Name` lines with live preview & duplicate check).
-3. **Dropdown Lists Tab:** Add, rename, reorder, and soft-archive Semesters, Classes, Subjects (with **Elective / Custom Student Subset** checkbox selector), and Periods.
-4. **Recently Archived Tab:** List all soft-deleted items grouped by type with 1-tap **Restore**.
-5. **Institution & Backup Tab:** Configure College Name, Department, Faculty Name (for audit stamps & PDF signatures), view Supabase sync status, and Export/Import full JSON backup locally.
+## Tier 2 — Current Architecture & Commands *(keep synced as code evolves)*
 
-### Phase 5 — Client-Side Offline A4 PDF Engine (`pdfmake`) & Final Verification
-1. Implement `src/lib/pdf-generator.ts` using `pdfmake` generating 3 official, toner-friendly A4 templates matching Section 6 of `DESIGN-SPECS.md`:
-   - **Daily Attendance Register (A4 Portrait)** — class-wise, period-wise, or date-wise.
-   - **Daily Absentees Statement (A4 Portrait)** — primary `Absent (A)` table + separate `On Leave (L)` table.
-   - **Monthly Consolidated Statement (A4 Landscape)** — class-wise summary or subject-wise date grid with `Held | P | L | A | %`, `<75%` shortage summary, and Faculty/HOD signature lines.
-2. Verify 100% offline PDF download/print compatibility on mobile Chrome and Safari.
-3. Run `npm run typecheck`, `npm run lint`, and all unit tests; resolve every error or warning.
-4. Audit the finished build against every item in `AGENTS.md` and `DESIGN-SPECS.md` (zero horizontal overflow at `375px`, crisp `1px` table gridlines, tight `2px–4px` corners, zero gradients/bloat) and summarize how to run and deploy.
+- **Stack:** Next.js 15 (App Router), React 19, TypeScript (strict), Tailwind CSS v4, Dexie 4 (`dexie-react-hooks`), `pdfmake`, `xlsx` (SheetJS), `@supabase/supabase-js`, `lucide-react`, Vitest (`fake-indexeddb`). Node `>=22`.
+- **Routes (`src/app/`):**
+  - `/` — `RollCallView` (daily P/A/L marking, elective subsets, inline filters, tally, daily PDF exports)
+  - `/absentees` — `AbsenteesView` (separated `Absent (A)` and `On Leave (L) — Counted as Present`, class-wise/period-wise grouping, A4 PDF export)
+  - `/monthly` — `MonthlyView` (class-wise & subject-wise consolidation, month lock toggle, A4 landscape PDF export)
+  - `/manage` — `ManageView` (sub-tabs: `Students`, `Lists`, `Archived`, `College`; Excel/CSV import via `ImportExcelModal`)
+  - `/admin` — `AdminPortalView` (sub-tabs: `requests`, `faculty`, `deactivated`, `departments`)
+- **IndexedDB (`src/lib/db.ts`, DB `college_attendance_register_v1`, schema v3, 12 tables):**
+  - `semesters`, `classes`, `subjects`, `subject_enrollments`, `periods`, `timetable_slots`, `students`, `attendance_sessions`, `attendance_records`, `locked_months`, `sync_queue`, `deletion_tombstones`
+  - First-launch `ensureSeeded()` initializes starter master data only (semesters, classes, periods — no demo students) and respects the cleared seed preference.
+- **Key Modules (`src/lib/`):** `academic.ts`, `admin.ts`, `attendance-math.ts`, `college-logo.ts`, `date-utils.ts`, `db.ts`, `departments.ts`, `excel-import.ts`, `haptics.ts`, `pdf-generator.ts`, `settings.ts`, `sync.ts`, `types.ts`, `view-cache.ts`.
+- **Backend & Scripts:**
+  - `supabase/schema.sql`, `supabase/migrations/`, `supabase/functions/admin-delete-faculty/`
+  - `scripts/generate-sw-precache.mjs` (runs after `next build`), `scripts/serve-out.mjs`, `scripts/apply-supabase-migrations.mjs`
+- **Commands:**
+  - `npm run dev` — local dev server (`next dev --turbopack`)
+  - `npm run test` — Vitest unit/integration suite
+  - `npm run typecheck` — `tsc --noEmit`
+  - `npm run lint` — `eslint .`
+  - `npm run build` — static export to `out/` + SW precache generation (`npm run start` serves `out/`)
+
+---
+
+## Tier 3 — Design Baseline
+
+Read [DESIGN-SPECS.md](./DESIGN-SPECS.md) for the stable visual identity and UI guardrails. Treat `src/app/globals.css`, `src/app/layout.tsx`, and live components as the **source of truth** for exact hex values, spacing, breakpoints, and interactions.
+
+---
+
+## Adaptation & Change Protocol
+
+- **Adapt with intent, not on whims:** Do not silently alter Tier 1 invariants, remove existing capabilities, or re-add explicitly excluded features.
+- **Trust code on unrequested drift:** If you notice a mismatch between docs and code outside your current task scope, follow the current code/tests and flag the drift to the user instead of reverting working features to match stale prose.
+- **Sync docs in the same change:** When an approved task changes an invariant, route, DB table, exclusion, or baseline design trait, update the relevant section of `AGENTS.md` / `DESIGN-SPECS.md` and append a 1-line dated entry to the Decision Log below.
+- **Stay concise:** Keep these docs short and durable. Do not turn them back into step-by-step build prompts or exhaustive file listings.
+
+---
+
+## Decision Log
+
+| Date | Change | Reason |
+| --- | --- | --- |
+| 2026-12-15 | Removed Copy WhatsApp feature and recorded explicit exclusion | Redundant; A4 PDF export is already used for sharing in groups. |
+| 2026-12-15 | Replaced 5-phase build prompt with tiered living docs aligned to codebase (v3 DB, 12 tables, `/admin`, Excel import, `Plus Jakarta Sans`) | Previous specs contradicted each other and lagged behind the app. |

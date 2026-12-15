@@ -7,7 +7,6 @@ import {
   calculateAttendanceSummary,
   calculateSummaryFromStatuses,
   compareRollNumbers,
-  formatWhatsAppAbsenteesText,
   getEffectiveStudentsForSession,
   hasUnsavedRegisterChanges,
   isRollNumberUnique,
@@ -327,7 +326,7 @@ describe("Elective Subset & Archived Student Historical Retention", () => {
   });
 });
 
-describe("Bulk CSV Parser & WhatsApp Formatting", () => {
+describe("Bulk CSV Parser", () => {
   it("parses CSV/tab pasted students and flags duplicates & invalid rows", () => {
     const existing: StudentRecord[] = [
       {
@@ -353,64 +352,6 @@ describe("Bulk CSV Parser & WhatsApp Formatting", () => {
       "valid",
     ]);
     expect(parsed[4]?.name).toBe("Megha Sen");
-  });
-
-  it("formats WhatsApp notice separating Absent (A) and On Leave (L)", () => {
-    const s1: StudentRecord = {
-      id: "s1",
-      class_id: "c1",
-      roll_no: "112A004",
-      name: "Divya Nair",
-      is_archived: false,
-      created_at: "",
-      updated_at: "",
-      updated_by: "Prof",
-    };
-    const s2: StudentRecord = {
-      id: "s2",
-      class_id: "c1",
-      roll_no: "112A003",
-      name: "Chibenthung Lotha",
-      is_archived: false,
-      created_at: "",
-      updated_at: "",
-      updated_by: "Prof",
-    };
-    const msg = formatWhatsAppAbsenteesText({
-      date: "2026-12-12",
-      collegeName: "Mount Tiyi College",
-      departmentName: "",
-      scopeLabel: "B.A Sem III",
-      absentList: [
-        {
-          student: s1,
-          periodLabels: ["P1", "P2"],
-          subjectLabels: ["Microeconomics"],
-          classLabel: "B.A Sem III",
-          groupKey: "k1",
-          groupTitle: "B.A Sem III",
-        },
-      ],
-      leaveList: [
-        {
-          student: s2,
-          periodLabels: ["P1"],
-          subjectLabels: ["Microeconomics"],
-          classLabel: "B.A Sem III",
-          groupKey: "k2",
-          groupTitle: "B.A Sem III",
-        },
-      ],
-    });
-    expect(msg).not.toContain("Wokha, Nagaland");
-    expect(msg).not.toContain("\n\nABSENT");
-    expect(msg).toContain(
-      "*Mount Tiyi College*\n*Daily Attendance Notice — 2026-12-12*\nScope: B.A Sem III"
-    );
-    expect(msg).toContain("ABSENT (A) — 1 Student");
-    expect(msg).toContain("112A004 — Divya Nair [B.A Sem III | P1, P2]");
-    expect(msg).toContain("ON LEAVE (L) — Counted as Present (1)");
-    expect(msg).toContain("112A003 — Chibenthung Lotha");
   });
 });
 
@@ -1408,7 +1349,7 @@ describe("Hardening Verification Suite (Period Absentees, Paginated Sync, Quick 
     expect(JSON.stringify(allHealthyDoc)).toContain("All >= 75%");
   });
 
-  it("counts unique students in WhatsApp absentees text and renders grouped subheaders in Daily Absentees PDF", () => {
+  it("renders grouped subheaders in Daily Absentees PDF", () => {
     const sample = buildSampleDataset("2026-12-13");
     const firstClass = sample.classes[0]!;
     const firstStu = sample.students.find((s) => s.class_id === firstClass.id)!;
@@ -1457,18 +1398,6 @@ describe("Hardening Verification Suite (Period Absentees, Paginated Sync, Quick 
       subjects: sample.subjects,
       periods: sample.periods,
     });
-
-    // 1 unique absent student appearing across 2 periods -> 1 Student (2 Entries)
-    const waText = formatWhatsAppAbsenteesText({
-      date: "13 Dec 2026",
-      collegeName: DEFAULT_INSTITUTION_SETTINGS.college_name,
-      departmentName: DEFAULT_INSTITUTION_SETTINGS.department_name,
-      scopeLabel: "All Periods (Period-wise)",
-      absentList: multiPeriodReport.absentItems,
-      leaveList: multiPeriodReport.leaveItems,
-    });
-    expect(waText).toContain("ABSENT (A) — 1 Student (2 Entries)");
-    expect(waText).toContain("ON LEAVE (L) — Counted as Present (1 Student, 2 Entries)");
 
     // Daily Absentees PDF renders grouped section subheader rows when multiple periods are present
     const absPdfDoc = buildDailyAbsenteesDocDef({

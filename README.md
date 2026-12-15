@@ -7,7 +7,7 @@ Offline-first College Attendance Management Register built with Next.js App Rout
 - **Leave = Present Calculation:** Enforces `Attendance % = ((P + L) / (P + A + L)) * 100` with `< 75%` shortage tracking and historical archived-student retention.
 - **4 Minimalist Register Screens:**
   - **Roll Call (`/`):** Fast P/A/L marking, live tally, elective filtering, quick student add, and Class-wise / Date-wise / Period-wise A4 PDFs.
-  - **Absentees (`/absentees`):** Separated `Absent (A)` and `On Leave (L) — Counted as Present` lists, 1-tap WhatsApp copy, and A4 PDF export.
+  - **Absentees (`/absentees`):** Separated `Absent (A)` and `On Leave (L) — Counted as Present` lists and A4 PDF export.
   - **Monthly (`/monthly`):** Class-wise and Subject-wise (Summary & Date Grid) statements, Month Lock with audit stamps, and A4 Landscape PDF export.
   - **Manage (`/manage`):** Student CRUD with unique active roll guard, Bulk CSV paste/import, Lists manager, Soft-Archive & Restore, JSON backup/restore, and optional Demo Data loader.
 

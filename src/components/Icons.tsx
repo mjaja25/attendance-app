@@ -238,21 +238,7 @@ export function ArchiveIcon({ duotone = false, className, ...props }: AcademicIc
   );
 }
 
-/** 11. Copy for WhatsApp */
-export function CopyWhatsAppIcon({ duotone = false, className, ...props }: AcademicIconProps) {
-  return (
-    <svg {...BASE_PROPS} stroke="currentColor" className={className} {...props}>
-      <path
-        d="M5 19.25 6.2 15.8A7.5 7.5 0 1 1 8.9 18.2L5 19.25Z"
-        fill={duotone ? "#ECF8F2" : "none"}
-      />
-      <path d="M9.5 11.5h5" />
-      <path d="M9.5 14h3" />
-    </svg>
-  );
-}
-
-/** 12. Institution / Faculty Settings */
+/** 11. Institution / Faculty Settings */
 export function SettingsIcon({ duotone = false, className, ...props }: AcademicIconProps) {
   return (
     <svg {...BASE_PROPS} stroke="currentColor" className={className} {...props}>

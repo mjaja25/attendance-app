@@ -17,7 +17,6 @@ import {
   detectDayScheduleConflicts,
   detectPeriodSessionConflicts,
   formatPercentageOrDash,
-  formatWhatsAppAbsenteesText,
   getEffectiveStudentsForSession,
   rankCopyPreviousPeriodCandidate,
 } from "../src/lib/attendance-math";
@@ -873,7 +872,7 @@ describe("Copy Previous Period Ranking, Monthly Scoping, and Leave Notes", () =>
     expect(formatPercentageOrDash({ held: 4, percentage: 75 })).toBe("75.0%");
   });
 
-  it("preserves Leave notes and semester disambiguation across Absentees Report, WhatsApp, and PDF", () => {
+  it("preserves Leave notes and semester disambiguation across Absentees Report and PDF", () => {
     const sample = buildSampleDataset("2026-12-14");
     const targetSession = sample.attendance_sessions.find(
       (s) => s.class_id === "cls-sem-3-ba-general"
@@ -914,17 +913,6 @@ describe("Copy Previous Period Ranking, Monthly Scoping, and Leave Notes", () =>
 
     expect(report.absentItems[0]?.classLabel).toBe("Sem III • B.A General");
     expect(report.leaveItems[0]?.leaveNotes).toEqual(["NSS/NCC Camp"]);
-
-    const wa = formatWhatsAppAbsenteesText({
-      date: targetSession.date,
-      collegeName: DEFAULT_INSTITUTION_SETTINGS.college_name,
-      departmentName: "Arts",
-      scopeLabel: "All Classes",
-      absentList: report.absentItems,
-      leaveList: report.leaveItems,
-    });
-    expect(wa).toContain("Sem III • B.A General");
-    expect(wa).toContain("NSS/NCC Camp");
 
     const pdfDef = buildDailyAbsenteesDocDef({
       date: targetSession.date,
