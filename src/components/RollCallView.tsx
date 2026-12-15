@@ -45,7 +45,6 @@ import {
   db,
   getTodayLocalDate,
   saveAttendanceRegister,
-  seedDatabaseWithSample,
   seedStarterMasterData,
   setAttendanceSessionArchived,
   upsertSubject,
@@ -1090,6 +1089,7 @@ export function RollCallView() {
         department_name: newSubjDept,
         assigned_faculty_name: actorName,
         assigned_faculty_user_id: authState.user?.id,
+        created_by_user_id: authState.user?.id,
         is_elective: newSubjMode === "custom",
         elective_student_ids: [],
         faculty_name: actorName,
@@ -1999,11 +1999,11 @@ export function RollCallView() {
             </p>
             <p className="text-[12.5px] text-[#64748B] mt-1.5 leading-[1.5]">
               {semesters.length === 0
-                ? "Restore Mount Tiyi College starter lists (Sem I–VIII, 7 classes per semester, P1–P5), add items manually, or load sample demo data."
+                ? "Restore Mount Tiyi College starter lists (Sem I–VIII, 7 classes per semester, P1–P5) or add items manually."
                 : effectiveStudents.length === 0
                   ? getSubjectEnrollmentMode(activeSubject) === "custom"
                     ? "Assign enrolled students (even across classes in this semester) in Manage → Lists → Subjects."
-                    : "Add students or paste a Bulk CSV list in Manage."
+                    : "Add students or use Import Excel in Manage."
                   : statusFilter !== "ALL" && !searchQuery.trim()
                     ? "Switch back to show the full class roster."
                     : "Try clearing the roll number or name filter."}
@@ -2038,19 +2038,6 @@ export function RollCallView() {
                     Sign In to Cloud
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await seedDatabaseWithSample(db);
-                    showToast(
-                      "success",
-                      "Sample demo data loaded (2 Semesters, 2 Classes, 15 Students, 5 Days)."
-                    );
-                  }}
-                  className="utility-chip h-9 px-3"
-                >
-                  Load Demo Data
-                </button>
               </div>
             ) : effectiveStudents.length === 0 ? (
               <div className="mt-4 flex flex-wrap items-center justify-center gap-2">

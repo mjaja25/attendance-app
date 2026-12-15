@@ -483,6 +483,7 @@ export function ManageListsTab({
           enrollment_mode: itemEnrollmentMode,
           assigned_faculty_name: trimmedOwner,
           assigned_faculty_user_id: nextOwnerUserId,
+          created_by_user_id: editingId ? undefined : currentUserId,
           is_elective: itemEnrollmentMode === "custom",
           elective_student_ids:
             itemEnrollmentMode === "custom" ? electiveStudentIds : [],

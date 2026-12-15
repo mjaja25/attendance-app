@@ -51,6 +51,7 @@ export interface SubjectRecord {
   enrollment_mode?: EnrollmentMode;
   assigned_faculty_name?: string;
   assigned_faculty_user_id?: string;
+  created_by_user_id?: string;
   is_elective: boolean;
   elective_student_ids: string[];
   sort_order: number;
@@ -188,7 +189,7 @@ export interface InstitutionSettings {
 
 export interface DeletionTombstoneRecord {
   id: string; // deterministic: `${table_name}__${record_id}`
-  table_name: "students";
+  table_name: "students" | "subjects";
   record_id: string;
   deleted_by: string;
   deleted_at: string;

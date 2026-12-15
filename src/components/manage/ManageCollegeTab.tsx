@@ -18,7 +18,6 @@ import {
   exportFullBackupJson,
   getTodayLocalDate,
   importFullBackupJson,
-  seedDatabaseWithSample,
   seedStarterMasterData,
 } from "@/lib/db";
 import { fetchSharedDepartments, type SharedDepartment } from "@/lib/admin";
@@ -183,15 +182,10 @@ export function ManageCollegeTab({
     );
   };
 
-  const handleResetSample = async () => {
-    await seedDatabaseWithSample(db);
-    onFeedback("Sample dataset restored (2 Semesters, 2 Classes, 15 Students, 5 Days).");
-  };
-
   const handleClearAll = async () => {
     await clearAllDatabaseData(db);
     setConfirmClear(false);
-    onFeedback("All sample & attendance data cleared. Ready for fresh roster setup.");
+    onFeedback("All local data cleared. Ready for fresh roster setup.");
   };
 
   const cloudConfigured = isSupabaseConfigured();
@@ -495,13 +489,13 @@ export function ManageCollegeTab({
         </div>
       </div>
 
-      {/* Sample Dataset Controls */}
+      {/* Starter Lists & Reset */}
       <div className="p-4 space-y-2.5">
         <div className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#475569]">
-          Starter Lists, Demo Data & Reset
+          Starter Lists & Reset
         </div>
         <p className="text-[12.5px] text-[#64748B]">
-          Restore Mount Tiyi College starter lists (Sem I–VIII, 7 classes per semester, P1–P5), load sample student demo data (15 students, 5 days), or clear local tables.
+          Restore Mount Tiyi College starter lists (Sem I–VIII, 7 classes per semester, P1–P5) or clear all local tables on this device.
         </p>
         <div className="flex flex-wrap gap-2 pt-1">
           <button
@@ -511,15 +505,6 @@ export function ManageCollegeTab({
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Load Starter Lists</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleResetSample}
-            className="h-9 px-3 rounded-[4px] border border-[#CBD5E1] bg-[#F6F8FB] hover:bg-[#F8FAFC] text-[12.5px] font-semibold text-[#103778] inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>Load Demo Data</span>
           </button>
 
           {!confirmClear ? (

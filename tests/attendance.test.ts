@@ -21,14 +21,12 @@ import {
   STARTER_BASELINE_ISO,
   addStudent,
   applyRemoteSyncSnapshot,
-  buildSampleDataset,
   ensureSeeded,
   exportFullBackupJson,
   importFullBackupJson,
   makeDeterministicSessionId,
   permanentlyDeleteArchivedStudentLocal,
   saveAttendanceRegister,
-  seedDatabaseWithSample,
   setMasterItemArchived,
   setStudentArchived,
   shouldAcceptRemoteRecord,
@@ -67,6 +65,10 @@ import {
   pushPendingQueue,
   sortAndDedupeSyncQueue,
 } from "@/lib/sync";
+import {
+  buildSampleDataset,
+  seedDatabaseWithSample,
+} from "./fixtures/sample-data";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { ContentImage, DynamicBackground } from "pdfmake/interfaces";
 import {

@@ -197,8 +197,8 @@ export function UnlockMonthIcon({ duotone = false, className, ...props }: Academ
   );
 }
 
-/** 9. Bulk CSV Import */
-export function BulkCsvIcon({ duotone = false, className, ...props }: AcademicIconProps) {
+/** 9. Import Excel (.xlsx / .xls) */
+export function ImportExcelIcon({ duotone = false, className, ...props }: AcademicIconProps) {
   return (
     <svg {...BASE_PROPS} stroke="currentColor" className={className} {...props}>
       <rect

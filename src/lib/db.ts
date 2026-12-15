@@ -206,14 +206,6 @@ export function getCurrentYearMonth(): string {
   return getTodayLocalDate().slice(0, 7);
 }
 
-function formatDateFromParts(year: number, monthIndex0: number, day: number): string {
-  const dt = new Date(year, monthIndex0, day);
-  const y = dt.getFullYear();
-  const m = String(dt.getMonth() + 1).padStart(2, "0");
-  const d = String(dt.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
-}
-
 export function makeDeterministicSessionId(
   date: string,
   classId: string,
@@ -288,553 +280,6 @@ async function enqueueSync(
   await enqueueSyncBatch(database, [
     { tableName, recordId, operation, payload },
   ]);
-}
-
-/**
- * Generates a realistic 5-day Mount Tiyi College Arts/NEP demo dataset:
- * 2 Semesters, 2 Classes (canonical IDs), 4 Subjects (3 Core + 1 Elective with normalized enrollments),
- * 5 Periods, weekday Timetable slots, 15 Students, and 5 days of P/A/L sessions.
- */
-export function buildSampleDataset(referenceDateStr = getTodayLocalDate()): {
-  semesters: SemesterRecord[];
-  classes: ClassRecord[];
-  subjects: SubjectRecord[];
-  subject_enrollments: SubjectEnrollmentRecord[];
-  periods: PeriodRecord[];
-  timetable_slots: TimetableSlotRecord[];
-  students: StudentRecord[];
-  attendance_sessions: AttendanceSessionRecord[];
-  attendance_records: AttendanceRecord[];
-} {
-  const parts = referenceDateStr.split("-").map((n) => parseInt(n, 10));
-  const refYear = parts[0] || 2026;
-  const refMonth0 = (parts[1] || 12) - 1;
-  const refDay = parts[2] || 12;
-
-  // Keep all 5 seeded days in the active reference month so Monthly Consolidation is populated immediately
-  const sampleDays: string[] = [];
-  if (refDay >= 5) {
-    for (let offset = 4; offset >= 0; offset--) {
-      sampleDays.push(formatDateFromParts(refYear, refMonth0, refDay - offset));
-    }
-  } else {
-    for (let d = 1; d <= 5; d++) {
-      sampleDays.push(formatDateFromParts(refYear, refMonth0, d));
-    }
-  }
-
-  const nowIso = new Date().toISOString();
-  const seededBy = "Prof. R. Das";
-
-  const semesters: SemesterRecord[] = [
-    {
-      id: "sem-3",
-      name: "Sem III",
-      sort_order: 1,
-      is_archived: false,
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: seededBy,
-    },
-    {
-      id: "sem-5",
-      name: "Sem V",
-      sort_order: 2,
-      is_archived: false,
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: seededBy,
-    },
-  ];
-
-  const classes: ClassRecord[] = [
-    {
-      id: "cls-sem-3-ba-general",
-      semester_id: "sem-3",
-      name: "B.A General",
-      department_name: "",
-      stream: "general",
-      sort_order: 1,
-      is_archived: false,
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: seededBy,
-    },
-    {
-      id: "cls-sem-5-pol-sci-hons",
-      semester_id: "sem-5",
-      name: "Political Science (Hons)",
-      department_name: "Department of Political Science",
-      stream: "honours",
-      sort_order: 2,
-      is_archived: false,
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: seededBy,
-    },
-  ];
-
-  // 15 Students across 2 Classes (10 in Sem III B.A General, 5 in Sem V Political Science Hons)
-  const ba3Roster: Array<[string, string, string]> = [
-    ["stu-112A001", "112A001", "Aarav Sharma"],
-    ["stu-112A002", "112A002", "Ananya Verma"],
-    ["stu-112A003", "112A003", "Chibenthung Lotha"],
-    ["stu-112A004", "112A004", "Divya Nair"],
-    ["stu-112A005", "112A005", "Esha Kulkarni"],
-    ["stu-112A006", "112A006", "Farhan Siddiqui"],
-    ["stu-112A007", "112A007", "Kevilhouzo Angami"],
-    ["stu-112A008", "112A008", "Meera Krishnan"],
-    ["stu-112A009", "112A009", "Rohan Chatterjee"],
-    ["stu-112A010", "112A010", "Zubenbeni Kikon"],
-  ];
-
-  const pol5Roster: Array<[string, string, string]> = [
-    ["stu-115B001", "115B001", "Abhishek Tiwari"],
-    ["stu-115B002", "115B002", "Bhumika Joshi"],
-    ["stu-115B003", "115B003", "Merenla Jamir"],
-    ["stu-115B004", "115B004", "Pranav Deshmukh"],
-    ["stu-115B005", "115B005", "Sneha Banerjee"],
-  ];
-
-  const students: StudentRecord[] = [
-    ...ba3Roster.map(([id, roll_no, name]) => ({
-      id,
-      class_id: "cls-sem-3-ba-general",
-      roll_no,
-      name,
-      is_archived: false,
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: seededBy,
-    })),
-    ...pol5Roster.map(([id, roll_no, name]) => ({
-      id,
-      class_id: "cls-sem-5-pol-sci-hons",
-      roll_no,
-      name,
-      is_archived: false,
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: seededBy,
-    })),
-  ];
-
-  const electiveSubsetIds = [
-    "stu-112A001",
-    "stu-112A002",
-    "stu-112A003",
-    "stu-112A005",
-    "stu-112A007",
-    "stu-112A009",
-  ];
-
-  const subjects: SubjectRecord[] = [
-    {
-      id: "subj-eco-301",
-      semester_id: "sem-3",
-      class_id: "cls-sem-3-ba-general",
-      name: "Microeconomics",
-      code: "ECO-301",
-      department_name: "Department of Economics",
-      paper_type: "core",
-      enrollment_mode: "class",
-      assigned_faculty_name: "Prof. R. Das",
-      is_elective: false,
-      elective_student_ids: [],
-      sort_order: 1,
-      is_archived: false,
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: seededBy,
-    },
-    {
-      id: "subj-his-302",
-      semester_id: "sem-3",
-      class_id: "cls-sem-3-ba-general",
-      name: "Indian History",
-      code: "HIS-302",
-      department_name: "Department of History",
-      paper_type: "core",
-      enrollment_mode: "class",
-      assigned_faculty_name: "Dr. M. Lotha",
-      is_elective: false,
-      elective_student_ids: [],
-      sort_order: 2,
-      is_archived: false,
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: seededBy,
-    },
-    {
-      id: "subj-soc-303e",
-      semester_id: "sem-3",
-      class_id: "cls-sem-3-ba-general",
-      name: "Sociology (Elec)",
-      code: "SOC-303E",
-      department_name: "Department of Sociology",
-      paper_type: "elective",
-      enrollment_mode: "custom",
-      assigned_faculty_name: "Prof. R. Das",
-      is_elective: true,
-      elective_student_ids: electiveSubsetIds,
-      sort_order: 3,
-      is_archived: false,
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: seededBy,
-    },
-    {
-      id: "subj-pol-501",
-      semester_id: "sem-5",
-      class_id: "cls-sem-5-pol-sci-hons",
-      name: "Political Theory",
-      code: "POL-501",
-      department_name: "Department of Political Science",
-      paper_type: "core",
-      enrollment_mode: "class",
-      assigned_faculty_name: "Prof. K. Patton",
-      is_elective: false,
-      elective_student_ids: [],
-      sort_order: 4,
-      is_archived: false,
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: seededBy,
-    },
-  ];
-
-  const subject_enrollments: SubjectEnrollmentRecord[] = electiveSubsetIds.map(
-    (studentId) => ({
-      id: makeDeterministicEnrollmentId("subj-soc-303e", studentId),
-      subject_id: "subj-soc-303e",
-      student_id: studentId,
-      is_archived: false,
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: seededBy,
-    })
-  );
-
-  const periods: PeriodRecord[] = [
-    {
-      id: "per-1",
-      name: "P1",
-      time_label: "09:00–09:50",
-      sort_order: 1,
-      is_archived: false,
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: seededBy,
-    },
-    {
-      id: "per-2",
-      name: "P2",
-      time_label: "10:00–10:50",
-      sort_order: 2,
-      is_archived: false,
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: seededBy,
-    },
-    {
-      id: "per-3",
-      name: "P3",
-      time_label: "11:00–11:50",
-      sort_order: 3,
-      is_archived: false,
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: seededBy,
-    },
-    {
-      id: "per-4",
-      name: "P4",
-      time_label: "12:00–12:50",
-      sort_order: 4,
-      is_archived: false,
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: seededBy,
-    },
-    {
-      id: "per-5",
-      name: "P5",
-      time_label: "14:00–14:50",
-      sort_order: 5,
-      is_archived: false,
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: seededBy,
-    },
-  ];
-
-  const timetable_slots: TimetableSlotRecord[] = [];
-  ([1, 2, 3, 4, 5, 6] as DayOfWeek[]).forEach((dow) => {
-    timetable_slots.push(
-      {
-        id: makeDeterministicTimetableSlotId(
-          dow,
-          "per-1",
-          "cls-sem-3-ba-general",
-          "subj-eco-301"
-        ),
-        day_of_week: dow,
-        semester_id: "sem-3",
-        class_id: "cls-sem-3-ba-general",
-        subject_id: "subj-eco-301",
-        period_id: "per-1",
-        faculty_name: "Prof. R. Das",
-        room: "R-101",
-        is_archived: false,
-        created_at: nowIso,
-        updated_at: nowIso,
-        updated_by: seededBy,
-      },
-      {
-        id: makeDeterministicTimetableSlotId(
-          dow,
-          "per-2",
-          "cls-sem-3-ba-general",
-          "subj-his-302"
-        ),
-        day_of_week: dow,
-        semester_id: "sem-3",
-        class_id: "cls-sem-3-ba-general",
-        subject_id: "subj-his-302",
-        period_id: "per-2",
-        faculty_name: "Dr. M. Lotha",
-        room: "R-101",
-        is_archived: false,
-        created_at: nowIso,
-        updated_at: nowIso,
-        updated_by: seededBy,
-      },
-      {
-        id: makeDeterministicTimetableSlotId(
-          dow,
-          "per-2",
-          "cls-sem-5-pol-sci-hons",
-          "subj-pol-501"
-        ),
-        day_of_week: dow,
-        semester_id: "sem-5",
-        class_id: "cls-sem-5-pol-sci-hons",
-        subject_id: "subj-pol-501",
-        period_id: "per-2",
-        faculty_name: "Prof. K. Patton",
-        room: "R-204",
-        is_archived: false,
-        created_at: nowIso,
-        updated_at: nowIso,
-        updated_by: seededBy,
-      }
-    );
-    if (dow === 2 || dow === 5 || dow === 6) {
-      timetable_slots.push({
-        id: makeDeterministicTimetableSlotId(
-          dow,
-          "per-3",
-          "cls-sem-3-ba-general",
-          "subj-soc-303e"
-        ),
-        day_of_week: dow,
-        semester_id: "sem-3",
-        class_id: "cls-sem-3-ba-general",
-        subject_id: "subj-soc-303e",
-        period_id: "per-3",
-        faculty_name: "Prof. R. Das",
-        room: "R-105",
-        is_archived: false,
-        created_at: nowIso,
-        updated_at: nowIso,
-        updated_by: seededBy,
-      });
-    }
-  });
-
-  const attendance_sessions: AttendanceSessionRecord[] = [];
-  const attendance_records: AttendanceRecord[] = [];
-
-  // Deterministic realistic status patterns across 5 days
-  // Ensures 112A004 (Divya Nair) and 112A008 (Meera Krishnan) drop below 75%,
-  // while 112A003 & 112A009 showcase Leave (L) counted as Present!
-  const ba3StatusMatrix: Record<string, AttendanceStatus[]> = {
-    "stu-112A001": ["P", "P", "P", "P", "P", "P", "P", "P", "P"],
-    "stu-112A002": ["P", "P", "P", "A", "P", "P", "P", "P", "P"],
-    "stu-112A003": ["P", "L", "P", "P", "L", "P", "P", "L", "P"], // Leave = 100%
-    "stu-112A004": ["A", "A", "P", "A", "P", "A", "A", "P", "A"], // < 75%
-    "stu-112A005": ["P", "P", "P", "P", "P", "P", "P", "P", "P"],
-    "stu-112A006": ["P", "P", "A", "P", "P", "P", "P", "P", "P"],
-    "stu-112A007": ["P", "P", "P", "P", "A", "P", "P", "P", "P"],
-    "stu-112A008": ["A", "P", "A", "A", "P", "A", "A", "P", "A"], // < 75%
-    "stu-112A009": ["P", "P", "L", "P", "P", "P", "L", "P", "P"],
-    "stu-112A010": ["P", "P", "P", "P", "P", "P", "P", "A", "P"],
-  };
-
-  let ba3SessionIndex = 0;
-  sampleDays.forEach((dateStr, dayIdx) => {
-    // Session 1 each day: Sem III B.A General — Microeconomics — P1
-    const s1Id = makeDeterministicSessionId(
-      dateStr,
-      "cls-sem-3-ba-general",
-      "subj-eco-301",
-      "per-1"
-    );
-    attendance_sessions.push({
-      id: s1Id,
-      date: dateStr,
-      semester_id: "sem-3",
-      class_id: "cls-sem-3-ba-general",
-      subject_id: "subj-eco-301",
-      period_id: "per-1",
-      faculty_name: "Prof. R. Das",
-      is_archived: false,
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: "Prof. R. Das",
-    });
-
-    for (const [stuId] of ba3Roster) {
-      const pattern = ba3StatusMatrix[stuId] ?? ["P"];
-      const status = pattern[ba3SessionIndex % pattern.length] ?? "P";
-      attendance_records.push({
-        id: `${s1Id}__${stuId}`,
-        session_id: s1Id,
-        student_id: stuId,
-        status,
-        note: status === "L" && stuId === "stu-112A003" ? "Official Duty" : undefined,
-        updated_at: nowIso,
-        updated_by: "Prof. R. Das",
-      });
-    }
-    ba3SessionIndex++;
-
-    // On days 0..3 also record P2 Indian History; leave latest day P2 unsaved for demoing fresh Roll Call!
-    if (dayIdx < 4) {
-      const s2Id = makeDeterministicSessionId(
-        dateStr,
-        "cls-sem-3-ba-general",
-        "subj-his-302",
-        "per-2"
-      );
-      attendance_sessions.push({
-        id: s2Id,
-        date: dateStr,
-        semester_id: "sem-3",
-        class_id: "cls-sem-3-ba-general",
-        subject_id: "subj-his-302",
-        period_id: "per-2",
-        faculty_name: "Dr. M. Lotha",
-        is_archived: false,
-        created_at: nowIso,
-        updated_at: nowIso,
-        updated_by: "Dr. M. Lotha",
-      });
-      for (const [stuId] of ba3Roster) {
-        const pattern = ba3StatusMatrix[stuId] ?? ["P"];
-        const status = pattern[ba3SessionIndex % pattern.length] ?? "P";
-        attendance_records.push({
-          id: `${s2Id}__${stuId}`,
-          session_id: s2Id,
-          student_id: stuId,
-          status,
-          updated_at: nowIso,
-          updated_by: "Dr. M. Lotha",
-        });
-      }
-      ba3SessionIndex++;
-    }
-
-    // Elective session on days 1 & 4 (only enrolled 6 students)
-    if (dayIdx === 1 || dayIdx === 4) {
-      const sElecId = makeDeterministicSessionId(
-        dateStr,
-        "cls-sem-3-ba-general",
-        "subj-soc-303e",
-        "per-3"
-      );
-      attendance_sessions.push({
-        id: sElecId,
-        date: dateStr,
-        semester_id: "sem-3",
-        class_id: "cls-sem-3-ba-general",
-        subject_id: "subj-soc-303e",
-        period_id: "per-3",
-        faculty_name: "Prof. R. Das",
-        is_archived: false,
-        created_at: nowIso,
-        updated_at: nowIso,
-        updated_by: "Prof. R. Das",
-      });
-      for (const stuId of electiveSubsetIds) {
-        const status: AttendanceStatus =
-          dayIdx === 4 && stuId === "stu-112A007"
-            ? "A"
-            : dayIdx === 4 && stuId === "stu-112A003"
-              ? "L"
-              : "P";
-        attendance_records.push({
-          id: `${sElecId}__${stuId}`,
-          session_id: sElecId,
-          student_id: stuId,
-          status,
-          note: status === "L" ? "NSS/NCC" : undefined,
-          updated_at: nowIso,
-          updated_by: "Prof. R. Das",
-        });
-      }
-    }
-
-    // Sem V Political Science (Hons) session each day (P2)
-    const sPolId = makeDeterministicSessionId(
-      dateStr,
-      "cls-sem-5-pol-sci-hons",
-      "subj-pol-501",
-      "per-2"
-    );
-    attendance_sessions.push({
-      id: sPolId,
-      date: dateStr,
-      semester_id: "sem-5",
-      class_id: "cls-sem-5-pol-sci-hons",
-      subject_id: "subj-pol-501",
-      period_id: "per-2",
-      faculty_name: "Prof. K. Patton",
-      is_archived: false,
-      created_at: nowIso,
-      updated_at: nowIso,
-      updated_by: "Prof. K. Patton",
-    });
-    for (const [stuId] of pol5Roster) {
-      const status: AttendanceStatus =
-        stuId === "stu-115B004" && dayIdx >= 2
-          ? "A"
-          : stuId === "stu-115B002" && dayIdx === 4
-            ? "L"
-            : "P";
-      attendance_records.push({
-        id: `${sPolId}__${stuId}`,
-        session_id: sPolId,
-        student_id: stuId,
-        status,
-        note: status === "L" ? "Medical" : undefined,
-        updated_at: nowIso,
-        updated_by: "Prof. K. Patton",
-      });
-    }
-  });
-
-  return {
-    semesters,
-    classes,
-    subjects,
-    subject_enrollments,
-    periods,
-    timetable_slots,
-    students,
-    attendance_sessions,
-    attendance_records,
-  };
 }
 
 export const STARTER_BASELINE_ISO = "2025-01-01T00:00:00.000Z";
@@ -995,58 +440,6 @@ export async function ensureSeeded(database: CollegeAttendanceDB = db): Promise<
   ]);
   if (semCount === 0 && clsCount === 0 && perCount === 0) {
     await seedStarterMasterData(database, { enqueueForSync: false });
-  }
-}
-
-export async function seedDatabaseWithSample(
-  database: CollegeAttendanceDB = db,
-  referenceDateStr = getTodayLocalDate()
-): Promise<void> {
-  const sample = buildSampleDataset(referenceDateStr);
-  await database.transaction(
-    "rw",
-    [
-      database.semesters,
-      database.classes,
-      database.subjects,
-      database.subject_enrollments,
-      database.periods,
-      database.timetable_slots,
-      database.students,
-      database.attendance_sessions,
-      database.attendance_records,
-      database.locked_months,
-      database.sync_queue,
-      database.deletion_tombstones,
-    ],
-    async () => {
-      await database.semesters.clear();
-      await database.classes.clear();
-      await database.subjects.clear();
-      await database.subject_enrollments.clear();
-      await database.periods.clear();
-      await database.timetable_slots.clear();
-      await database.students.clear();
-      await database.attendance_sessions.clear();
-      await database.attendance_records.clear();
-      await database.locked_months.clear();
-      await database.sync_queue.clear();
-      await database.deletion_tombstones.clear();
-
-      await database.semesters.bulkPut(sample.semesters);
-      await database.classes.bulkPut(sample.classes);
-      await database.subjects.bulkPut(sample.subjects);
-      await database.subject_enrollments.bulkPut(sample.subject_enrollments);
-      await database.periods.bulkPut(sample.periods);
-      await database.timetable_slots.bulkPut(sample.timetable_slots);
-      await database.students.bulkPut(sample.students);
-      await database.attendance_sessions.bulkPut(sample.attendance_sessions);
-      await database.attendance_records.bulkPut(sample.attendance_records);
-    }
-  );
-  setSeedPreference("seeded");
-  if (database === db) {
-    invalidateDataViewCaches();
   }
 }
 
@@ -2244,6 +1637,171 @@ export async function permanentlyDeleteArchivedStudentLocal(
   return tombstone;
 }
 
+export async function getSubjectAttendanceSessionCount(
+  subjectId: string,
+  database: CollegeAttendanceDB = db
+): Promise<number> {
+  return database.attendance_sessions
+    .where("subject_id")
+    .equals(subjectId)
+    .count();
+}
+
+export async function permanentlyDeleteArchivedSubjectLocal(
+  params: {
+    subjectId: string;
+    confirmName: string;
+    deletedBy: string;
+    currentUserId?: string;
+    isAdmin?: boolean;
+    enqueueForSync?: boolean;
+    serverTombstone?: DeletionTombstoneRecord;
+  },
+  database: CollegeAttendanceDB = db
+): Promise<DeletionTombstoneRecord> {
+  const enqueue = params.enqueueForSync ?? true;
+
+  const tombstone = await database.transaction(
+    "rw",
+    [
+      database.subjects,
+      database.subject_enrollments,
+      database.timetable_slots,
+      database.attendance_sessions,
+      database.deletion_tombstones,
+      database.sync_queue,
+    ],
+    async () => {
+      const existing = await database.subjects.get(params.subjectId);
+      if (!existing && !params.serverTombstone) {
+        throw new Error("Subject not found.");
+      }
+
+      if (existing) {
+        if (
+          params.isAdmin !== undefined ||
+          params.currentUserId !== undefined
+        ) {
+          const isAllowed =
+            Boolean(params.isAdmin) ||
+            (Boolean(params.currentUserId) &&
+              existing.created_by_user_id === params.currentUserId);
+          if (!isAllowed) {
+            throw new Error(
+              "Only an administrator or the faculty member who created this subject can permanently delete it."
+            );
+          }
+        }
+        if (!existing.is_archived) {
+          throw new Error("Archive the subject before permanently deleting it.");
+        }
+        if (
+          params.confirmName.trim().toLowerCase() !==
+          existing.name.trim().toLowerCase()
+        ) {
+          throw new Error(`Type "${existing.name}" exactly to confirm deletion.`);
+        }
+        const sessionCount = await database.attendance_sessions
+          .where("subject_id")
+          .equals(existing.id)
+          .count();
+        if (sessionCount > 0) {
+          throw new Error(
+            `Cannot permanently delete: subject has ${sessionCount} saved attendance register(s). Keep it archived to preserve history.`
+          );
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const record: DeletionTombstoneRecord = params.serverTombstone ?? {
+        id: `subjects__${params.subjectId}`,
+        table_name: "subjects",
+        record_id: params.subjectId,
+        deleted_by: params.deletedBy.trim() || "Faculty",
+        deleted_at: nowIso,
+      };
+
+      const subjEnrollments = await database.subject_enrollments
+        .where("subject_id")
+        .equals(params.subjectId)
+        .toArray();
+      if (subjEnrollments.length > 0) {
+        await database.subject_enrollments.bulkDelete(
+          subjEnrollments.map((e) => e.id)
+        );
+      }
+
+      const subjTimetableSlots = await database.timetable_slots
+        .where("subject_id")
+        .equals(params.subjectId)
+        .toArray();
+      if (subjTimetableSlots.length > 0) {
+        await database.timetable_slots.bulkDelete(
+          subjTimetableSlots.map((t) => t.id)
+        );
+      }
+
+      // Drop stale queued upserts so offline sync can never resurrect deleted subject data
+      const enrollmentIdSet = new Set(subjEnrollments.map((e) => e.id));
+      const slotIdSet = new Set(subjTimetableSlots.map((t) => t.id));
+      const [staleSubjectQueue, allEnrollmentQueue, allTimetableQueue] =
+        await Promise.all([
+          database.sync_queue
+            .where("record_id")
+            .equals(params.subjectId)
+            .toArray(),
+          database.sync_queue
+            .where("table_name")
+            .equals("subject_enrollments")
+            .toArray(),
+          database.sync_queue
+            .where("table_name")
+            .equals("timetable_slots")
+            .toArray(),
+        ]);
+
+      const staleIds = [
+        ...staleSubjectQueue
+          .filter((item) => item.table_name === "subjects")
+          .map((item) => item.id),
+        ...allEnrollmentQueue
+          .filter(
+            (item) =>
+              enrollmentIdSet.has(item.record_id) ||
+              item.payload?.subject_id === params.subjectId
+          )
+          .map((item) => item.id),
+        ...allTimetableQueue
+          .filter(
+            (item) =>
+              slotIdSet.has(item.record_id) ||
+              item.payload?.subject_id === params.subjectId
+          )
+          .map((item) => item.id),
+      ];
+      if (staleIds.length > 0) {
+        await database.sync_queue.bulkDelete(staleIds);
+      }
+
+      await database.deletion_tombstones.put(record);
+      await database.subjects.delete(params.subjectId);
+
+      if (enqueue) {
+        await enqueueSync(database, "subjects", params.subjectId, "delete", {
+          confirm_name: params.confirmName.trim(),
+          deleted_by: record.deleted_by,
+          deleted_at: record.deleted_at,
+        });
+      }
+
+      return record;
+    }
+  );
+
+  notifyLocalMutation(database);
+  return tombstone;
+}
+
 export async function bulkImportStudents(
   params: {
     class_id: string;
@@ -2464,6 +2022,7 @@ export async function upsertSubject(
     enrollment_mode?: EnrollmentMode;
     assigned_faculty_name?: string;
     assigned_faculty_user_id?: string | null;
+    created_by_user_id?: string | null;
     is_elective: boolean;
     elective_student_ids: string[];
     faculty_name: string;
@@ -2587,6 +2146,9 @@ export async function upsertSubject(
         enrollment_mode: enrollmentMode,
         assigned_faculty_name: nextAssignedFacultyName,
         assigned_faculty_user_id: nextAssignedFacultyUserId,
+        created_by_user_id: existing
+          ? existing.created_by_user_id
+          : params.created_by_user_id || undefined,
         is_elective: isCustom,
         elective_student_ids: uniqueEnrolledIds,
         sort_order: existing?.sort_order ?? all.length + 1,
@@ -3385,8 +2947,16 @@ export async function importFullBackupJson(
           .filter((t) => t.table_name === "students")
           .map((t) => t.record_id)
       );
+      const tombstonedSubjectIds = new Set(
+        tombstones
+          .filter((t) => t.table_name === "subjects")
+          .map((t) => t.record_id)
+      );
       const filteredStudents = data.students.filter(
         (s) => !tombstonedStudentIds.has(s.id)
+      );
+      const filteredSubjects = data.subjects.filter(
+        (s) => !tombstonedSubjectIds.has(s.id)
       );
 
       // Synthesize normalized subject_enrollments if importing a v1 backup
@@ -3394,13 +2964,18 @@ export async function importFullBackupJson(
       const seenEnrollmentIds = new Set<string>();
       if (Array.isArray(data.subject_enrollments)) {
         for (const enr of data.subject_enrollments) {
-          if (tombstonedStudentIds.has(enr.student_id)) continue;
+          if (
+            tombstonedStudentIds.has(enr.student_id) ||
+            tombstonedSubjectIds.has(enr.subject_id)
+          ) {
+            continue;
+          }
           if (seenEnrollmentIds.has(enr.id)) continue;
           seenEnrollmentIds.add(enr.id);
           importedEnrollments.push(enr);
         }
       } else {
-        for (const subj of data.subjects) {
+        for (const subj of filteredSubjects) {
           if (
             getSubjectEnrollmentMode(subj) === "custom" &&
             Array.isArray(subj.elective_student_ids)
@@ -3427,7 +3002,9 @@ export async function importFullBackupJson(
       const importedTimetable: TimetableSlotRecord[] = Array.isArray(
         data.timetable_slots
       )
-        ? data.timetable_slots
+        ? data.timetable_slots.filter(
+            (slot) => !tombstonedSubjectIds.has(slot.subject_id)
+          )
         : [];
 
       const normalizedClasses = data.classes.map((cls) => ({
@@ -3440,7 +3017,7 @@ export async function importFullBackupJson(
           cls.department_name ?? inferDepartmentForClassName(cls.name),
       }));
 
-      const normalizedSubjects = data.subjects.map((subj) => {
+      const normalizedSubjects = filteredSubjects.map((subj) => {
         const cleanedLegacyIds = Array.isArray(subj.elective_student_ids)
           ? Array.from(
               new Set(
@@ -3592,7 +3169,9 @@ export async function applyRemoteSyncSnapshot(
   ]);
   if (incomingTombstones.length > 0) {
     tablesToOpen.add(database.students);
+    tablesToOpen.add(database.subjects);
     tablesToOpen.add(database.subject_enrollments);
+    tablesToOpen.add(database.timetable_slots);
   }
 
   await database.transaction("rw", Array.from(tablesToOpen), async () => {
@@ -3605,7 +3184,7 @@ export async function applyRemoteSyncSnapshot(
       return row;
     };
 
-    // 1. Apply incoming deletion tombstones FIRST so deleted students vanish on offline devices
+    // 1. Apply incoming deletion tombstones FIRST so deleted students/subjects vanish on offline devices
     if (incomingTombstones.length > 0) {
       await database.deletion_tombstones.bulkPut(
         incomingTombstones.map((t) => stripServerSyncFields(t))
@@ -3614,6 +3193,15 @@ export async function applyRemoteSyncSnapshot(
       const studentIdsToDelete = incomingTombstones
         .filter((t) => t.table_name === "students")
         .map((t) => t.record_id);
+      const subjectIdsToDelete = incomingTombstones
+        .filter((t) => t.table_name === "subjects")
+        .map((t) => t.record_id);
+
+      const staleUpsertIdSet = new Set<string>();
+      const pendingAll =
+        studentIdsToDelete.length > 0 || subjectIdsToDelete.length > 0
+          ? await database.sync_queue.toArray()
+          : [];
 
       if (studentIdsToDelete.length > 0) {
         const existingToDelete =
@@ -3638,22 +3226,78 @@ export async function applyRemoteSyncSnapshot(
           appliedCount += enrollmentDeleteIds.length;
         }
 
-        const pendingAll = await database.sync_queue.toArray();
-        const staleUpsertIds = pendingAll
-          .filter(
-            (item) =>
-              (item.table_name === "students" &&
-                item.operation === "upsert" &&
-                deleteSet.has(item.record_id)) ||
-              (item.table_name === "subject_enrollments" &&
-                item.operation === "upsert" &&
-                (enrollmentDeleteIdSet.has(item.record_id) ||
-                  deleteSet.has(String(item.payload?.student_id ?? ""))))
-          )
-          .map((item) => item.id);
-        if (staleUpsertIds.length > 0) {
-          await database.sync_queue.bulkDelete(staleUpsertIds);
+        for (const item of pendingAll) {
+          if (
+            (item.table_name === "students" &&
+              item.operation === "upsert" &&
+              deleteSet.has(item.record_id)) ||
+            (item.table_name === "subject_enrollments" &&
+              item.operation === "upsert" &&
+              (enrollmentDeleteIdSet.has(item.record_id) ||
+                deleteSet.has(String(item.payload?.student_id ?? ""))))
+          ) {
+            staleUpsertIdSet.add(item.id);
+          }
         }
+      }
+
+      if (subjectIdsToDelete.length > 0) {
+        const existingSubjectsToDelete =
+          await database.subjects.bulkGet(subjectIdsToDelete);
+        const presentSubjectIds = existingSubjectsToDelete
+          .filter((row): row is SubjectRecord => Boolean(row))
+          .map((row) => row.id);
+        if (presentSubjectIds.length > 0) {
+          await database.subjects.bulkDelete(presentSubjectIds);
+          appliedCount += presentSubjectIds.length;
+        }
+
+        const deleteSubjectSet = new Set(subjectIdsToDelete);
+        const [enrollmentsToDelete, slotsToDelete] = await Promise.all([
+          database.subject_enrollments
+            .where("subject_id")
+            .anyOf(subjectIdsToDelete)
+            .toArray(),
+          database.timetable_slots
+            .where("subject_id")
+            .anyOf(subjectIdsToDelete)
+            .toArray(),
+        ]);
+        const enrollmentDeleteIds = enrollmentsToDelete.map((e) => e.id);
+        const enrollmentDeleteIdSet = new Set(enrollmentDeleteIds);
+        if (enrollmentDeleteIds.length > 0) {
+          await database.subject_enrollments.bulkDelete(enrollmentDeleteIds);
+          appliedCount += enrollmentDeleteIds.length;
+        }
+
+        const slotDeleteIds = slotsToDelete.map((s) => s.id);
+        const slotDeleteIdSet = new Set(slotDeleteIds);
+        if (slotDeleteIds.length > 0) {
+          await database.timetable_slots.bulkDelete(slotDeleteIds);
+          appliedCount += slotDeleteIds.length;
+        }
+
+        for (const item of pendingAll) {
+          if (
+            (item.table_name === "subjects" &&
+              item.operation === "upsert" &&
+              deleteSubjectSet.has(item.record_id)) ||
+            (item.table_name === "subject_enrollments" &&
+              item.operation === "upsert" &&
+              (enrollmentDeleteIdSet.has(item.record_id) ||
+                deleteSubjectSet.has(String(item.payload?.subject_id ?? "")))) ||
+            (item.table_name === "timetable_slots" &&
+              item.operation === "upsert" &&
+              (slotDeleteIdSet.has(item.record_id) ||
+                deleteSubjectSet.has(String(item.payload?.subject_id ?? ""))))
+          ) {
+            staleUpsertIdSet.add(item.id);
+          }
+        }
+      }
+
+      if (staleUpsertIdSet.size > 0) {
+        await database.sync_queue.bulkDelete(Array.from(staleUpsertIdSet));
       }
     }
 
@@ -3661,12 +3305,21 @@ export async function applyRemoteSyncSnapshot(
       return;
     }
 
-    const tombstonedStudentRows = await database.deletion_tombstones
-      .where("table_name")
-      .equals("students")
-      .toArray();
+    const [tombstonedStudentRows, tombstonedSubjectRows] = await Promise.all([
+      database.deletion_tombstones
+        .where("table_name")
+        .equals("students")
+        .toArray(),
+      database.deletion_tombstones
+        .where("table_name")
+        .equals("subjects")
+        .toArray(),
+    ]);
     const tombstonedStudentIds = new Set(
       tombstonedStudentRows.map((t) => t.record_id)
+    );
+    const tombstonedSubjectIds = new Set(
+      tombstonedSubjectRows.map((t) => t.record_id)
     );
 
     const pendingItems = await database.sync_queue
@@ -3691,32 +3344,46 @@ export async function applyRemoteSyncSnapshot(
       const filteredRows =
         tableName === "students" && tombstonedStudentIds.size > 0
           ? rows.filter((r) => !tombstonedStudentIds.has(r.id))
-          : tableName === "subject_enrollments" && tombstonedStudentIds.size > 0
-            ? rows.filter(
-                (r) =>
-                  !tombstonedStudentIds.has(
-                    (r as unknown as SubjectEnrollmentRecord).student_id
-                  )
-              )
-            : tableName === "subjects" && tombstonedStudentIds.size > 0
-              ? rows.map((r) => {
-                  const subj = r as unknown as SubjectRecord;
-                  if (
-                    Array.isArray(subj.elective_student_ids) &&
-                    subj.elective_student_ids.some((id) =>
-                      tombstonedStudentIds.has(id)
+          : tableName === "subject_enrollments" &&
+              (tombstonedStudentIds.size > 0 || tombstonedSubjectIds.size > 0)
+            ? rows.filter((r) => {
+                const enr = r as unknown as SubjectEnrollmentRecord;
+                return (
+                  !tombstonedStudentIds.has(enr.student_id) &&
+                  !tombstonedSubjectIds.has(enr.subject_id)
+                );
+              })
+            : tableName === "timetable_slots" && tombstonedSubjectIds.size > 0
+              ? rows.filter(
+                  (r) =>
+                    !tombstonedSubjectIds.has(
+                      (r as unknown as TimetableSlotRecord).subject_id
                     )
-                  ) {
-                    return {
-                      ...subj,
-                      elective_student_ids: subj.elective_student_ids.filter(
-                        (id) => !tombstonedStudentIds.has(id)
-                      ),
-                    } as unknown as T;
-                  }
-                  return r;
-                })
-              : rows;
+                )
+              : tableName === "subjects" &&
+                  (tombstonedStudentIds.size > 0 ||
+                    tombstonedSubjectIds.size > 0)
+                ? rows
+                    .filter((r) => !tombstonedSubjectIds.has(r.id))
+                    .map((r) => {
+                      const subj = r as unknown as SubjectRecord;
+                      if (
+                        tombstonedStudentIds.size > 0 &&
+                        Array.isArray(subj.elective_student_ids) &&
+                        subj.elective_student_ids.some((id) =>
+                          tombstonedStudentIds.has(id)
+                        )
+                      ) {
+                        return {
+                          ...subj,
+                          elective_student_ids: subj.elective_student_ids.filter(
+                            (id) => !tombstonedStudentIds.has(id)
+                          ),
+                        } as unknown as T;
+                      }
+                      return r;
+                    })
+                : rows;
       if (filteredRows.length === 0) return;
 
       const existingRows = await tbl.bulkGet(filteredRows.map((r) => r.id));

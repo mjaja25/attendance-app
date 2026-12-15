@@ -5,6 +5,7 @@ import {
   CollegeAttendanceDB,
   db,
   permanentlyDeleteArchivedStudentLocal,
+  permanentlyDeleteArchivedSubjectLocal,
 } from "./db";
 import { isValidPhoneNumber, normalizePhoneNumber } from "./departments";
 import { getInstitutionSettings, updateInstitutionSettings } from "./settings";
@@ -643,8 +644,9 @@ const isMissingTombstoneTableError = isMissingRemoteTableError;
 
 function parseReturnedTombstone(
   rpcData: unknown,
-  fallbackStudentId: string,
-  fallbackDeletedBy: string
+  fallbackRecordId: string,
+  fallbackDeletedBy: string,
+  tableName: "students" | "subjects" = "students"
 ): DeletionTombstoneRecord {
   const raw =
     rpcData && typeof rpcData === "object" && "tombstone" in rpcData
@@ -653,13 +655,16 @@ function parseReturnedTombstone(
   const recordId =
     typeof raw?.record_id === "string" && raw.record_id
       ? raw.record_id
-      : fallbackStudentId;
+      : fallbackRecordId;
   return {
     id:
       typeof raw?.id === "string" && raw.id
         ? raw.id
-        : `students__${recordId}`,
-    table_name: "students",
+        : `${tableName}__${recordId}`,
+    table_name:
+      raw?.table_name === "subjects" || raw?.table_name === "students"
+        ? raw.table_name
+        : tableName,
     record_id: recordId,
     deleted_by:
       typeof raw?.deleted_by === "string" && raw.deleted_by
@@ -762,6 +767,115 @@ export async function deleteArchivedStudentWithSync(
   );
 }
 
+/**
+ * Permanently deletes an archived subject with zero saved attendance registers.
+ * Allowed for active Admins and the faculty member who created the subject.
+ * When cloud sync is configured, requires an online atomic Postgres RPC check
+ * (`delete_archived_subject_permanently`) so concurrent registers from other devices
+ * can never be silently wiped, and records a tombstone for offline devices.
+ */
+export async function deleteArchivedSubjectWithSync(
+  params: {
+    subjectId: string;
+    confirmName: string;
+    deletedBy: string;
+    currentUserId?: string;
+    isAdmin?: boolean;
+  },
+  options?: {
+    clientOverride?: SupabaseClient;
+    database?: CollegeAttendanceDB;
+  }
+): Promise<DeletionTombstoneRecord> {
+  const targetDb = options?.database ?? db;
+  const existing = await targetDb.subjects.get(params.subjectId);
+  if (!existing) {
+    throw new Error("Subject not found.");
+  }
+  if (params.isAdmin !== undefined || params.currentUserId !== undefined) {
+    const isAllowed =
+      Boolean(params.isAdmin) ||
+      (Boolean(params.currentUserId) &&
+        existing.created_by_user_id === params.currentUserId);
+    if (!isAllowed) {
+      throw new Error(
+        "Only an administrator or the faculty member who created this subject can permanently delete it."
+      );
+    }
+  }
+  if (!existing.is_archived) {
+    throw new Error("Archive the subject before permanently deleting it.");
+  }
+  if (
+    params.confirmName.trim().toLowerCase() !==
+    existing.name.trim().toLowerCase()
+  ) {
+    throw new Error(`Type "${existing.name}" exactly to confirm deletion.`);
+  }
+  const localSessionCount = await targetDb.attendance_sessions
+    .where("subject_id")
+    .equals(existing.id)
+    .count();
+  if (localSessionCount > 0) {
+    throw new Error(
+      `Cannot permanently delete: subject has ${localSessionCount} saved attendance register(s). Keep it archived to preserve history.`
+    );
+  }
+
+  const client = options?.clientOverride ?? getSupabaseClient();
+  if (!client) {
+    return permanentlyDeleteArchivedSubjectLocal(
+      {
+        subjectId: params.subjectId,
+        confirmName: params.confirmName,
+        deletedBy: params.deletedBy,
+        currentUserId: params.currentUserId,
+        isAdmin: params.isAdmin,
+        enqueueForSync: true,
+      },
+      targetDb
+    );
+  }
+
+  const isOnline =
+    typeof navigator === "undefined" || navigator.onLine !== false;
+  if (!isOnline) {
+    throw new Error(
+      "Connect to the internet to verify zero cloud attendance registers before permanently deleting this subject."
+    );
+  }
+
+  const { data, error } = await client.rpc(
+    "delete_archived_subject_permanently",
+    {
+      p_subject_id: params.subjectId,
+      p_confirm_name: params.confirmName.trim(),
+    }
+  );
+  if (error) {
+    throw new Error(error.message);
+  }
+
+  const tombstone = parseReturnedTombstone(
+    data,
+    params.subjectId,
+    params.deletedBy,
+    "subjects"
+  );
+  return permanentlyDeleteArchivedSubjectLocal(
+    {
+      subjectId: params.subjectId,
+      confirmName: params.confirmName,
+      deletedBy: params.deletedBy,
+      currentUserId: params.currentUserId,
+      isAdmin: params.isAdmin,
+      enqueueForSync: false,
+      serverTombstone: tombstone,
+    },
+    targetDb
+  );
+}
+
 export async function pushPendingQueue(
   client: SupabaseClient,
   database: CollegeAttendanceDB = db
@@ -802,6 +916,19 @@ export async function pushPendingQueue(
             "delete_archived_student_permanently",
             {
               p_student_id: item.record_id,
+              p_confirm_name: confirmName,
+            }
+          );
+          if (error) throw error;
+        } else if (item.table_name === "subjects") {
+          const confirmName =
+            typeof item.payload?.confirm_name === "string"
+              ? item.payload.confirm_name
+              : "";
+          const { error } = await client.rpc(
+            "delete_archived_subject_permanently",
+            {
+              p_subject_id: item.record_id,
               p_confirm_name: confirmName,
             }
           );
@@ -865,7 +992,7 @@ export async function pushPendingQueue(
 
     for (let i = 0; i < deletes.length; i += PUSH_BATCH_SIZE) {
       const chunk = deletes.slice(i, i + PUSH_BATCH_SIZE);
-      if (tableName === "students") {
+      if (tableName === "students" || tableName === "subjects") {
         for (const item of chunk) {
           await pushSingleItem(item);
         }

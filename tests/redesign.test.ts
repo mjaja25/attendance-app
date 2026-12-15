@@ -25,19 +25,20 @@ import {
   CollegeAttendanceDB,
   addStudent,
   applyRemoteSyncSnapshot,
-  buildSampleDataset,
   buildStarterMasterData,
   bulkPromoteStudents,
+  exportFullBackupJson,
   importFullBackupJson,
   isMonthLocked,
   makeDeterministicEnrollmentId,
   makeDeterministicSessionId,
   makeDeterministicTimetableSlotId,
   permanentlyDeleteArchivedStudentLocal,
+  permanentlyDeleteArchivedSubjectLocal,
   reorderMasterItems,
   saveAttendanceRegister,
-  seedDatabaseWithSample,
   setAttendanceSessionArchived,
+  setMasterItemArchived,
   setStudentArchived,
   setTimetableSlotArchived,
   toggleMonthLock,
@@ -51,8 +52,16 @@ import {
   buildDailyAbsenteesDocDef,
   buildMonthlyStatementDocDef,
 } from "../src/lib/pdf-generator";
+import {
+  buildSampleDataset,
+  seedDatabaseWithSample,
+} from "./fixtures/sample-data";
 import { DEFAULT_INSTITUTION_SETTINGS } from "../src/lib/settings";
-import { pullFromSupabase } from "../src/lib/sync";
+import {
+  deleteArchivedSubjectWithSync,
+  pullFromSupabase,
+  pushPendingQueue,
+} from "../src/lib/sync";
 import type {
   AttendanceRecord,
   AttendanceSessionRecord,
@@ -2352,5 +2361,460 @@ describe("Global Month Lock Precedence, Cross-Class Monthly Subjects, and Bulk C
       "subj-soc-303e",
       "subj-stale-mirror",
     ]);
+  });
+});
+
+describe("Archived Subject Permanent Deletion & Creator Permissions", () => {
+  it("records created_by_user_id on create, preserves it on edits, and guards permanent deletion", async () => {
+    const testDb = createTempDb("subj_perm_delete_local");
+    await seedDatabaseWithSample(testDb, "2026-12-14");
+
+    // 1. Create a custom subject owned by creator-1
+    const created = await upsertSubject(
+      {
+        semester_id: "sem-3",
+        class_id: "cls-sem-3-ba-general",
+        name: "Environmental Science",
+        code: "ENV-301",
+        paper_type: "elective",
+        enrollment_mode: "custom",
+        is_elective: true,
+        elective_student_ids: ["stu-112A001"],
+        created_by_user_id: "user-creator-1",
+        faculty_name: "Prof. Creator",
+      },
+      testDb
+    );
+    expect(created.created_by_user_id).toBe("user-creator-1");
+
+    // Editing as another user MUST preserve original created_by_user_id
+    const edited = await upsertSubject(
+      {
+        id: created.id,
+        semester_id: "sem-3",
+        class_id: "cls-sem-3-ba-general",
+        name: "Environmental Science",
+        code: "ENV-301A",
+        paper_type: "elective",
+        enrollment_mode: "custom",
+        is_elective: true,
+        elective_student_ids: ["stu-112A001"],
+        created_by_user_id: "user-other-2",
+        faculty_name: "Prof. Other",
+      },
+      testDb
+    );
+    expect(edited.created_by_user_id).toBe("user-creator-1");
+
+    await upsertTimetableSlot(
+      {
+        day_of_week: 4,
+        semester_id: "sem-3",
+        class_id: "cls-sem-3-ba-general",
+        subject_id: created.id,
+        period_id: "per-4",
+        faculty_name: "Prof. Creator",
+        actor_name: "Prof. Creator",
+      },
+      testDb
+    );
+
+    // 2. Rejects delete while still active
+    await expect(
+      permanentlyDeleteArchivedSubjectLocal(
+        {
+          subjectId: created.id,
+          confirmName: "Environmental Science",
+          deletedBy: "Prof. Creator",
+          currentUserId: "user-creator-1",
+          isAdmin: false,
+        },
+        testDb
+      )
+    ).rejects.toThrow(/Archive the subject/i);
+
+    await setMasterItemArchived("subjects", created.id, true, "Prof. Creator", testDb);
+
+    // 3. Rejects non-creator non-admin faculty
+    await expect(
+      permanentlyDeleteArchivedSubjectLocal(
+        {
+          subjectId: created.id,
+          confirmName: "Environmental Science",
+          deletedBy: "Prof. Other",
+          currentUserId: "user-other-2",
+          isAdmin: false,
+        },
+        testDb
+      )
+    ).rejects.toThrow(/administrator or the faculty member who created/i);
+
+    // 4. Rejects mismatched confirmation name
+    await expect(
+      permanentlyDeleteArchivedSubjectLocal(
+        {
+          subjectId: created.id,
+          confirmName: "Wrong Subject",
+          deletedBy: "Prof. Creator",
+          currentUserId: "user-creator-1",
+          isAdmin: false,
+        },
+        testDb
+      )
+    ).rejects.toThrow('Type "Environmental Science"');
+
+    // 5. Rejects deletion when an attendance register exists (even if archived)
+    const saved = await saveAttendanceRegister(
+      {
+        date: "2026-12-22",
+        semester_id: "sem-3",
+        class_id: "cls-sem-3-ba-general",
+        subject_id: created.id,
+        period_id: "per-5",
+        faculty_name: "Prof. Creator",
+        entries: [{ student_id: "stu-112A001", status: "P" }],
+      },
+      testDb
+    );
+    await setAttendanceSessionArchived(saved.session.id, true, "Prof. Creator", testDb);
+    await expect(
+      permanentlyDeleteArchivedSubjectLocal(
+        {
+          subjectId: created.id,
+          confirmName: "Environmental Science",
+          deletedBy: "Admin",
+          currentUserId: "user-admin",
+          isAdmin: true,
+        },
+        testDb
+      )
+    ).rejects.toThrow(/saved attendance register/i);
+
+    // Remove session manually to verify clean delete path for creator
+    await testDb.attendance_sessions.delete(saved.session.id);
+
+    const tombstone = await permanentlyDeleteArchivedSubjectLocal(
+      {
+        subjectId: created.id,
+        confirmName: "  environmental science ",
+        deletedBy: "Prof. Creator",
+        currentUserId: "user-creator-1",
+        isAdmin: false,
+      },
+      testDb
+    );
+
+    expect(tombstone.id).toBe(`subjects__${created.id}`);
+    expect(tombstone.table_name).toBe("subjects");
+    expect(await testDb.subjects.get(created.id)).toBeUndefined();
+    expect(
+      await testDb.subject_enrollments.where("subject_id").equals(created.id).count()
+    ).toBe(0);
+    expect(
+      await testDb.timetable_slots.where("subject_id").equals(created.id).count()
+    ).toBe(0);
+    expect(await testDb.deletion_tombstones.get(tombstone.id)).toBeTruthy();
+
+    const queue = await testDb.sync_queue.toArray();
+    const subjQueue = queue.filter(
+      (q) => q.table_name === "subjects" && q.record_id === created.id
+    );
+    expect(subjQueue).toHaveLength(1);
+    expect(subjQueue[0]?.operation).toBe("delete");
+    expect(subjQueue[0]?.payload).toMatchObject({
+      confirm_name: "environmental science",
+    });
+    expect(
+      queue.some(
+        (q) =>
+          (q.table_name === "subject_enrollments" ||
+            q.table_name === "timetable_slots") &&
+          q.payload?.subject_id === created.id
+      )
+    ).toBe(false);
+
+    // Legacy subject with no creator can still be deleted by Admin (blocked for non-admin)
+    await setMasterItemArchived("subjects", "subj-pol-501", true, "Admin", testDb);
+    await testDb.attendance_sessions.where("subject_id").equals("subj-pol-501").delete();
+    await expect(
+      permanentlyDeleteArchivedSubjectLocal(
+        {
+          subjectId: "subj-pol-501",
+          confirmName: "Political Theory",
+          deletedBy: "Prof. Creator",
+          currentUserId: "user-creator-1",
+          isAdmin: false,
+        },
+        testDb
+      )
+    ).rejects.toThrow(/administrator or the faculty member who created/i);
+    await permanentlyDeleteArchivedSubjectLocal(
+      {
+        subjectId: "subj-pol-501",
+        confirmName: "Political Theory",
+        deletedBy: "Admin",
+        currentUserId: "user-admin",
+        isAdmin: true,
+      },
+      testDb
+    );
+    expect(await testDb.subjects.get("subj-pol-501")).toBeUndefined();
+  });
+
+  it("cleans subject_enrollments, timetable_slots, and prevents resurrection on remote tombstone and backup restore", async () => {
+    const testDb = createTempDb("subj_tombstone_sync");
+    await seedDatabaseWithSample(testDb, "2026-12-14");
+
+    const victim = await upsertSubject(
+      {
+        semester_id: "sem-3",
+        class_id: "cls-sem-3-ba-general",
+        name: "Ancient History",
+        is_elective: true,
+        elective_student_ids: ["stu-112A002"],
+        created_by_user_id: "user-creator-1",
+        faculty_name: "Prof. Creator",
+      },
+      testDb
+    );
+    await upsertTimetableSlot(
+      {
+        day_of_week: 5,
+        semester_id: "sem-3",
+        class_id: "cls-sem-3-ba-general",
+        subject_id: victim.id,
+        period_id: "per-4",
+        faculty_name: "Prof. Creator",
+        actor_name: "Prof. Creator",
+      },
+      testDb
+    );
+
+    const backupBeforeTombstone = await exportFullBackupJson(testDb);
+    const deletedAt = "2026-12-14T18:30:00.000Z";
+
+    await applyRemoteSyncSnapshot(
+      {
+        deletion_tombstones: [
+          {
+            id: `subjects__${victim.id}`,
+            table_name: "subjects",
+            record_id: victim.id,
+            deleted_by: "admin0",
+            deleted_at: deletedAt,
+            server_updated_at: deletedAt,
+          },
+        ],
+        subjects: [{ ...victim, updated_at: "2026-12-14T18:35:00.000Z" }],
+        subject_enrollments: [
+          {
+            id: makeDeterministicEnrollmentId(victim.id, "stu-112A002"),
+            subject_id: victim.id,
+            student_id: "stu-112A002",
+            is_archived: false,
+            created_at: deletedAt,
+            updated_at: "2026-12-14T18:35:00.000Z",
+            updated_by: "Prof. Creator",
+          },
+        ],
+        timetable_slots: [
+          {
+            id: makeDeterministicTimetableSlotId(
+              5,
+              "per-4",
+              "cls-sem-3-ba-general",
+              victim.id
+            ),
+            day_of_week: 5,
+            semester_id: "sem-3",
+            class_id: "cls-sem-3-ba-general",
+            subject_id: victim.id,
+            period_id: "per-4",
+            faculty_name: "Prof. Creator",
+            is_archived: false,
+            created_at: deletedAt,
+            updated_at: "2026-12-14T18:35:00.000Z",
+            updated_by: "Prof. Creator",
+          },
+        ],
+      },
+      testDb
+    );
+
+    expect(await testDb.subjects.get(victim.id)).toBeUndefined();
+    expect(
+      await testDb.subject_enrollments.where("subject_id").equals(victim.id).count()
+    ).toBe(0);
+    expect(
+      await testDb.timetable_slots.where("subject_id").equals(victim.id).count()
+    ).toBe(0);
+
+    const remainingQueue = await testDb.sync_queue.toArray();
+    expect(
+      remainingQueue.some(
+        (q) =>
+          (q.table_name === "subjects" &&
+            q.record_id === victim.id &&
+            q.operation === "upsert") ||
+          ((q.table_name === "subject_enrollments" ||
+            q.table_name === "timetable_slots") &&
+            q.payload?.subject_id === victim.id)
+      )
+    ).toBe(false);
+
+    // Backup restore containing tombstoned subject + tombstone must not resurrect or re-enqueue it
+    const dstDb = createTempDb("subj_tombstone_backup");
+    await importFullBackupJson(
+      JSON.stringify({
+        ...backupBeforeTombstone,
+        data: {
+          ...backupBeforeTombstone.data,
+          deletion_tombstones: [
+            {
+              id: `subjects__${victim.id}`,
+              table_name: "subjects",
+              record_id: victim.id,
+              deleted_by: "admin0",
+              deleted_at: deletedAt,
+            },
+          ],
+        },
+      }),
+      dstDb,
+      { enqueueForSync: true }
+    );
+    expect(await dstDb.subjects.get(victim.id)).toBeUndefined();
+    expect(
+      await dstDb.subject_enrollments.where("subject_id").equals(victim.id).count()
+    ).toBe(0);
+    expect(
+      await dstDb.timetable_slots.where("subject_id").equals(victim.id).count()
+    ).toBe(0);
+    const dstQueue = await dstDb.sync_queue.toArray();
+    expect(
+      dstQueue.some(
+        (q) =>
+          (q.table_name === "subjects" && q.record_id === victim.id) ||
+          ((q.table_name === "subject_enrollments" ||
+            q.table_name === "timetable_slots") &&
+            q.payload?.subject_id === victim.id)
+      )
+    ).toBe(false);
+  });
+
+  it("routes deleteArchivedSubjectWithSync and queued subject deletes through delete_archived_subject_permanently RPC", async () => {
+    const testDb = createTempDb("subj_perm_delete_rpc");
+    await seedDatabaseWithSample(testDb, "2026-12-14");
+
+    const subj = await upsertSubject(
+      {
+        semester_id: "sem-3",
+        class_id: "cls-sem-3-ba-general",
+        name: "Temp Elective",
+        is_elective: false,
+        elective_student_ids: [],
+        created_by_user_id: "user-creator-1",
+        faculty_name: "Prof. Creator",
+      },
+      testDb
+    );
+    await setMasterItemArchived("subjects", subj.id, true, "Prof. Creator", testDb);
+
+    const rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
+    let rpcError: { message: string } | null = null;
+    const mockClient = {
+      rpc: async (fn: string, args: Record<string, unknown>) => {
+        rpcCalls.push({ fn, args });
+        if (rpcError) return { data: null, error: rpcError };
+        return {
+          data: {
+            ok: true,
+            tombstone: {
+              id: `subjects__${args.p_subject_id}`,
+              table_name: "subjects",
+              record_id: args.p_subject_id,
+              deleted_by: "admin0",
+              deleted_at: "2026-12-14T18:40:00.000Z",
+            },
+          },
+          error: null,
+        };
+      },
+      from: () => ({
+        upsert: async () => ({ error: null }),
+        delete: () => {
+          throw new Error("subjects delete must use RPC, not direct DELETE");
+        },
+      }),
+    } as unknown as SupabaseClient;
+
+    // Server refusal aborts local deletion
+    rpcError = {
+      message: "Only an administrator or the faculty member who created this subject can permanently delete it.",
+    };
+    await expect(
+      deleteArchivedSubjectWithSync(
+        {
+          subjectId: subj.id,
+          confirmName: "Temp Elective",
+          deletedBy: "admin0",
+          currentUserId: "user-admin",
+          isAdmin: true,
+        },
+        { clientOverride: mockClient, database: testDb }
+      )
+    ).rejects.toThrow(/administrator or the faculty member who created/i);
+    expect(await testDb.subjects.get(subj.id)).toBeTruthy();
+
+    // Server success deletes locally and records tombstone without queueing another delete
+    rpcError = null;
+    await deleteArchivedSubjectWithSync(
+      {
+        subjectId: subj.id,
+        confirmName: "Temp Elective",
+        deletedBy: "admin0",
+        currentUserId: "user-admin",
+        isAdmin: true,
+      },
+      { clientOverride: mockClient, database: testDb }
+    );
+    expect(rpcCalls.at(-1)).toEqual({
+      fn: "delete_archived_subject_permanently",
+      args: { p_subject_id: subj.id, p_confirm_name: "Temp Elective" },
+    });
+    expect(await testDb.subjects.get(subj.id)).toBeUndefined();
+    expect(await testDb.deletion_tombstones.get(`subjects__${subj.id}`)).toBeTruthy();
+
+    // Queued offline subject delete routes through RPC in pushPendingQueue
+    const queuedSubj = await upsertSubject(
+      {
+        semester_id: "sem-3",
+        class_id: "cls-sem-3-ba-general",
+        name: "Queued Temp Subject",
+        is_elective: false,
+        elective_student_ids: [],
+        created_by_user_id: "user-creator-1",
+        faculty_name: "Prof. Creator",
+      },
+      testDb
+    );
+    await setMasterItemArchived("subjects", queuedSubj.id, true, "Prof. Creator", testDb);
+    await permanentlyDeleteArchivedSubjectLocal(
+      {
+        subjectId: queuedSubj.id,
+        confirmName: "Queued Temp Subject",
+        deletedBy: "Prof. Creator",
+        currentUserId: "user-creator-1",
+        isAdmin: false,
+        enqueueForSync: true,
+      },
+      testDb
+    );
+    const pushRes = await pushPendingQueue(mockClient, testDb);
+    expect(pushRes.failedCount).toBe(0);
+    expect(rpcCalls.at(-1)).toEqual({
+      fn: "delete_archived_subject_permanently",
+      args: { p_subject_id: queuedSubj.id, p_confirm_name: "Queued Temp Subject" },
+    });
   });
 });

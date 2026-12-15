@@ -514,7 +514,7 @@ export function ManageStudentsTab({
                 : "No students match your search."}
             </p>
             <p className="text-[12.5px] text-[#64748B] mt-1">
-              Use + Add New Student below or Bulk CSV in the top-right corner.
+              Use + Add Student below or Import Excel in the top-right corner.
             </p>
           </div>
         ) : (

@@ -544,6 +544,7 @@ create table if not exists public.subjects (
   enrollment_mode text not null default 'class' check (enrollment_mode in ('class', 'custom')),
   assigned_faculty_name text not null default '',
   assigned_faculty_user_id uuid references public.faculty_profiles(id) on delete set null,
+  created_by_user_id uuid references public.faculty_profiles(id) on delete set null,
   is_elective boolean not null default false,
   elective_student_ids jsonb not null default '[]'::jsonb,
   sort_order integer not null default 0,
@@ -559,6 +560,7 @@ alter table public.subjects add column if not exists paper_type text not null de
 alter table public.subjects add column if not exists enrollment_mode text not null default 'class';
 alter table public.subjects add column if not exists assigned_faculty_name text not null default '';
 alter table public.subjects add column if not exists assigned_faculty_user_id uuid references public.faculty_profiles(id) on delete set null;
+alter table public.subjects add column if not exists created_by_user_id uuid references public.faculty_profiles(id) on delete set null;
 
 do $$
 begin
@@ -602,6 +604,37 @@ create index if not exists idx_subjects_paper_type
 create index if not exists idx_subjects_assigned_faculty_user
   on public.subjects (assigned_faculty_user_id)
   where assigned_faculty_user_id is not null;
+
+create index if not exists idx_subjects_created_by_user
+  on public.subjects (created_by_user_id)
+  where created_by_user_id is not null;
+
+create or replace function private.guard_subject_creator()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if tg_op = 'INSERT' then
+    if (select auth.uid()) is not null then
+      new.created_by_user_id := (select auth.uid());
+    end if;
+  elsif tg_op = 'UPDATE' then
+    if (select auth.uid()) is not null then
+      new.created_by_user_id := old.created_by_user_id;
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+revoke execute on function private.guard_subject_creator() from public, anon;
+
+drop trigger if exists guard_subject_creator on public.subjects;
+create trigger guard_subject_creator
+  before insert or update on public.subjects
+  for each row execute function private.guard_subject_creator();
 
 create table if not exists public.periods (
   id text primary key,
@@ -781,12 +814,18 @@ create index if not exists idx_locked_months_updated on public.locked_months (up
 -- 2b. Deletion Tombstones (replicate permanent deletes cleanly to offline devices)
 create table if not exists public.deletion_tombstones (
   id text primary key, -- deterministic: `${table_name}__${record_id}`
-  table_name text not null check (table_name in ('students')),
+  table_name text not null check (table_name in ('students', 'subjects')),
   record_id text not null,
   deleted_by text not null default 'Admin',
   deleted_at timestamptz not null default now(),
   server_updated_at timestamptz not null default now()
 );
+
+alter table public.deletion_tombstones
+  drop constraint if exists deletion_tombstones_table_name_check;
+alter table public.deletion_tombstones
+  add constraint deletion_tombstones_table_name_check
+  check (table_name in ('students', 'subjects'));
 
 create unique index if not exists idx_deletion_tombstones_target_unique
   on public.deletion_tombstones (table_name, record_id);
@@ -919,8 +958,117 @@ $$;
 revoke all on function public.delete_archived_student_permanently(text, text) from public, anon;
 grant execute on function public.delete_archived_student_permanently(text, text) to authenticated;
 
+-- Atomic permanent delete RPC for archived subjects with zero attendance registers
+-- (Active Admin or the subject's creator only).
+create or replace function public.delete_archived_subject_permanently(
+  p_subject_id text,
+  p_confirm_name text
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  subj public.subjects%rowtype;
+  existing_tombstone public.deletion_tombstones%rowtype;
+  session_count bigint := 0;
+  actor_name text := 'Faculty';
+  tombstone_id text := 'subjects__' || trim(coalesce(p_subject_id, ''));
+  saved_tombstone public.deletion_tombstones%rowtype;
+begin
+  if not (select private.is_active_faculty()) then
+    raise exception 'Only active faculty members can permanently delete archived subjects.';
+  end if;
+
+  if trim(coalesce(p_subject_id, '')) = '' then
+    raise exception 'Subject ID is required.';
+  end if;
+
+  select * into subj
+  from public.subjects
+  where id = p_subject_id
+  for update;
+
+  if not found then
+    select * into existing_tombstone
+    from public.deletion_tombstones
+    where table_name = 'subjects'
+      and record_id = p_subject_id;
+    if found then
+      return jsonb_build_object(
+        'ok', true,
+        'already_deleted', true,
+        'tombstone', to_jsonb(existing_tombstone)
+      );
+    end if;
+    raise exception 'Subject not found.';
+  end if;
+
+  if not (
+    (select private.is_admin_faculty())
+    or (
+      subj.created_by_user_id is not null
+      and subj.created_by_user_id = (select auth.uid())
+    )
+  ) then
+    raise exception 'Only an administrator or the faculty member who created this subject can permanently delete it.';
+  end if;
+
+  if subj.is_archived is distinct from true then
+    raise exception 'Archive the subject before permanently deleting it.';
+  end if;
+
+  if lower(trim(coalesce(p_confirm_name, ''))) <> lower(trim(subj.name)) then
+    raise exception 'Confirmation name does not match "%".', subj.name;
+  end if;
+
+  select count(*) into session_count
+  from public.attendance_sessions s
+  where s.subject_id = subj.id;
+
+  if session_count > 0 then
+    raise exception 'Cannot permanently delete: subject has % saved attendance register(s). Keep it archived to preserve history.', session_count;
+  end if;
+
+  select coalesce(nullif(trim(fp.display_name), ''), 'Faculty')
+  into actor_name
+  from public.faculty_profiles fp
+  where fp.id = (select auth.uid());
+
+  delete from public.subject_enrollments se
+  where se.subject_id = subj.id;
+
+  delete from public.timetable_slots ts
+  where ts.subject_id = subj.id;
+
+  insert into public.deletion_tombstones (
+    id, table_name, record_id, deleted_by, deleted_at
+  )
+  values (
+    tombstone_id, 'subjects', subj.id, actor_name, now()
+  )
+  on conflict (table_name, record_id) do update
+  set
+    deleted_by = excluded.deleted_by,
+    deleted_at = now()
+  returning * into saved_tombstone;
+
+  delete from public.subjects where id = subj.id;
+
+  return jsonb_build_object(
+    'ok', true,
+    'already_deleted', false,
+    'tombstone', to_jsonb(saved_tombstone)
+  );
+end;
+$$;
+
+revoke all on function public.delete_archived_subject_permanently(text, text) from public, anon;
+grant execute on function public.delete_archived_subject_permanently(text, text) to authenticated;
+
 -- Strict Row Level Security + server_updated_at triggers/indexes across all 10 synced tables
--- Note: direct DELETE on public.students is revoked; permanent deletion runs exclusively via RPC above.
+-- Note: direct DELETE on public.students and public.subjects is revoked; permanent deletion runs exclusively via RPCs above.
 -- Offline-first month locks are enforced at write time in client DB; server keeps sync open so pre-lock
 -- offline work is never silently stranded in sync_queue.
 do $$
@@ -946,6 +1094,12 @@ begin
       execute format('drop policy if exists "students_select_active" on public.%I; create policy "students_select_active" on public.%I for select to authenticated using ((select private.is_active_faculty()));', tbl, tbl);
       execute format('drop policy if exists "students_insert_active" on public.%I; create policy "students_insert_active" on public.%I for insert to authenticated with check ((select private.is_active_faculty()));', tbl, tbl);
       execute format('drop policy if exists "students_update_active" on public.%I; create policy "students_update_active" on public.%I for update to authenticated using ((select private.is_active_faculty())) with check ((select private.is_active_faculty()));', tbl, tbl);
+    elsif tbl = 'subjects' then
+      execute format('grant select, insert, update on public.%I to authenticated;', tbl);
+      execute format('drop policy if exists "faculty_rw_subjects" on public.%I;', tbl);
+      execute format('drop policy if exists "subjects_select_active" on public.%I; create policy "subjects_select_active" on public.%I for select to authenticated using ((select private.is_active_faculty()));', tbl, tbl);
+      execute format('drop policy if exists "subjects_insert_active" on public.%I; create policy "subjects_insert_active" on public.%I for insert to authenticated with check ((select private.is_active_faculty()));', tbl, tbl);
+      execute format('drop policy if exists "subjects_update_active" on public.%I; create policy "subjects_update_active" on public.%I for update to authenticated using ((select private.is_active_faculty())) with check ((select private.is_active_faculty()));', tbl, tbl);
     else
       execute format('grant select, insert, update, delete on public.%I to authenticated;', tbl);
       execute format(

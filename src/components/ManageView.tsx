@@ -16,8 +16,8 @@ import type {
 } from "@/lib/types";
 import { AppShell } from "./AppShell";
 import { useInstitutionSettings } from "./FacultyModal";
-import { BulkCsvIcon } from "./Icons";
-import { BulkCsvModal } from "./manage/BulkCsvModal";
+import { ImportExcelIcon } from "./Icons";
+import { ImportExcelModal } from "./manage/ImportExcelModal";
 import { ManageArchivedTab } from "./manage/ManageArchivedTab";
 import { ManageCollegeTab } from "./manage/ManageCollegeTab";
 import { ManageListsTab, type ListCategory } from "./manage/ManageListsTab";
@@ -185,8 +185,8 @@ export function ManageView() {
           disabled={activeClasses.length === 0}
           className="utility-chip disabled:opacity-50"
         >
-          <BulkCsvIcon duotone className="w-[15px] h-[15px] text-[#103778]" />
-          <span>Bulk CSV</span>
+          <ImportExcelIcon duotone className="w-[15px] h-[15px] text-[#103778]" />
+          <span>Import Excel</span>
         </button>
       }
       subTabsOverride={SUB_TABS.map((tab) => {
@@ -300,6 +300,8 @@ export function ManageView() {
           canDeleteArchived={
             authState.user?.role === "admin" || authState.user?.role === "hod"
           }
+          currentUserId={authState.user?.id}
+          isAdmin={authState.user?.role === "admin"}
           isOnline={isOnline}
           cloudConfigured={authState.configured}
           onFeedback={showFeedback}
@@ -311,7 +313,7 @@ export function ManageView() {
         />
       )}
 
-      <BulkCsvModal
+      <ImportExcelModal
         open={bulkModalOpen}
         onClose={() => setBulkModalOpen(false)}
         semesters={activeSemesters}
@@ -319,8 +321,12 @@ export function ManageView() {
         students={allStudents}
         defaultClassId={effectiveClassId}
         facultyName={actorName}
-        onImported={(count, className) =>
-          showFeedback(`Imported ${count} students into ${className}.`)
+        onImported={(count, className, skippedCount = 0) =>
+          showFeedback(
+            skippedCount > 0
+              ? `Imported ${count} ${count === 1 ? "student" : "students"} into ${className} (${skippedCount} skipped as already existing).`
+              : `Imported ${count} ${count === 1 ? "student" : "students"} into ${className}.`
+          )
         }
       />
     </AppShell>
