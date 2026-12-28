@@ -9,6 +9,8 @@ const PROJECT_REF = (
 ).trim();
 const ACCESS_TOKEN = (process.env.SUPABASE_ACCESS_TOKEN || "").trim();
 const MIGRATIONS_DIR = path.resolve(process.cwd(), "supabase/migrations");
+const REQUEST_TIMEOUT_MS = 60_000;
+const MIGRATION_LOCK_KEY = 918273645;
 
 if (!PROJECT_REF) {
   console.error("Missing SUPABASE_PROJECT_REF environment variable.");
@@ -27,6 +29,29 @@ function quoteSqlLiteral(value) {
   return `'${String(value).replace(/'/g, "''")}'`;
 }
 
+function stripOuterTransaction(sql) {
+  let trimmed = String(sql).trim();
+  const leadingCommentsAndBegin =
+    /^((?:\s|--[^\r\n]*(?:\r?\n|$)|\/\*[\s\S]*?\*\/)*)begin\s*;\s*/i;
+  const trailingCommitAndComments =
+    /\s*commit\s*;((?:\s|--[^\r\n]*(?:\r?\n|$)|\/\*[\s\S]*?\*\/)*)$/i;
+
+  if (
+    leadingCommentsAndBegin.test(trimmed) &&
+    trailingCommitAndComments.test(trimmed)
+  ) {
+    trimmed = trimmed
+      .replace(leadingCommentsAndBegin, "$1")
+      .replace(trailingCommitAndComments, "$1")
+      .trim();
+  }
+
+  if (trimmed && !trimmed.endsWith(";")) {
+    trimmed = `${trimmed};`;
+  }
+  return trimmed;
+}
+
 async function runSql(query) {
   const res = await fetch(API_URL, {
     method: "POST",
@@ -35,6 +60,7 @@ async function runSql(query) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ query }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
 
   const rawText = await res.text();
@@ -77,12 +103,15 @@ async function main() {
   }
 
   await runSql(`
+    begin;
+    select pg_advisory_xact_lock(${MIGRATION_LOCK_KEY});
     create schema if not exists supabase_migrations;
     create table if not exists supabase_migrations.schema_migrations (
       version text primary key,
       statements text[],
       name text
     );
+    commit;
   `);
 
   const appliedRows = await runSql(
@@ -114,13 +143,19 @@ async function main() {
 
   for (const mig of pending) {
     console.log(`Applying ${mig.file}...`);
-    const sql = readFileSync(mig.fullPath, "utf8");
-    await runSql(sql);
-    await runSql(
-      `insert into supabase_migrations.schema_migrations (version, name)
-       values (${quoteSqlLiteral(mig.version)}, ${quoteSqlLiteral(mig.name)})
-       on conflict (version) do nothing;`
-    );
+    const rawSql = readFileSync(mig.fullPath, "utf8");
+    const bodySql = stripOuterTransaction(rawSql);
+    const atomicQuery = [
+      "begin;",
+      `select pg_advisory_xact_lock(${MIGRATION_LOCK_KEY});`,
+      bodySql,
+      `insert into supabase_migrations.schema_migrations (version, name) values (${quoteSqlLiteral(mig.version)}, ${quoteSqlLiteral(mig.name)}) on conflict (version) do nothing;`,
+      "commit;",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    await runSql(atomicQuery);
     console.log(`Applied ${mig.file}.`);
   }
 

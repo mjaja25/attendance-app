@@ -16,6 +16,7 @@ import {
   getCloudAuthState,
   getIsSyncing,
   getSupabaseClient,
+  refreshLiveCloudProfile,
   subscribeSyncStatus,
   syncBidirectional,
   type CloudAuthState,
@@ -52,6 +53,7 @@ export function AppBootstrapProvider({ children }: { children: ReactNode }) {
   const [swUpdateReady, setSwUpdateReady] = useState(false);
 
   const waitingWorkerRef = useRef<ServiceWorker | null>(null);
+  const swRegistrationRef = useRef<ServiceWorkerRegistration | null>(null);
   const lastSyncAttemptRef = useRef<number>(0);
   const authStatusRef = useRef<CloudAuthState["status"]>("unconfigured");
 
@@ -101,10 +103,11 @@ export function AppBootstrapProvider({ children }: { children: ReactNode }) {
 
     const checkAuthOnFocus = (force = false) => {
       if (typeof navigator !== "undefined" && !navigator.onLine) return;
+      void swRegistrationRef.current?.update().catch(() => undefined);
       const now = Date.now();
       if (!force && now - lastAuthCheck < FOCUS_SYNC_COOLDOWN_MS) return;
       lastAuthCheck = now;
-      void getCloudAuthState({ forceRefresh: true })
+      void refreshLiveCloudProfile()
         .then((st) => {
           if (!active) return;
           applyAuthState(st);
@@ -135,10 +138,16 @@ export function AppBootstrapProvider({ children }: { children: ReactNode }) {
     document.addEventListener("visibilitychange", handleVisibility);
 
     // Register Service Worker once per app session
+    let controllerChangeHandler: (() => void) | null = null;
     if ("serviceWorker" in navigator && process.env.NODE_ENV === "production") {
+      let hadController = Boolean(navigator.serviceWorker.controller);
+      let refreshing = false;
+
       navigator.serviceWorker
         .register("/sw.js")
         .then((reg) => {
+          swRegistrationRef.current = reg;
+          void reg.update().catch(() => undefined);
           if (reg.waiting && navigator.serviceWorker.controller) {
             waitingWorkerRef.current = reg.waiting;
             if (active) setSwUpdateReady(true);
@@ -159,13 +168,19 @@ export function AppBootstrapProvider({ children }: { children: ReactNode }) {
         })
         .catch(() => undefined);
 
-      let refreshing = false;
-      navigator.serviceWorker.addEventListener("controllerchange", () => {
-        if (!refreshing) {
-          refreshing = true;
-          window.location.reload();
-        }
-      });
+      navigator.serviceWorker.addEventListener(
+        "controllerchange",
+        (controllerChangeHandler = () => {
+          if (!hadController) {
+            hadController = true;
+            return;
+          }
+          if (!refreshing) {
+            refreshing = true;
+            window.location.reload();
+          }
+        })
+      );
     }
 
     const unsubSync = subscribeSyncStatus((syncing) => {
@@ -215,6 +230,12 @@ export function AppBootstrapProvider({ children }: { children: ReactNode }) {
       window.removeEventListener("offline", handleOffline);
       window.removeEventListener("focus", handleFocus);
       document.removeEventListener("visibilitychange", handleVisibility);
+      if (controllerChangeHandler && "serviceWorker" in navigator) {
+        navigator.serviceWorker.removeEventListener(
+          "controllerchange",
+          controllerChangeHandler
+        );
+      }
       unsubSync();
       authSub?.data.subscription.unsubscribe();
       unsubMutations();

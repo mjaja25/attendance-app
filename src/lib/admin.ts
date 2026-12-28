@@ -344,13 +344,37 @@ export async function updateFacultyAccount(
     updatePayload.display_name = trimmedDisplayName;
   }
 
-  const { error } = await client
+  const filter = client
     .from("faculty_profiles")
     .update(updatePayload)
-    .eq("id", params.id);
+    .eq("id", params.id) as unknown as {
+    select?: (cols: string) => Promise<{
+      data?: unknown[] | null;
+      count?: number | null;
+      error: { message: string } | null;
+    }>;
+  } & Promise<{
+    data?: unknown[] | null;
+    count?: number | null;
+    error: { message: string } | null;
+  }>;
 
-  if (error) {
-    throw new Error(error.message);
+  const hasSelect = typeof filter.select === "function";
+  const res = hasSelect ? await filter.select!("id") : await filter;
+  if (res.error) {
+    throw new Error(res.error.message);
+  }
+  if (hasSelect) {
+    const affected = Array.isArray(res.data)
+      ? res.data.length
+      : typeof res.count === "number"
+        ? res.count
+        : 0;
+    if (affected === 0) {
+      throw new Error(
+        "Faculty account update was denied or the profile no longer exists."
+      );
+    }
   }
 }
 
@@ -531,9 +555,34 @@ export async function removeSharedDepartment(
     throw new Error("Supabase is not configured.");
   }
 
-  const { error } = await client.from("departments").delete().eq("id", id);
-  if (error) {
-    throw new Error(error.message);
+  const filter = client.from("departments").delete().eq("id", id) as unknown as {
+    select?: (cols: string) => Promise<{
+      data?: unknown[] | null;
+      count?: number | null;
+      error: { message: string } | null;
+    }>;
+  } & Promise<{
+    data?: unknown[] | null;
+    count?: number | null;
+    error: { message: string } | null;
+  }>;
+
+  const hasSelect = typeof filter.select === "function";
+  const res = hasSelect ? await filter.select!("id") : await filter;
+  if (res.error) {
+    throw new Error(res.error.message);
+  }
+  if (hasSelect) {
+    const affected = Array.isArray(res.data)
+      ? res.data.length
+      : typeof res.count === "number"
+        ? res.count
+        : 0;
+    if (affected === 0) {
+      throw new Error(
+        "Department removal was denied or the department no longer exists."
+      );
+    }
   }
 }
 
@@ -588,12 +637,36 @@ export async function removeApprovedFacultyEmail(
   }
 
   const normalized = normalizeApprovedEmail(email);
-  const { error } = await client
+  const filter = client
     .from("approved_faculty_emails")
     .delete()
-    .eq("email", normalized);
+    .eq("email", normalized) as unknown as {
+    select?: (cols: string) => Promise<{
+      data?: unknown[] | null;
+      count?: number | null;
+      error: { message: string } | null;
+    }>;
+  } & Promise<{
+    data?: unknown[] | null;
+    count?: number | null;
+    error: { message: string } | null;
+  }>;
 
-  if (error) {
-    throw new Error(error.message);
+  const hasSelect = typeof filter.select === "function";
+  const res = hasSelect ? await filter.select!("email") : await filter;
+  if (res.error) {
+    throw new Error(res.error.message);
+  }
+  if (hasSelect) {
+    const affected = Array.isArray(res.data)
+      ? res.data.length
+      : typeof res.count === "number"
+        ? res.count
+        : 0;
+    if (affected === 0) {
+      throw new Error(
+        "Approved email removal was denied or the entry no longer exists."
+      );
+    }
   }
 }

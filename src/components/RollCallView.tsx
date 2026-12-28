@@ -2,6 +2,7 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useLiveQuery } from "dexie-react-hooks";
 import {
   Check,
@@ -76,6 +77,7 @@ import { ArchiveIcon, LockMonthIcon, PdfExportIcon } from "./Icons";
 import { InlineFilterStrip, InlineSelectSlot } from "./InlineFilterStrip";
 import { SyncStatusChip } from "./SyncStatusChip";
 import { useAppBootstrap } from "./useAppBootstrap";
+import { useModalA11y } from "./useModalA11y";
 
 const STATUS_BUTTONS: AttendanceStatus[] = ["P", "A", "L"];
 const LEAVE_REASON_PRESETS = [
@@ -148,7 +150,7 @@ const StudentRollRow = memo(function StudentRollRow({
                 {student.name}
               </span>
               {student.is_archived && (
-                <span className="px-1.5 py-0.5 rounded-[4px] bg-[#F6F8FB] border border-[#E5E9F0] text-[10px] font-semibold text-[#64748B] shrink-0">
+                <span className="px-1.5 py-0.5 rounded-[4px] bg-[#F6F8FB] border border-[#E5E9F0] text-[10px] font-semibold text-[#475569] shrink-0">
                   Archived
                 </span>
               )}
@@ -186,7 +188,7 @@ const StudentRollRow = memo(function StudentRollRow({
                         ? "bg-[#FEF5E7] border-[#F5D0A9] text-[#B45309]"
                         : isNoteEditorOpen
                           ? "bg-[#F6F8FB] border-[#103778] text-[#103778]"
-                          : "bg-[#F6F8FB] border-[#E5E9F0] text-[#64748B] hover:border-[#CBD5E1] hover:text-[#1A2233]"
+                          : "bg-[#F6F8FB] border-[#E5E9F0] text-[#475569] hover:border-[#CBD5E1] hover:text-[#1A2233]"
                     }`}
                   >
                     <span className="truncate">
@@ -255,8 +257,9 @@ const StudentRollRow = memo(function StudentRollRow({
                 <button
                   key={preset}
                   type="button"
+                  aria-pressed={selected}
                   onClick={() => onUpdateNote(student.id, preset)}
-                  className={`h-7 px-2 rounded-[4px] border text-[11.5px] font-semibold cursor-pointer transition-colors duration-100 ${
+                  className={`min-h-[36px] px-2.5 rounded-[4px] border text-[11.5px] font-semibold cursor-pointer transition-colors duration-100 ${
                     selected
                       ? "bg-[#B45309] border-[#B45309] text-white"
                       : "bg-white border-[#CBD5E1] text-[#475569] hover:border-[#B45309] hover:text-[#B45309]"
@@ -281,7 +284,7 @@ const StudentRollRow = memo(function StudentRollRow({
               <button
                 type="button"
                 onClick={() => onUpdateNote(student.id, "")}
-                className="h-9 px-2.5 rounded-[4px] bg-white border border-[#CBD5E1] text-[12px] font-semibold text-[#C93636] hover:bg-[#FDECEC] cursor-pointer shrink-0"
+                className="h-10 px-2.5 rounded-[4px] bg-white border border-[#CBD5E1] text-[12px] font-semibold text-[#C93636] hover:bg-[#FDECEC] cursor-pointer shrink-0"
               >
                 Clear
               </button>
@@ -289,7 +292,7 @@ const StudentRollRow = memo(function StudentRollRow({
             <button
               type="button"
               onClick={() => onToggleNoteEditor(student.id)}
-              className="h-9 px-2.5 rounded-[4px] bg-[#103778] text-white text-[12px] font-bold cursor-pointer shrink-0"
+              className="h-10 px-2.5 rounded-[4px] bg-[#103778] text-white text-[12px] font-bold cursor-pointer shrink-0"
             >
               Done
             </button>
@@ -301,6 +304,7 @@ const StudentRollRow = memo(function StudentRollRow({
 });
 
 export function RollCallView() {
+  const router = useRouter();
   const {
     ready,
     isOnline,
@@ -326,8 +330,17 @@ export function RollCallView() {
     {}
   );
   const statusMapRef = useRef<Record<string, AttendanceStatus>>({});
-  statusMapRef.current = statusMap;
+  useEffect(() => {
+    statusMapRef.current = statusMap;
+  }, [statusMap]);
   const [noteMap, setNoteMap] = useState<Record<string, string>>({});
+  const lastLoadedContextRef = useRef<string | null>(null);
+  const lastLoadedRecordsRef = useRef<AttendanceRecord[]>(EMPTY_RECORDS);
+  const [remoteSyncNotice, setRemoteSyncNotice] = useState<{
+    summary: string;
+    applySynced: () => void;
+    keepDraft: () => void;
+  } | null>(null);
   const [editingNoteStudentId, setEditingNoteStudentId] = useState<string | null>(
     null
   );
@@ -357,6 +370,7 @@ export function RollCallView() {
   const [pdfGenerating, setPdfGenerating] = useState(false);
   const [pendingSwitchPrompt, setPendingSwitchPrompt] = useState<{
     description: string;
+    confirmLabel?: string;
     apply: () => void;
   } | null>(null);
   const [toastFeedback, setToastFeedback] = useState<{
@@ -366,6 +380,34 @@ export function RollCallView() {
   } | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const switchPromptModalRef = useRef<HTMLDivElement>(null);
+  const addStudentModalRef = useRef<HTMLDivElement>(null);
+  const addSubjectModalRef = useRef<HTMLDivElement>(null);
+  const archiveSessionModalRef = useRef<HTMLDivElement>(null);
+  const exportPdfModalRef = useRef<HTMLDivElement>(null);
+
+  useModalA11y({
+    open: Boolean(pendingSwitchPrompt),
+    onClose: () => setPendingSwitchPrompt(null),
+    containerRef: switchPromptModalRef,
+  });
+  useModalA11y({
+    open: addModalOpen,
+    onClose: () => setAddModalOpen(false),
+    containerRef: addStudentModalRef,
+  });
+  useModalA11y({
+    open: addSubjectModalOpen,
+    onClose: () => setAddSubjectModalOpen(false),
+    containerRef: addSubjectModalRef,
+  });
+  useModalA11y({
+    open: saveSheetOpen,
+    onClose: () => setSaveSheetOpen(false),
+    containerRef: exportPdfModalRef,
+    disabled: pdfGenerating,
+  });
 
   useEffect(() => {
     return () => {
@@ -633,6 +675,11 @@ export function RollCallView() {
     Boolean(sessionData) && sessionData?.contextKey === queriedContextKey;
 
   const existingSession = isContextReady ? sessionData.existingSession : null;
+  useModalA11y({
+    open: archiveSessionConfirmOpen && Boolean(existingSession),
+    onClose: () => setArchiveSessionConfirmOpen(false),
+    containerRef: archiveSessionModalRef,
+  });
   const existingRecords = isContextReady ? sessionData.existingRecords : EMPTY_RECORDS;
   const allStudents = isContextReady ? sessionData.allStudents : EMPTY_STUDENTS;
   const classStudents = isContextReady ? sessionData.classStudents : EMPTY_STUDENTS;
@@ -824,18 +871,75 @@ export function RollCallView() {
       ? `${sessionData.contextKey}__${existingSession?.id ?? "new"}__${loadedRecordsSignature}`
       : null;
 
-  // Effect 1: Reset statusMap & noteMap only when switching session context or saved session records reload.
+  // Effect 1: Reset statusMap & noteMap when switching context or when clean snapshot reloads; protect unsaved edits against background sync overwrites.
   useEffect(() => {
-    if (!sessionSnapshotKey) return;
+    if (!sessionSnapshotKey || !sessionData) return;
+    const isContextSwitch =
+      lastLoadedContextRef.current !== sessionData.contextKey;
+
+    if (isContextSwitch) {
+      lastLoadedContextRef.current = sessionData.contextKey;
+      lastLoadedRecordsRef.current = existingRecords;
+      setRemoteSyncNotice(null);
+      setStatusMap(buildBaselineStatusMap(effectiveStudents, existingRecords));
+      setNoteMap(buildBaselineNoteMap(effectiveStudents, existingRecords));
+      return;
+    }
+
+    const matchesLatestSnapshot = !hasUnsavedRegisterChanges({
+      students: effectiveStudents,
+      statusMap,
+      noteMap,
+      existingRecords,
+    });
+    if (matchesLatestSnapshot) {
+      lastLoadedRecordsRef.current = existingRecords;
+      setRemoteSyncNotice(null);
+      return;
+    }
+
+    const isDirtyAgainstLoadedBaseline = hasUnsavedRegisterChanges({
+      students: effectiveStudents,
+      statusMap,
+      noteMap,
+      existingRecords: lastLoadedRecordsRef.current,
+    });
+    if (isDirtyAgainstLoadedBaseline) {
+      setRemoteSyncNotice({
+        summary: existingSession
+          ? `Register updated in background (${existingSession.updated_by}). Unsaved local marks preserved.`
+          : "Attendance records changed in background. Unsaved local marks preserved.",
+        applySynced: () => {
+          lastLoadedRecordsRef.current = existingRecords;
+          setStatusMap(buildBaselineStatusMap(effectiveStudents, existingRecords));
+          setNoteMap(buildBaselineNoteMap(effectiveStudents, existingRecords));
+          setRemoteSyncNotice(null);
+        },
+        keepDraft: () => {
+          lastLoadedRecordsRef.current = existingRecords;
+          setRemoteSyncNotice(null);
+        },
+      });
+      return;
+    }
+
+    lastLoadedRecordsRef.current = existingRecords;
+    setRemoteSyncNotice(null);
     setStatusMap(buildBaselineStatusMap(effectiveStudents, existingRecords));
     setNoteMap(buildBaselineNoteMap(effectiveStudents, existingRecords));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionSnapshotKey]);
 
-  // Reset transient filter / remark editor UI whenever switching date, class, subject, or period.
+  // Reset transient filter / search / toast UI whenever switching date, class, subject, or period.
   useEffect(() => {
     setStatusFilter("ALL");
+    setSearchQuery("");
     setEditingNoteStudentId(null);
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToastFeedback(null);
   }, [queriedContextKey]);
 
   // Effect 2: Merge newly added students (e.g. Quick Add) without overwriting unsaved A/L marks or remarks.
@@ -863,6 +967,16 @@ export function RollCallView() {
       }),
     [isLocked, activeSubjectId, effectiveStudents, statusMap, noteMap, existingRecords]
   );
+
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [hasUnsavedChanges]);
 
   // Smart Copy Previous Period: prefers same subject / full roster coverage and flags partial coverage
   const prevPeriodOffer = useMemo(() => {
@@ -1042,6 +1156,21 @@ export function RollCallView() {
     apply();
   };
 
+  const handleGuardedNavigate = useCallback(
+    (href: string, description: string, e?: React.MouseEvent) => {
+      if (!hasUnsavedChanges) return;
+      e?.preventDefault();
+      setPendingSwitchPrompt({
+        description,
+        confirmLabel: "SAVE & CONTINUE",
+        apply: () => {
+          router.push(href);
+        },
+      });
+    },
+    [hasUnsavedChanges, router]
+  );
+
   const handleQuickAddStudent = async (e: React.FormEvent) => {
     e.preventDefault();
     setAddError(null);
@@ -1189,7 +1318,26 @@ export function RollCallView() {
     await persistCurrentRegister();
   };
 
+  const hasClassWiseSession = Boolean(existingSession);
+  const hasDateWiseSessions = useMemo(
+    () => sameDaySessions.some((s) => s.class_id === activeClassId),
+    [sameDaySessions, activeClassId]
+  );
+  const hasPeriodWiseSessions = useMemo(
+    () => sameDaySessions.some((s) => s.period_id === activePeriodId),
+    [sameDaySessions, activePeriodId]
+  );
+  const hasAnyLockedExportSession =
+    hasClassWiseSession || hasDateWiseSessions || hasPeriodWiseSessions;
+
   const handleOpenPdfSheet = async () => {
+    if (isLocked && !hasAnyLockedExportSession) {
+      showToast(
+        "error",
+        "No saved attendance registers on this date to export for a locked month."
+      );
+      return;
+    }
     if (!isLocked && (hasUnsavedChanges || !existingSession)) {
       const ok = await persistCurrentRegister();
       if (!ok) return;
@@ -1261,6 +1409,15 @@ export function RollCallView() {
           );
       }
 
+      if (isLocked && targetSessions.length === 0) {
+        showToast(
+          "error",
+          "No saved register found for that locked export option."
+        );
+        setSaveSheetOpen(false);
+        return;
+      }
+
       const sessionBlocks = await Promise.all(
         targetSessions.map(async (sess) => {
           const recs = await db.attendance_records
@@ -1302,7 +1459,7 @@ export function RollCallView() {
       await generateDailyAttendancePdf({
         mode: exportMode,
         date: selectedDate,
-        settings,
+        settings: { ...settings, faculty_name: actorName },
         semester: activeSem,
         classItem: activeClass,
         subject: activeSubject,
@@ -1340,6 +1497,7 @@ export function RollCallView() {
       facultyModalOpen={facultyModalOpen}
       onFacultyModalOpenChange={setFacultyModalOpen}
       onAuthChanged={() => void refreshAuthState()}
+      onNavigate={(e, href, label) => handleGuardedNavigate(href, label, e)}
       rightUtilityChip={
         <SyncStatusChip
           isOnline={isOnline}
@@ -1381,7 +1539,7 @@ export function RollCallView() {
           label="Subject"
           value={activeSubjectId}
           minWidthClass="sm:flex-[1.25]"
-          slotClassName="rollcall-row2-first col-span-5 sm:order-3"
+          slotClassName="rollcall-row2-first col-span-4 sm:order-3"
           options={subjectsForClass.map((s) => ({
             value: s.id,
             label: formatSubjectOptionLabel(
@@ -1412,7 +1570,7 @@ export function RollCallView() {
             })
           }
         />
-        <div className="inline-filter-slot rollcall-row2-second col-span-4 sm:flex-[0.9] sm:order-5">
+        <div className="inline-filter-slot rollcall-row2-second col-span-5 sm:flex-[0.9] sm:order-5">
           <div className="flex items-center justify-between gap-1 mb-[2px] min-h-[13.2px]">
             <label
               htmlFor="rollcall-date-input"
@@ -1473,8 +1631,9 @@ export function RollCallView() {
               <div className="inline-flex border border-[#E5E9F0] rounded-[4px] overflow-hidden bg-white">
                 <button
                   type="button"
+                  aria-pressed={scheduleScope === "mine"}
                   onClick={() => setScheduleScope("mine")}
-                  className={`px-2 py-0.5 text-[10.5px] font-bold cursor-pointer ${
+                  className={`min-h-[36px] px-2.5 text-[11px] font-bold cursor-pointer ${
                     scheduleScope === "mine"
                       ? "bg-[#103778] text-white"
                       : "text-[#475569]"
@@ -1484,8 +1643,9 @@ export function RollCallView() {
                 </button>
                 <button
                   type="button"
+                  aria-pressed={scheduleScope === "all"}
                   onClick={() => setScheduleScope("all")}
-                  className={`px-2 py-0.5 text-[10.5px] font-bold cursor-pointer ${
+                  className={`min-h-[36px] px-2.5 text-[11px] font-bold cursor-pointer ${
                     scheduleScope === "all"
                       ? "bg-[#103778] text-white"
                       : "text-[#475569]"
@@ -1525,7 +1685,7 @@ export function RollCallView() {
                       saved
                         ? isSelected
                           ? "bg-[#6EE7B7]"
-                          : "bg-[#3CB381]"
+                          : "bg-[#1E7E57]"
                         : isSelected
                           ? "bg-[#FCD34D]"
                           : "bg-[#B45309]"
@@ -1555,7 +1715,7 @@ export function RollCallView() {
               isLocked
                 ? "bg-[#C93636]"
                 : existingSession && !hasUnsavedChanges
-                  ? "bg-[#3CB381]"
+                  ? "bg-[#1E7E57]"
                   : "bg-[#B45309]"
             }`}
             title={
@@ -1571,7 +1731,7 @@ export function RollCallView() {
           </span>
           <span className="inline-flex items-center gap-1 font-medium whitespace-nowrap">
             <span className="hidden sm:inline text-[#CBD5E1]">•</span>
-            <span className="w-[5px] h-[5px] sm:w-[6px] sm:h-[6px] rounded-full bg-[#3CB381]" />
+            <span className="w-[5px] h-[5px] sm:w-[6px] sm:h-[6px] rounded-full bg-[#1E7E57]" />
             P {liveTally.present}
           </span>
           <span className="inline-flex items-center gap-1 whitespace-nowrap">
@@ -1589,7 +1749,7 @@ export function RollCallView() {
                   : "border-transparent font-medium hover:text-[#C93636]"
               }`}
             >
-              <span className="w-[5px] h-[5px] sm:w-[6px] sm:h-[6px] rounded-full bg-[#E14C4C]" />
+              <span className="w-[5px] h-[5px] sm:w-[6px] sm:h-[6px] rounded-full bg-[#C93636]" />
               A {liveTally.absent}
             </button>
           </span>
@@ -1616,11 +1776,14 @@ export function RollCallView() {
             <span className="hidden sm:inline text-[#CBD5E1]">•</span>
             <span
               style={{
-                color: !existingSession && activeSubjectId
-                  ? "#B45309"
-                  : liveTally.isShortage
-                    ? "#C93636"
-                    : "#1E7E57",
+                color:
+                  effectiveStudents.length === 0
+                    ? "#64748B"
+                    : liveTally.isShortage
+                      ? "#C93636"
+                      : !existingSession && activeSubjectId
+                        ? "#B45309"
+                        : "#1E7E57",
               }}
             >
               {effectiveStudents.length > 0
@@ -1636,7 +1799,7 @@ export function RollCallView() {
           onClick={() => setToolsOpen((v) => !v)}
           aria-expanded={toolsOpen}
           aria-label="Toggle student search and quick tools"
-          className={`w-[30px] h-[30px] shrink-0 rounded-[4px] border inline-flex items-center justify-center cursor-pointer transition-colors duration-100 ${
+          className={`w-10 h-10 shrink-0 rounded-[4px] border inline-flex items-center justify-center cursor-pointer transition-colors duration-100 ${
             toolsOpen
               ? "border-[#103778] bg-[#F6F8FB] text-[#103778]"
               : "border-[#E5E9F0] bg-[#F6F8FB] text-[#475569] hover:border-[#CBD5E1]"
@@ -1649,7 +1812,7 @@ export function RollCallView() {
       {/* 3px Live Turnout Segmented Hairline (zero layout shift) */}
       <div className="turnout-bar hairline-b" aria-hidden="true">
         <span
-          className="turnout-bar-segment bg-[#3CB381]"
+          className="turnout-bar-segment bg-[#1E7E57]"
           style={{ width: `${presentBarPct}%` }}
         />
         <span
@@ -1657,7 +1820,7 @@ export function RollCallView() {
           style={{ width: `${leaveBarPct}%` }}
         />
         <span
-          className="turnout-bar-segment bg-[#E14C4C]"
+          className="turnout-bar-segment bg-[#C93636]"
           style={{ width: `${absentBarPct}%` }}
         />
       </div>
@@ -1688,7 +1851,7 @@ export function RollCallView() {
       {toolsOpen && (
         <div className="px-4 py-2.5 bg-[#F6F8FB] hairline-b flex flex-wrap items-center gap-2">
           <div className="relative flex-1 min-w-[190px]">
-            <Search className="w-3.5 h-3.5 text-[#94A3B8] absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <Search className="w-3.5 h-3.5 text-[#64748B] absolute left-2.5 top-1/2 -translate-y-1/2" />
             <input
               id="rollcall-search-input"
               name="rollcall_search"
@@ -1697,14 +1860,14 @@ export function RollCallView() {
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search roll or name..."
-              className="w-full h-9 pl-8 pr-8 text-[16px] md:text-[13px] bg-white border border-[#CBD5E1] rounded-[4px] text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
+              className="w-full h-10 pl-8 pr-10 text-[16px] md:text-[13px] bg-white border border-[#CBD5E1] rounded-[4px] text-[#1A2233] placeholder:text-[#64748B] focus:outline-none focus:border-[#103778]"
             />
             {searchQuery && (
               <button
                 type="button"
                 onClick={() => setSearchQuery("")}
                 aria-label="Clear search"
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-[#64748B] hover:text-[#1A2233] cursor-pointer"
+                className="absolute right-0 top-1/2 -translate-y-1/2 w-10 h-10 inline-flex items-center justify-center text-[#64748B] hover:text-[#1A2233] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1715,7 +1878,7 @@ export function RollCallView() {
             type="button"
             disabled={isLocked || effectiveStudents.length === 0}
             onClick={handleMarkAllPresent}
-            className="h-9 px-2.5 rounded-[4px] bg-white border border-[#CBD5E1] text-[12px] font-semibold text-[#1A2233] hover:bg-[#F8FAFC] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            className="h-10 px-2.5 rounded-[4px] bg-white border border-[#CBD5E1] text-[12px] font-semibold text-[#1A2233] hover:bg-[#F8FAFC] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
             <CheckCheck className="w-3.5 h-3.5 text-[#1E7E57]" />
             Mark All P
@@ -1728,7 +1891,7 @@ export function RollCallView() {
               setAddError(null);
               setAddModalOpen(true);
             }}
-            className="h-9 px-2.5 rounded-[4px] bg-white border border-[#CBD5E1] text-[12px] font-semibold text-[#103778] hover:bg-[#F8FAFC] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            className="h-10 px-2.5 rounded-[4px] bg-white border border-[#CBD5E1] text-[12px] font-semibold text-[#103778] hover:bg-[#F8FAFC] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
           >
             <Plus className="w-3.5 h-3.5" />
             Add Student
@@ -1736,7 +1899,14 @@ export function RollCallView() {
 
           <Link
             href={`/manage?tab=lists&list=subjects&sem=${encodeURIComponent(activeSemId)}&class=${encodeURIComponent(activeClassId)}`}
-            className="h-9 px-2 inline-flex items-center text-[12px] font-semibold text-[#64748B] hover:text-[#103778]"
+            onClick={(e) =>
+              handleGuardedNavigate(
+                `/manage?tab=lists&list=subjects&sem=${encodeURIComponent(activeSemId)}&class=${encodeURIComponent(activeClassId)}`,
+                "open Manage Lists",
+                e
+              )
+            }
+            className="h-10 px-2 inline-flex items-center text-[12px] font-semibold text-[#64748B] hover:text-[#103778]"
           >
             + Edit Lists
           </Link>
@@ -1752,9 +1922,40 @@ export function RollCallView() {
             {monthLockRecord.class_id === "ALL" ? " (all classes)" : ""} by{" "}
             {monthLockRecord.locked_by} — Read-only view.
           </span>
-          <Link href="/monthly" className="underline shrink-0">
+          <Link
+            href="/monthly"
+            onClick={(e) => handleGuardedNavigate("/monthly", "open Monthly", e)}
+            className="underline shrink-0"
+          >
             Unlock
           </Link>
+        </div>
+      )}
+
+      {!isLocked && remoteSyncNotice && (
+        <div
+          role="status"
+          className="px-3 sm:px-4 py-2 bg-[#DCE6F7] hairline-b flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#103778]"
+        >
+          <span className="font-semibold min-w-0 flex-1">
+            {remoteSyncNotice.summary}
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={remoteSyncNotice.applySynced}
+              className="min-h-[36px] px-2.5 rounded-[4px] bg-[#103778] text-white text-[11.5px] font-bold cursor-pointer"
+            >
+              Load Synced
+            </button>
+            <button
+              type="button"
+              onClick={remoteSyncNotice.keepDraft}
+              className="min-h-[36px] px-2.5 rounded-[4px] bg-white border border-[#CBD5E1] text-[11.5px] font-semibold text-[#1A2233] cursor-pointer"
+            >
+              Keep Draft
+            </button>
+          </div>
         </div>
       )}
 
@@ -1774,7 +1975,7 @@ export function RollCallView() {
                 setSelectedSubjectId(blockingConflict.session.subject_id);
               })
             }
-            className="h-7 px-2.5 rounded-[4px] bg-white border border-[#C93636] text-[11.5px] font-bold text-[#C93636] hover:bg-[#FADADA] cursor-pointer shrink-0"
+            className="min-h-[36px] px-2.5 rounded-[4px] bg-white border border-[#C93636] text-[11.5px] font-bold text-[#C93636] hover:bg-[#FADADA] cursor-pointer shrink-0"
           >
             Open Existing
           </button>
@@ -1807,7 +2008,7 @@ export function RollCallView() {
             <button
               type="button"
               onClick={() => setArchiveSessionConfirmOpen(true)}
-              className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#64748B] hover:text-[#C93636] cursor-pointer"
+              className="min-h-[36px] px-1.5 -my-1.5 inline-flex items-center gap-1 text-[11px] font-semibold text-[#64748B] hover:text-[#C93636] cursor-pointer"
               title="Archive mistakenly saved session (recoverable in Manage → Archived)"
             >
               <ArchiveIcon duotone={false} className="w-3.5 h-3.5" />
@@ -1825,6 +2026,13 @@ export function RollCallView() {
           {getSubjectEnrollmentMode(activeSubject) === "custom" && (
             <Link
               href={`/manage?tab=lists&list=subjects&sem=${encodeURIComponent(activeSemId)}&class=${encodeURIComponent(activeClassId)}`}
+              onClick={(e) =>
+                handleGuardedNavigate(
+                  `/manage?tab=lists&list=subjects&sem=${encodeURIComponent(activeSemId)}&class=${encodeURIComponent(activeClassId)}`,
+                  "open Manage Lists",
+                  e
+                )
+              }
               className="text-[#103778] font-semibold shrink-0 underline"
             >
               Roster ({effectiveStudents.length})
@@ -1847,7 +2055,7 @@ export function RollCallView() {
             <button
               type="button"
               onClick={handleApplyPrevPeriod}
-              className="h-7 px-2.5 rounded-[4px] bg-white border border-[#103778] text-[11.5px] font-bold text-[#103778] hover:bg-[#DCE6F7]/40 cursor-pointer"
+              className="min-h-[36px] px-2.5 rounded-[4px] bg-white border border-[#103778] text-[11.5px] font-bold text-[#103778] hover:bg-[#DCE6F7]/40 cursor-pointer"
             >
               Apply
             </button>
@@ -1860,7 +2068,7 @@ export function RollCallView() {
                 }))
               }
               aria-label="Dismiss copy previous period prompt"
-              className="w-7 h-7 inline-flex items-center justify-center text-[#64748B] hover:text-[#1A2233] cursor-pointer"
+              className="w-10 h-10 -my-1 inline-flex items-center justify-center text-[#64748B] hover:text-[#1A2233] cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -1878,7 +2086,7 @@ export function RollCallView() {
             type="button"
             onClick={() => setErrorBanner(null)}
             aria-label="Dismiss error"
-            className="text-[#C93636] cursor-pointer"
+            className="w-10 h-10 -mr-2 inline-flex items-center justify-center text-[#C93636] cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -1904,7 +2112,14 @@ export function RollCallView() {
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
               <Link
                 href={`/manage?tab=lists&list=classes&sem=${encodeURIComponent(activeSemId)}`}
-                className="h-9 px-3 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold inline-flex items-center"
+                onClick={(e) =>
+                  handleGuardedNavigate(
+                    `/manage?tab=lists&list=classes&sem=${encodeURIComponent(activeSemId)}`,
+                    "open Manage Lists",
+                    e
+                  )
+                }
+                className="h-10 px-3 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold inline-flex items-center"
               >
                 Add Class in Manage
               </Link>
@@ -1934,13 +2149,20 @@ export function RollCallView() {
                     setNewSubjDept(activeClass?.department_name || settings.department_name || "");
                     setAddSubjectModalOpen(true);
                   }}
-                  className="h-9 px-3 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                  className="h-10 px-3 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold inline-flex items-center gap-1 cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" /> Add Subject
                 </button>
                 <Link
                   href={`/manage?tab=lists&list=subjects&sem=${encodeURIComponent(activeSemId)}&class=${encodeURIComponent(activeClassId)}`}
-                  className="utility-chip h-9 px-3"
+                  onClick={(e) =>
+                    handleGuardedNavigate(
+                      `/manage?tab=lists&list=subjects&sem=${encodeURIComponent(activeSemId)}&class=${encodeURIComponent(activeClassId)}`,
+                      "open Manage Lists",
+                      e
+                    )
+                  }
+                  className="utility-chip h-10 px-3"
                 >
                   Manage Lists
                 </Link>
@@ -1952,7 +2174,7 @@ export function RollCallView() {
                     setAddModalOpen(true);
                   }}
                   disabled={!activeClassId}
-                  className="utility-chip h-9 px-3"
+                  className="utility-chip h-10 px-3"
                 >
                   <Plus className="w-3.5 h-3.5" /> Add Student
                 </button>
@@ -1978,7 +2200,7 @@ export function RollCallView() {
                     {student.roll_no}
                   </div>
                 </div>
-                <span className="text-[11px] font-semibold text-[#94A3B8] shrink-0">
+                <span className="text-[11px] font-semibold text-[#64748B] shrink-0">
                   Preview
                 </span>
               </div>
@@ -2013,19 +2235,31 @@ export function RollCallView() {
                 <button
                   type="button"
                   onClick={async () => {
-                    await seedStarterMasterData(db, { enqueueForSync: false });
-                    showToast(
-                      "success",
-                      "Starter lists restored (Sem I–VIII, 7 classes per sem, Periods P1–P5)."
-                    );
+                    try {
+                      await seedStarterMasterData(db, { enqueueForSync: false });
+                      showToast(
+                        "success",
+                        "Starter lists restored (Sem I–VIII, 7 classes per sem, Periods P1–P5)."
+                      );
+                    } catch (err) {
+                      showToast(
+                        "error",
+                        err instanceof Error
+                          ? err.message
+                          : "Could not restore starter lists."
+                      );
+                    }
                   }}
-                  className="h-9 px-3 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold inline-flex items-center cursor-pointer"
+                  className="h-10 px-3 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold inline-flex items-center cursor-pointer"
                 >
                   Load Starter Lists
                 </button>
                 <Link
                   href="/manage?tab=lists"
-                  className="utility-chip h-9 px-3"
+                  onClick={(e) =>
+                    handleGuardedNavigate("/manage?tab=lists", "open Manage", e)
+                  }
+                  className="utility-chip h-10 px-3"
                 >
                   Set Up Manually
                 </Link>
@@ -2033,7 +2267,7 @@ export function RollCallView() {
                   <button
                     type="button"
                     onClick={() => setFacultyModalOpen(true)}
-                    className="utility-chip h-9 px-3"
+                    className="utility-chip h-10 px-3"
                   >
                     Sign In to Cloud
                   </button>
@@ -2044,7 +2278,14 @@ export function RollCallView() {
                 {getSubjectEnrollmentMode(activeSubject) === "custom" ? (
                   <Link
                     href={`/manage?tab=lists&list=subjects&sem=${encodeURIComponent(activeSemId)}&class=${encodeURIComponent(activeClassId)}`}
-                    className="h-9 px-3 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold inline-flex items-center"
+                    onClick={(e) =>
+                      handleGuardedNavigate(
+                        `/manage?tab=lists&list=subjects&sem=${encodeURIComponent(activeSemId)}&class=${encodeURIComponent(activeClassId)}`,
+                        "open Manage Lists",
+                        e
+                      )
+                    }
+                    className="h-10 px-3 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold inline-flex items-center"
                   >
                     Enroll Students
                   </Link>
@@ -2053,14 +2294,21 @@ export function RollCallView() {
                     type="button"
                     onClick={() => setAddModalOpen(true)}
                     disabled={!activeClassId}
-                    className="utility-chip"
+                    className="utility-chip h-10 px-3"
                   >
                     <Plus className="w-3.5 h-3.5" /> Add Student
                   </button>
                 )}
                 <Link
                   href={`/manage?tab=students&sem=${encodeURIComponent(activeSemId)}&class=${encodeURIComponent(activeClassId)}`}
-                  className="utility-chip"
+                  onClick={(e) =>
+                    handleGuardedNavigate(
+                      `/manage?tab=students&sem=${encodeURIComponent(activeSemId)}&class=${encodeURIComponent(activeClassId)}`,
+                      "open Manage Students",
+                      e
+                    )
+                  }
+                  className="utility-chip h-10 px-3"
                 >
                   Open Manage
                 </Link>
@@ -2128,7 +2376,7 @@ export function RollCallView() {
                     setToastFeedback(null);
                     undo?.();
                   }}
-                  className="font-bold text-[#103778] underline cursor-pointer shrink-0"
+                  className="min-h-[36px] px-1.5 -my-1.5 font-bold text-[#103778] underline cursor-pointer shrink-0 inline-flex items-center"
                 >
                   Undo
                 </button>
@@ -2142,7 +2390,7 @@ export function RollCallView() {
                   setToastFeedback(null);
                 }}
                 aria-label="Dismiss notification"
-                className="text-[#475569] hover:text-[#1A2233] cursor-pointer shrink-0"
+                className="w-9 h-9 -my-1.5 -mr-1.5 inline-flex items-center justify-center text-[#475569] hover:text-[#1A2233] cursor-pointer shrink-0"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -2191,7 +2439,8 @@ export function RollCallView() {
               pdfGenerating ||
               !activeSubjectId ||
               Boolean(blockingConflict) ||
-              effectiveStudents.length === 0
+              effectiveStudents.length === 0 ||
+              (isLocked && !hasAnyLockedExportSession)
             }
             data-loading={pdfGenerating ? "true" : undefined}
             className="btn-navy-outline btn-progress-sweep basis-[32%] shrink-0 px-3"
@@ -2212,6 +2461,8 @@ export function RollCallView() {
           onClick={() => setPendingSwitchPrompt(null)}
         >
           <div
+            ref={switchPromptModalRef}
+            tabIndex={-1}
             className="modal-panel w-full sm:max-w-[400px] p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
             onClick={(e) => e.stopPropagation()}
           >
@@ -2242,7 +2493,9 @@ export function RollCallView() {
                 }}
                 className="btn-navy-cta h-10"
               >
-                {saving ? "SAVING..." : "SAVE & SWITCH"}
+                {saving
+                  ? "SAVING..."
+                  : (pendingSwitchPrompt.confirmLabel ?? "SAVE & SWITCH")}
               </button>
               <div className="flex gap-2">
                 <button
@@ -2279,6 +2532,8 @@ export function RollCallView() {
           onClick={() => setAddModalOpen(false)}
         >
           <div
+            ref={addStudentModalRef}
+            tabIndex={-1}
             className="modal-panel w-full sm:max-w-[400px] p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
             onClick={(e) => e.stopPropagation()}
           >
@@ -2394,6 +2649,8 @@ export function RollCallView() {
           onClick={() => setAddSubjectModalOpen(false)}
         >
           <div
+            ref={addSubjectModalRef}
+            tabIndex={-1}
             className="modal-panel w-full sm:max-w-[420px] p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
             onClick={(e) => e.stopPropagation()}
           >
@@ -2421,10 +2678,14 @@ export function RollCallView() {
 
             <form onSubmit={handleQuickAddSubject} className="pt-3 space-y-3">
               <div>
-                <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                <label
+                  htmlFor="quick-subj-name"
+                  className="block text-[12px] font-semibold text-[#475569] mb-1"
+                >
                   Subject Name
                 </label>
                 <input
+                  id="quick-subj-name"
                   type="text"
                   required
                   value={newSubjName}
@@ -2436,10 +2697,14 @@ export function RollCallView() {
 
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
-                  <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                  <label
+                    htmlFor="quick-subj-code"
+                    className="block text-[12px] font-semibold text-[#475569] mb-1"
+                  >
                     Paper Code
                   </label>
                   <input
+                    id="quick-subj-code"
                     type="text"
                     value={newSubjCode}
                     onChange={(e) => setNewSubjCode(e.target.value)}
@@ -2448,10 +2713,14 @@ export function RollCallView() {
                   />
                 </div>
                 <div>
-                  <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                  <label
+                    htmlFor="quick-subj-type"
+                    className="block text-[12px] font-semibold text-[#475569] mb-1"
+                  >
                     Paper Type
                   </label>
                   <select
+                    id="quick-subj-type"
                     value={newSubjType}
                     onChange={(e) => {
                       const nextType = e.target.value as SubjectPaperType;
@@ -2471,10 +2740,14 @@ export function RollCallView() {
               </div>
 
               <div>
-                <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                <label
+                  htmlFor="quick-subj-dept"
+                  className="block text-[12px] font-semibold text-[#475569] mb-1"
+                >
                   Department (Optional)
                 </label>
                 <select
+                  id="quick-subj-dept"
                   value={newSubjDept}
                   onChange={(e) => setNewSubjDept(e.target.value)}
                   className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233]"
@@ -2554,6 +2827,8 @@ export function RollCallView() {
           onClick={() => setArchiveSessionConfirmOpen(false)}
         >
           <div
+            ref={archiveSessionModalRef}
+            tabIndex={-1}
             className="modal-panel w-full sm:max-w-[400px] p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
             onClick={(e) => e.stopPropagation()}
           >
@@ -2596,9 +2871,13 @@ export function RollCallView() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="export-daily-title"
-          onClick={() => setSaveSheetOpen(false)}
+          onClick={() => {
+            if (!pdfGenerating) setSaveSheetOpen(false);
+          }}
         >
           <div
+            ref={exportPdfModalRef}
+            tabIndex={-1}
             className="modal-panel w-full sm:max-w-[420px] p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
             onClick={(e) => e.stopPropagation()}
           >
@@ -2622,9 +2901,10 @@ export function RollCallView() {
               </div>
               <button
                 type="button"
+                disabled={pdfGenerating}
                 onClick={() => setSaveSheetOpen(false)}
                 aria-label="Close export options"
-                className="w-10 h-10 inline-flex items-center justify-center text-[#475569] cursor-pointer"
+                className="w-10 h-10 inline-flex items-center justify-center text-[#475569] cursor-pointer disabled:opacity-50"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -2633,7 +2913,7 @@ export function RollCallView() {
             <div className="py-3 space-y-2">
               <button
                 type="button"
-                disabled={pdfGenerating}
+                disabled={pdfGenerating || (isLocked && !hasClassWiseSession)}
                 data-loading={pdfGenerating ? "true" : undefined}
                 onClick={() => handleExportDailyPdf("class-wise")}
                 className="btn-progress-sweep w-full px-3 py-2.5 rounded-[4px] border border-[#E5E9F0] bg-[#F6F8FB] hover:border-[#CBD5E1] flex items-center justify-between text-left cursor-pointer disabled:opacity-60"
@@ -2651,7 +2931,7 @@ export function RollCallView() {
 
               <button
                 type="button"
-                disabled={pdfGenerating}
+                disabled={pdfGenerating || (isLocked && !hasDateWiseSessions)}
                 data-loading={pdfGenerating ? "true" : undefined}
                 onClick={() => handleExportDailyPdf("date-wise")}
                 className="btn-progress-sweep w-full px-3 py-2.5 rounded-[4px] border border-[#E5E9F0] bg-[#F6F8FB] hover:border-[#CBD5E1] flex items-center justify-between text-left cursor-pointer disabled:opacity-60"
@@ -2670,7 +2950,7 @@ export function RollCallView() {
 
               <button
                 type="button"
-                disabled={pdfGenerating}
+                disabled={pdfGenerating || (isLocked && !hasPeriodWiseSessions)}
                 data-loading={pdfGenerating ? "true" : undefined}
                 onClick={() => handleExportDailyPdf("period-wise")}
                 className="btn-progress-sweep w-full px-3 py-2.5 rounded-[4px] border border-[#E5E9F0] bg-[#F6F8FB] hover:border-[#CBD5E1] flex items-center justify-between text-left cursor-pointer disabled:opacity-60"
@@ -2690,8 +2970,9 @@ export function RollCallView() {
 
             <button
               type="button"
+              disabled={pdfGenerating}
               onClick={() => setSaveSheetOpen(false)}
-              className="btn-navy-outline w-full"
+              className="btn-navy-outline w-full disabled:opacity-50"
             >
               {pdfGenerating ? "Generating PDF..." : "Close"}
             </button>

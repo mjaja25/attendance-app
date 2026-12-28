@@ -34,12 +34,30 @@ function shouldReloadOnInstall(urlPath) {
 async function toCacheableResponse(response) {
   if (!response || !response.ok) return null;
   if (response.type !== "basic" && response.type !== "default") return null;
+  const cacheControl = response.headers
+    ? response.headers.get("cache-control") || ""
+    : "";
+  if (/\bno-store\b/i.test(cacheControl)) return null;
   if (!response.redirected) return response;
   return new Response(await response.blob(), {
     status: response.status,
     statusText: response.statusText,
     headers: new Headers(response.headers),
   });
+}
+
+async function matchNavigateCache(cache, request, normalizedPath) {
+  if (normalizedPath === "/") {
+    return (await cache.match("/")) || (await cache.match("/index.html"));
+  }
+  const candidates = normalizedPath.endsWith(".html")
+    ? [normalizedPath, normalizedPath.slice(0, -5) || "/"]
+    : [normalizedPath, `${normalizedPath}.html`, `${normalizedPath}/index.html`];
+  for (const candidate of candidates) {
+    const hit = await cache.match(candidate);
+    if (hit) return hit;
+  }
+  return cache.match(request, { ignoreSearch: true });
 }
 
 self.addEventListener("install", (event) => {
@@ -51,18 +69,17 @@ self.addEventListener("install", (event) => {
         while (cursor < PRECACHE_URLS.length) {
           const url = PRECACHE_URLS[cursor++];
           if (!url) continue;
-          try {
-            const fetchInit = shouldReloadOnInstall(url)
-              ? { cache: "reload" }
-              : undefined;
-            const response = await fetch(url, fetchInit);
-            const cacheable = await toCacheableResponse(response);
-            if (cacheable) {
-              await cache.put(normalizePathname(url), cacheable);
-            }
-          } catch {
-            // Ignore offline precache misses during install
+          const fetchInit = shouldReloadOnInstall(url)
+            ? { cache: "reload" }
+            : undefined;
+          const response = await fetch(url, fetchInit);
+          const cacheable = await toCacheableResponse(response);
+          if (!cacheable) {
+            throw new Error(
+              `Precache failed (${response ? response.status : "no-response"}) for ${url}`
+            );
           }
+          await cache.put(normalizePathname(url), cacheable);
         }
       }
       await Promise.all(
@@ -104,28 +121,37 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  if (url.pathname.startsWith("/_next/webpack-hmr") || url.pathname === "/sw.js") {
+  if (
+    url.pathname.startsWith("/_next/webpack-hmr") ||
+    url.pathname === "/sw.js" ||
+    url.pathname.startsWith("/api/")
+  ) {
+    return;
+  }
+
+  const reqCacheControl = request.headers
+    ? request.headers.get("cache-control") || ""
+    : "";
+  if (/\bno-store\b/i.test(reqCacheControl)) {
     return;
   }
 
   // Immutable static bundles (including lazy pdfmake + vfs_fonts), fonts & icons
   if (
     url.pathname.startsWith("/_next/static/") ||
-    url.pathname.startsWith("/icons/") ||
-    url.pathname === "/manifest.webmanifest"
+    url.pathname.startsWith("/icons/")
   ) {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
-        const cached = await cache.match(request);
+        const cached =
+          (await cache.match(request)) ||
+          (await cache.match(normalizePathname(url.pathname)));
         if (cached) return cached;
         const response = await fetch(request);
-        if (
-          response &&
-          response.ok &&
-          !response.redirected &&
-          response.type === "basic"
-        ) {
-          await cache.put(request, response.clone());
+        const cacheable = await toCacheableResponse(response);
+        if (cacheable) {
+          await cache.put(request, cacheable.clone());
+          return cacheable;
         }
         return response;
       })
@@ -133,45 +159,84 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // App Router static-export RSC payloads (*.txt?_rsc=...)
-  if (url.pathname.endsWith(".txt")) {
+  // Web App Manifest: network-first aligned with _headers Cache-Control (max-age=3600)
+  if (url.pathname === "/manifest.webmanifest") {
     event.respondWith(
-      caches.open(CACHE_NAME).then(async (cache) => {
-        const cached =
-          (await cache.match(url.pathname)) ||
-          (await cache.match(request, { ignoreSearch: true }));
-        if (cached) return cached;
-        try {
-          const response = await fetch(request);
-          if (
-            response &&
-            response.ok &&
-            !response.redirected &&
-            response.type === "basic"
-          ) {
-            await cache.put(url.pathname, response.clone());
+      fetch(request)
+        .then(async (response) => {
+          const cacheable = await toCacheableResponse(response);
+          if (cacheable) {
+            const copy = cacheable.clone();
+            event.waitUntil(
+              caches
+                .open(CACHE_NAME)
+                .then((cache) => cache.put("/manifest.webmanifest", copy))
+                .catch(() => undefined)
+            );
+            return cacheable;
           }
           return response;
-        } catch {
+        })
+        .catch(async () => {
+          const cache = await caches.open(CACHE_NAME);
+          const cached =
+            (await cache.match("/manifest.webmanifest")) ||
+            (await cache.match(request, { ignoreSearch: true }));
+          if (cached) return cached;
           return new Response("Offline", {
             status: 503,
             statusText: "Service Unavailable",
             headers: { "Content-Type": "text/plain" },
           });
+        })
+    );
+    return;
+  }
+
+  // App Router static-export RSC payloads (*.txt?_rsc=...): Stale-While-Revalidate
+  if (url.pathname.endsWith(".txt")) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached =
+          (await cache.match(request)) ||
+          (await cache.match(url.pathname)) ||
+          (await cache.match(request, { ignoreSearch: true }));
+
+        const revalidatePromise = fetch(request)
+          .then(async (response) => {
+            const cacheable = await toCacheableResponse(response);
+            if (cacheable) {
+              await cache.put(url.pathname, cacheable.clone());
+              return cacheable;
+            }
+            return response;
+          })
+          .catch(() => null);
+
+        if (cached) {
+          event.waitUntil(revalidatePromise);
+          return cached;
         }
+
+        const networkResponse = await revalidatePromise;
+        if (networkResponse) return networkResponse;
+
+        return new Response("Offline", {
+          status: 503,
+          statusText: "Service Unavailable",
+          headers: { "Content-Type": "text/plain" },
+        });
       })
     );
     return;
   }
 
-  // HTML page navigations: Stale-While-Revalidate for instant opens on patchy 4G
+  // HTML page navigations: Stale-While-Revalidate with exact route matching (never fallback sub-routes to /)
   if (request.mode === "navigate") {
     const normalizedPath = normalizePathname(url.pathname);
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
-        const cached =
-          (await cache.match(normalizedPath)) ||
-          (await cache.match(request, { ignoreSearch: true }));
+        const cached = await matchNavigateCache(cache, request, normalizedPath);
 
         const revalidatePromise = fetch(request)
           .then(async (response) => {
@@ -192,9 +257,6 @@ self.addEventListener("fetch", (event) => {
         const networkResponse = await revalidatePromise;
         if (networkResponse) return networkResponse;
 
-        const rootFallback = await cache.match("/");
-        if (rootFallback) return rootFallback;
-
         return new Response("Offline", {
           status: 503,
           statusText: "Service Unavailable",
@@ -212,7 +274,12 @@ self.addEventListener("fetch", (event) => {
         const cacheable = await toCacheableResponse(response);
         if (cacheable) {
           const copy = cacheable.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          event.waitUntil(
+            caches
+              .open(CACHE_NAME)
+              .then((cache) => cache.put(request, copy))
+              .catch(() => undefined)
+          );
           return cacheable;
         }
         return response;

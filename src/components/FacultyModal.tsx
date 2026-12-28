@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { LogOut, RefreshCw, ShieldCheck, X } from "lucide-react";
@@ -19,6 +19,7 @@ import {
 } from "@/lib/sync";
 import type { InstitutionSettings } from "@/lib/types";
 import { useAppBootstrap } from "./useAppBootstrap";
+import { useModalA11y } from "./useModalA11y";
 
 export function useInstitutionSettings(): InstitutionSettings {
   const [settings, setSettings] = useState<InstitutionSettings>(() =>
@@ -39,9 +40,19 @@ interface FacultyModalProps {
   open: boolean;
   onClose: () => void;
   onAuthChanged?: () => void;
+  onNavigate?: (
+    e: ReactMouseEvent<HTMLAnchorElement>,
+    href: string,
+    label: string
+  ) => void;
 }
 
-export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps) {
+export function FacultyModal({
+  open,
+  onClose,
+  onAuthChanged,
+  onNavigate,
+}: FacultyModalProps) {
   const settings = useInstitutionSettings();
   const { applyAuthState, refreshAuthState } = useAppBootstrap();
   const [authState, setAuthState] = useState<CloudAuthState>({
@@ -57,25 +68,47 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
   const [confirmSignOutCount, setConfirmSignOutCount] = useState<number | null>(
     null
   );
+  const [confirmDiscardStep, setConfirmDiscardStep] = useState(false);
+  const modalPanelRef = useRef<HTMLDivElement>(null);
+
+  useModalA11y({
+    open,
+    onClose,
+    containerRef: modalPanelRef,
+    disabled: authBusy,
+  });
 
   useEffect(() => {
     if (!open) return;
+    let active = true;
     setAuthError(null);
     setAuthInfo(null);
     setConfirmSignOutCount(null);
-    void getCloudAuthState().then((st) => {
-      setAuthState(st);
-      if (st.user && (typeof navigator === "undefined" || navigator.onLine)) {
-        void refreshLiveCloudProfile()
-          .then((live) => {
-            setAuthState(live);
-            applyAuthState(live);
-          })
-          .catch(() => {
-            void getCloudAuthState().then(setAuthState);
-          });
-      }
-    });
+    setConfirmDiscardStep(false);
+    void getCloudAuthState()
+      .then((st) => {
+        if (!active) return;
+        setAuthState(st);
+        if (st.user && (typeof navigator === "undefined" || navigator.onLine)) {
+          void refreshLiveCloudProfile()
+            .then((live) => {
+              if (!active) return;
+              setAuthState(live);
+              applyAuthState(live);
+            })
+            .catch(() => {
+              void getCloudAuthState()
+                .then((fallbackState) => {
+                  if (active) setAuthState(fallbackState);
+                })
+                .catch(() => undefined);
+            });
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
   }, [open, applyAuthState]);
 
   if (!open) return null;
@@ -116,10 +149,13 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
     try {
       await signOutFaculty({ clearLocalCache });
       setConfirmSignOutCount(null);
+      setConfirmDiscardStep(false);
       const next = await refreshAuthState({ force: true });
       setAuthState(next);
       onAuthChanged?.();
       onClose();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Could not sign out.");
     } finally {
       setAuthBusy(false);
     }
@@ -127,6 +163,7 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
 
   const handleRequestSignOut = async () => {
     setAuthError(null);
+    setConfirmDiscardStep(false);
     const unsynced = await getUnsyncedQueueCount().catch(() => 0);
     if (unsynced > 0) {
       setConfirmSignOutCount(unsynced);
@@ -142,6 +179,10 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
       const res = await syncBidirectional();
       setAuthInfo(res.message);
       onAuthChanged?.();
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : "Could not complete cloud sync."
+      );
     } finally {
       setAuthBusy(false);
     }
@@ -153,9 +194,12 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
       role="dialog"
       aria-modal="true"
       aria-labelledby="faculty-switcher-title"
-      onClick={onClose}
+      onClick={() => {
+        if (!authBusy) onClose();
+      }}
     >
       <div
+        ref={modalPanelRef}
         className="modal-panel w-full sm:max-w-[420px] max-h-[90dvh] overflow-y-auto p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
         onClick={(e) => e.stopPropagation()}
       >
@@ -184,9 +228,10 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
           </div>
           <button
             type="button"
+            disabled={authBusy}
             onClick={onClose}
             aria-label="Close faculty modal"
-            className="w-9 h-9 inline-flex items-center justify-center text-[#475569] hover:text-[#1A2233] cursor-pointer"
+            className="w-10 h-10 inline-flex items-center justify-center text-[#475569] hover:text-[#1A2233] cursor-pointer disabled:opacity-50"
           >
             <X className="w-5 h-5" />
           </button>
@@ -232,24 +277,38 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
                       type="button"
                       disabled={authBusy}
                       onClick={() => void executeSignOut(false)}
-                      className="h-9 px-3 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12px] font-bold cursor-pointer disabled:opacity-60"
+                      className="h-10 px-3 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12px] font-bold cursor-pointer disabled:opacity-60"
                     >
                       Sign Out &amp; Keep Changes Queued
                     </button>
                     <div className="flex gap-2">
+                      {!confirmDiscardStep ? (
+                        <button
+                          type="button"
+                          disabled={authBusy}
+                          onClick={() => setConfirmDiscardStep(true)}
+                          className="flex-1 h-10 px-3 rounded-[4px] border border-[#F5C2C2] bg-[#FDECEC] text-[#C93636] text-[12px] font-semibold cursor-pointer disabled:opacity-60"
+                        >
+                          Discard &amp; Sign Out
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={authBusy}
+                          onClick={() => void executeSignOut(true)}
+                          className="flex-1 h-10 px-3 rounded-[4px] bg-[#C93636] text-white text-[12px] font-bold cursor-pointer disabled:opacity-60"
+                        >
+                          Confirm Discard ({confirmSignOutCount})
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={authBusy}
-                        onClick={() => void executeSignOut(true)}
-                        className="flex-1 h-9 px-3 rounded-[4px] border border-[#F5C2C2] bg-[#FDECEC] text-[#C93636] text-[12px] font-semibold cursor-pointer disabled:opacity-60"
-                      >
-                        Discard &amp; Sign Out
-                      </button>
-                      <button
-                        type="button"
-                        disabled={authBusy}
-                        onClick={() => setConfirmSignOutCount(null)}
-                        className="h-9 px-3 rounded-[4px] border border-[#CBD5E1] bg-white text-[#475569] text-[12px] font-semibold cursor-pointer"
+                        onClick={() => {
+                          setConfirmSignOutCount(null);
+                          setConfirmDiscardStep(false);
+                        }}
+                        className="h-10 px-3 rounded-[4px] border border-[#CBD5E1] bg-white text-[#475569] text-[12px] font-semibold cursor-pointer"
                       >
                         Cancel
                       </button>
@@ -262,7 +321,7 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
                     type="button"
                     disabled={authBusy}
                     onClick={() => void handleManualSync()}
-                    className="flex-1 h-9 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    className="flex-1 h-10 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
                   >
                     <RefreshCw
                       className={`w-3.5 h-3.5 ${authBusy ? "animate-spin" : ""}`}
@@ -273,7 +332,7 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
                     type="button"
                     disabled={authBusy}
                     onClick={() => void handleRequestSignOut()}
-                    className="h-9 px-3 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#475569] text-[12.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    className="h-10 px-3 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#475569] text-[12.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <LogOut className="w-3.5 h-3.5" />
                     <span>Sign Out</span>
@@ -284,8 +343,11 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
               {authState.user.role === "admin" && (
                 <Link
                   href="/admin"
-                  onClick={onClose}
-                  className="w-full h-9 rounded-[4px] border border-[#CBD5E1] bg-[#F6F8FB] hover:bg-[#EDF2F9] text-[#103778] text-[12.5px] font-bold inline-flex items-center justify-center gap-2"
+                  onClick={(e) => {
+                    onClose();
+                    onNavigate?.(e, "/admin", "Admin Portal");
+                  }}
+                  className="w-full h-10 rounded-[4px] border border-[#CBD5E1] bg-[#F6F8FB] hover:bg-[#EDF2F9] text-[#103778] text-[12.5px] font-bold inline-flex items-center justify-center gap-2"
                 >
                   <span>Open Admin Portal</span>
                   {pendingAdminCount > 0 && (
@@ -302,31 +364,47 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
               <div className="text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#103778]">
                 Faculty Cloud Sign In
               </div>
-              <input
-                id="faculty-auth-email"
-                name="email"
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="Faculty email address"
-                className="w-full h-10 px-2.5 text-[16px] md:text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
-              />
-              <input
-                id="faculty-auth-password"
-                name="password"
-                type="password"
-                required
-                minLength={6}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Password (6+ chars)"
-                className="w-full h-10 px-2.5 text-[16px] md:text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
-              />
+              <div>
+                <label
+                  htmlFor="faculty-auth-email"
+                  className="block text-[12px] font-semibold text-[#475569] mb-1"
+                >
+                  Faculty Email
+                </label>
+                <input
+                  id="faculty-auth-email"
+                  name="email"
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="Faculty email address"
+                  className="w-full h-10 px-2.5 text-[16px] md:text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="faculty-auth-password"
+                  className="block text-[12px] font-semibold text-[#475569] mb-1"
+                >
+                  Password
+                </label>
+                <input
+                  id="faculty-auth-password"
+                  name="password"
+                  type="password"
+                  required
+                  minLength={6}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Password (6+ chars)"
+                  className="w-full h-10 px-2.5 text-[16px] md:text-[13px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778]"
+                />
+              </div>
               <button
                 type="submit"
                 disabled={authBusy}
-                className="w-full h-9 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold cursor-pointer disabled:opacity-60"
+                className="w-full h-10 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12.5px] font-bold cursor-pointer disabled:opacity-60"
               >
                 {authBusy ? "Authenticating..." : "Sign In"}
               </button>
@@ -353,8 +431,11 @@ export function FacultyModal({ open, onClose, onAuthChanged }: FacultyModalProps
           <span className="text-[#64748B]">College settings &amp; backups</span>
           <Link
             href="/manage?tab=college"
-            onClick={onClose}
-            className="font-semibold text-[#103778] hover:underline"
+            onClick={(e) => {
+              onClose();
+              onNavigate?.(e, "/manage?tab=college", "College Settings");
+            }}
+            className="min-h-[40px] inline-flex items-center font-semibold text-[#103778] hover:underline"
           >
             College Settings →
           </Link>

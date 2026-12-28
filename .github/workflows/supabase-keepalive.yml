@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: supabase-keepalive
+  cancel-in-progress: false
+
 jobs:
   keepalive:
     runs-on: ubuntu-latest
@@ -48,15 +52,18 @@ jobs:
             -d '{}')
 
           echo "HTTP status: ${HTTP_CODE}"
-          cat /tmp/keepalive-resp.json
-          echo ""
 
           if [ "${HTTP_CODE}" -lt 200 ] || [ "${HTTP_CODE}" -ge 300 ]; then
+            rm -f /tmp/keepalive-resp.json
             echo "::error::Supabase keepalive RPC failed with HTTP ${HTTP_CODE}"
             exit 1
           fi
 
           if ! grep -Eq '"ok"[[:space:]]*:[[:space:]]*true' /tmp/keepalive-resp.json; then
+            rm -f /tmp/keepalive-resp.json
             echo "::error::Unexpected keepalive response payload."
             exit 1
           fi
+
+          rm -f /tmp/keepalive-resp.json
+          echo "Keep-alive heartbeat succeeded."

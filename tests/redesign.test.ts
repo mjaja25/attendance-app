@@ -1246,6 +1246,7 @@ describe("Backups, Tombstone Cleanup, and Optional Migration Sync Tolerance", ()
         studentId: mistake.id,
         confirmName: "Temp Mistake",
         deletedBy: "Admin",
+        actorRole: "admin",
       },
       testDb
     );
@@ -1818,7 +1819,9 @@ describe("Global Month Lock Precedence, Cross-Class Monthly Subjects, and Bulk C
     expect(bothLocked?.locked_by).toBe("Dr. Principal");
 
     // Unlocking class-specific still stays globally locked
-    await toggleMonthLock("2026-12", "cls-sem-3-ba-general", "Prof. Class", testDb);
+    await toggleMonthLock("2026-12", "cls-sem-3-ba-general", "Prof. Class", testDb, {
+      actorRole: "faculty",
+    });
     const globalAfterClassUnlock = await isMonthLocked(
       "2026-12-14",
       "cls-sem-3-ba-general",
@@ -1828,13 +1831,17 @@ describe("Global Month Lock Precedence, Cross-Class Monthly Subjects, and Bulk C
 
     // Re-lock class, then unlock global -> falls back to class-specific lock
     await toggleMonthLock("2026-12", "cls-sem-3-ba-general", "Prof. Class", testDb);
-    await toggleMonthLock("2026-12", "ALL", "Dr. Principal", testDb);
+    await toggleMonthLock("2026-12", "ALL", "Dr. Principal", testDb, {
+      actorRole: "admin",
+    });
     const fallbackClass = await isMonthLocked("2026-12-14", "cls-sem-3-ba-general", testDb);
     expect(fallbackClass?.class_id).toBe("cls-sem-3-ba-general");
     expect(fallbackClass?.locked_by).toBe("Prof. Class");
 
     // Unlock class -> null
-    await toggleMonthLock("2026-12", "cls-sem-3-ba-general", "Prof. Class", testDb);
+    await toggleMonthLock("2026-12", "cls-sem-3-ba-general", "Prof. Class", testDb, {
+      actorRole: "faculty",
+    });
     expect(await isMonthLocked("2026-12-14", "cls-sem-3-ba-general", testDb)).toBeNull();
   });
 

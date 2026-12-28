@@ -47,9 +47,10 @@ export function compareRollNumbers(a: string, b: string): number {
     const isNumB = /^\d+$/.test(segB);
 
     if (isNumA && isNumB) {
-      const numA = parseInt(segA, 10);
-      const numB = parseInt(segB, 10);
-      if (numA !== numB) return numA - numB;
+      const trimA = segA.replace(/^0+/, "") || "0";
+      const trimB = segB.replace(/^0+/, "") || "0";
+      if (trimA.length !== trimB.length) return trimA.length - trimB.length;
+      if (trimA !== trimB) return trimA < trimB ? -1 : 1;
       if (segA.length !== segB.length) return segA.length - segB.length;
     } else if (segA !== segB) {
       return segA < segB ? -1 : 1;
@@ -70,6 +71,19 @@ export function sortStudentsByRoll<
 }
 
 /**
+ * Normalizes roll numbers consistently across preview, duplicate checks, and commits
+ * (strips control/bidi/zero-width characters, turns NBSP into spaces, collapses whitespace).
+ */
+export function normalizeRollComparisonKey(raw: string): string {
+  return raw
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, "")
+    .replace(/[\u00A0\t\r\n]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toUpperCase();
+}
+
+/**
  * Enforces unique active roll numbers per class (case-insensitive, trimmed).
  * Archived students do not block reuse of a roll number by a new active student.
  */
@@ -82,7 +96,7 @@ export function isRollNumberUnique(
   rollNo: string,
   excludeStudentId?: string
 ): boolean {
-  const normalized = rollNo.trim().toUpperCase();
+  const normalized = normalizeRollComparisonKey(rollNo);
   if (!normalized) return false;
 
   return !students.some(
@@ -90,7 +104,7 @@ export function isRollNumberUnique(
       !s.is_archived &&
       s.class_id === classId &&
       s.id !== excludeStudentId &&
-      s.roll_no.trim().toUpperCase() === normalized
+      normalizeRollComparisonKey(s.roll_no) === normalized
   );
 }
 
@@ -343,6 +357,7 @@ export function detectPeriodSessionConflicts(params: {
   subjects: readonly SubjectRecord[];
   recordsBySessionId: ReadonlyMap<string, readonly AttendanceRecord[]>;
   enrollments?: readonly SubjectEnrollmentRecord[];
+  students?: readonly Pick<StudentRecord, "id" | "class_id" | "is_archived">[];
 }): PeriodSessionConflict[] {
   const {
     date,
@@ -354,6 +369,7 @@ export function detectPeriodSessionConflicts(params: {
     subjects,
     recordsBySessionId,
     enrollments,
+    students,
   } = params;
 
   const subjectById = new Map(subjects.map((s) => [s.id, s]));
@@ -367,7 +383,6 @@ export function detectPeriodSessionConflicts(params: {
     if (sess.is_archived) continue;
     if (
       sess.date !== date ||
-      sess.class_id !== classId ||
       sess.period_id !== periodId ||
       sess.subject_id === subjectId
     ) {
@@ -380,7 +395,7 @@ export function detectPeriodSessionConflicts(params: {
     const otherCode = otherSubject?.code?.trim() ?? "";
     const otherLabel = otherCode ? `${otherName} (${otherCode})` : otherName;
 
-    if (targetMode === "class" || otherMode === "class") {
+    if (sess.class_id === classId && (targetMode === "class" || otherMode === "class")) {
       conflicts.push({
         session: sess,
         subjectName: otherName,
@@ -397,9 +412,13 @@ export function detectPeriodSessionConflicts(params: {
     const otherStudentIds = new Set<string>(
       otherRecords.length > 0
         ? otherRecords.map((r) => r.student_id)
-        : otherSubject
+        : otherMode === "custom" && otherSubject
           ? resolveEnrolledStudentIdsForSubject(otherSubject, enrollments)
-          : []
+          : otherMode === "class" && students
+            ? students
+                .filter((st) => !st.is_archived && st.class_id === sess.class_id)
+                .map((st) => st.id)
+            : []
     );
 
     const overlap: string[] = [];
@@ -419,7 +438,7 @@ export function detectPeriodSessionConflicts(params: {
         overlappingStudentIds: overlap,
         message: `${overlap.length} enrolled ${overlap.length === 1 ? "student is" : "students are"} already marked in ${otherLabel} for this same period (${sess.faculty_name || "Faculty"}).`,
       });
-    } else {
+    } else if (sess.class_id === classId) {
       conflicts.push({
         session: sess,
         subjectName: otherName,
@@ -436,13 +455,15 @@ export function detectPeriodSessionConflicts(params: {
 }
 
 /**
- * Finds conflicting active sessions synced onto the same (date, class_id, period_id).
+ * Finds conflicting active sessions synced onto the same (date, class_id, period_id),
+ * as well as cross-class student double-booking on the same (date, period_id).
  */
 export function detectDayScheduleConflicts(params: {
   sessions: readonly AttendanceSessionRecord[];
   subjects: readonly SubjectRecord[];
   records: readonly AttendanceRecord[];
   enrollments?: readonly SubjectEnrollmentRecord[];
+  students?: readonly Pick<StudentRecord, "id" | "class_id" | "is_archived">[];
 }): Array<{
   key: string;
   date: string;
@@ -451,14 +472,20 @@ export function detectDayScheduleConflicts(params: {
   sessions: AttendanceSessionRecord[];
   reason: string;
 }> {
-  const { sessions, subjects, records, enrollments } = params;
+  const { sessions, subjects, records, enrollments, students } = params;
   const active = sessions.filter((s) => !s.is_archived);
   const bySlot = new Map<string, AttendanceSessionRecord[]>();
+  const byDatePeriod = new Map<string, AttendanceSessionRecord[]>();
   for (const s of active) {
     const key = `${s.date}__${s.class_id}__${s.period_id}`;
     const bucket = bySlot.get(key) ?? [];
     bucket.push(s);
     bySlot.set(key, bucket);
+
+    const dpKey = `${s.date}__${s.period_id}`;
+    const dpBucket = byDatePeriod.get(dpKey) ?? [];
+    dpBucket.push(s);
+    byDatePeriod.set(dpKey, dpBucket);
   }
 
   const subjectById = new Map(subjects.map((s) => [s.id, s]));
@@ -468,6 +495,23 @@ export function detectDayScheduleConflicts(params: {
     bucket.push(r);
     recordsBySession.set(r.session_id, bucket);
   }
+
+  const getSessionStudentIds = (sess: AttendanceSessionRecord): string[] => {
+    const sessRecs = recordsBySession.get(sess.id) ?? [];
+    if (sessRecs.length > 0) {
+      return sessRecs.map((r) => r.student_id);
+    }
+    const subj = subjectById.get(sess.subject_id);
+    if (subj && getSubjectEnrollmentMode(subj) === "custom") {
+      return resolveEnrolledStudentIdsForSubject(subj, enrollments);
+    }
+    if (students) {
+      return students
+        .filter((st) => !st.is_archived && st.class_id === sess.class_id)
+        .map((st) => st.id);
+    }
+    return [];
+  };
 
   const found: Array<{
     key: string;
@@ -502,17 +546,7 @@ export function detectDayScheduleConflicts(params: {
     const seenStudent = new Set<string>();
     let hasOverlap = false;
     for (const sess of slotSessions) {
-      const sessRecs = recordsBySession.get(sess.id) ?? [];
-      const ids =
-        sessRecs.length > 0
-          ? sessRecs.map((r) => r.student_id)
-          : (() => {
-              const subj = subjectById.get(sess.subject_id);
-              return subj
-                ? resolveEnrolledStudentIdsForSubject(subj, enrollments)
-                : [];
-            })();
-      for (const id of ids) {
+      for (const id of getSessionStudentIds(sess)) {
         if (seenStudent.has(id)) {
           hasOverlap = true;
           break;
@@ -533,6 +567,44 @@ export function detectDayScheduleConflicts(params: {
         periodId: slotSessions[0]!.period_id,
         sessions: slotSessions,
         reason: `Overlapping students marked in same period: ${names}`,
+      });
+    }
+  }
+
+  for (const [dpKey, slotSessions] of byDatePeriod.entries()) {
+    if (slotSessions.length < 2) continue;
+    const distinctClasses = new Set(slotSessions.map((s) => s.class_id));
+    if (distinctClasses.size < 2) continue;
+
+    const sessionsByStudent = new Map<string, AttendanceSessionRecord[]>();
+    for (const sess of slotSessions) {
+      for (const id of getSessionStudentIds(sess)) {
+        const list = sessionsByStudent.get(id) ?? [];
+        if (!list.includes(sess)) list.push(sess);
+        sessionsByStudent.set(id, list);
+      }
+    }
+
+    const crossOverlappingSessions = new Set<AttendanceSessionRecord>();
+    for (const list of sessionsByStudent.values()) {
+      const classesForStu = new Set(list.map((s) => s.class_id));
+      if (classesForStu.size > 1) {
+        for (const s of list) crossOverlappingSessions.add(s);
+      }
+    }
+
+    if (crossOverlappingSessions.size > 0) {
+      const list = Array.from(crossOverlappingSessions);
+      const names = list
+        .map((s) => subjectById.get(s.subject_id)?.name ?? "Unknown")
+        .join(" vs ");
+      found.push({
+        key: `${dpKey}__cross`,
+        date: list[0]!.date,
+        classId: list[0]!.class_id,
+        periodId: list[0]!.period_id,
+        sessions: list,
+        reason: `Cross-class overlapping students marked in same period: ${names}`,
       });
     }
   }
@@ -700,6 +772,16 @@ export function buildMonthlyConsolidation(params: {
   const sessionById = new Map(scopedSessions.map((s) => [s.id, s]));
   const studentById = new Map(students.map((s) => [s.id, s]));
 
+  // Deduplicate records per (session_id, student_id) so bySubject/coreSummary match bySessionId
+  const dedupedRecordsMap = new Map<string, AttendanceRecord>();
+  for (const record of records) {
+    const key = `${record.session_id}__${record.student_id}`;
+    const prev = dedupedRecordsMap.get(key);
+    if (!prev || record.updated_at >= prev.updated_at) {
+      dedupedRecordsMap.set(key, record);
+    }
+  }
+
   // Map student_id -> { session_id -> status }
   const studentStatusMap = new Map<string, Record<string, AttendanceStatus>>();
   const studentBySubjectCounts = new Map<
@@ -707,7 +789,7 @@ export function buildMonthlyConsolidation(params: {
     Map<string, { present: number; absent: number; leave: number }>
   >();
 
-  for (const record of records) {
+  for (const record of dedupedRecordsMap.values()) {
     const sess = sessionById.get(record.session_id);
     if (!sess) continue;
     if (!subject) {
@@ -866,7 +948,9 @@ export function buildDailyAbsenteesReport(params: {
   const semOrderById = semesters
     ? new Map(semesters.map((s) => [s.id, s.sort_order]))
     : undefined;
-  const sessionById = new Map(sessions.map((s) => [s.id, s]));
+  const sessionById = new Map(
+    sessions.filter((s) => !s.is_archived).map((s) => [s.id, s])
+  );
 
   const buildForStatus = (targetStatus: "A" | "L"): AbsenteesGroupItem[] => {
     const grouped = new Map<

@@ -1,9 +1,12 @@
 import type { CellObject, WorkBook, WorkSheet } from "xlsx";
+import { normalizeRollComparisonKey } from "./attendance-math";
 import type { ParsedBulkStudentRow, StudentRecord } from "./types";
 
 export const MAX_EXCEL_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
 export const MAX_EXCEL_ROWS = 5000;
 export const MAX_EXCEL_COLS = 100;
+export const MAX_EXCEL_SHEETS = 50;
+export const MAX_EXCEL_MERGES = 5000;
 export const MAX_ROLL_NO_LENGTH = 50;
 export const MAX_STUDENT_NAME_LENGTH = 120;
 
@@ -79,6 +82,12 @@ export interface ExcelStudentValidationRow extends ParsedBulkStudentRow {
 }
 
 const MAX_SHEET_READ_ROWS = MAX_EXCEL_ROWS + 200;
+const MAX_ZIP_ENTRIES = 2000;
+const MAX_ZIP_UNCOMPRESSED_BYTES = 32 * 1024 * 1024; // 32 MiB
+const MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES = 20 * 1024 * 1024; // 20 MiB
+const MAX_ZIP_COMPRESSION_RATIO = 100;
+const FORMULA_INJECTION_PREFIX_RE =
+  /^[\s\u0000-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]*[=+\-@\t\r]/;
 const SCIENTIFIC_NOTATION_RE = /^[+-]?\d+(?:\.\d+)?e[+-]?\d+$/i;
 const EMPTY_CELL: ParsedExcelCell = Object.freeze({
   text: "",
@@ -240,8 +249,11 @@ const ROLL_EXCLUSION_TOKENS = [
 
 function normalizeCellText(raw: string): string {
   return raw
-    .replace(/[\u200B-\u200D\uFEFF]/g, "")
-    .replace(/\u00A0/g, " ")
+    .replace(
+      /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g,
+      ""
+    )
+    .replace(/[\u00A0\t\r\n]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -751,6 +763,14 @@ function extractSheetData(
     };
   }
 
+  const merges = sheet["!merges"];
+  if (Array.isArray(merges) && merges.length > MAX_EXCEL_MERGES) {
+    throw new ExcelImportError(
+      "INVALID_FORMAT",
+      `Worksheet "${sheetName}" contains too many merged cell ranges (${merges.length.toLocaleString()}; max ${MAX_EXCEL_MERGES.toLocaleString()}). Please simplify the spreadsheet and try again.`
+    );
+  }
+
   const rowMap = new Map<number, Map<number, ParsedExcelCell>>();
   let maxColIndex = -1;
   let maxRowIndex = -1;
@@ -841,6 +861,104 @@ function extractSheetData(
   };
 }
 
+function inspectZipContainerLimits(bytes: Uint8Array): void {
+  if (bytes.length < 22) return;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const minSearch = Math.max(0, bytes.length - 65557);
+  let eocdOffset = -1;
+  for (let pos = bytes.length - 22; pos >= minSearch; pos--) {
+    if (view.getUint32(pos, true) === 0x06054b50) {
+      eocdOffset = pos;
+      break;
+    }
+  }
+  if (eocdOffset === -1) return;
+
+  const totalEntries = view.getUint16(eocdOffset + 10, true);
+  if (totalEntries > MAX_ZIP_ENTRIES) {
+    throw new ExcelImportError(
+      "FILE_TOO_LARGE",
+      `This workbook contains too many archive entries (${totalEntries.toLocaleString()}). Please save only the student roster in a fresh .xlsx file.`
+    );
+  }
+
+  const cdSize = view.getUint32(eocdOffset + 12, true);
+  const cdOffset = view.getUint32(eocdOffset + 16, true);
+  if (cdOffset + cdSize > bytes.length) return;
+
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  let pos = cdOffset;
+  let totalUncompressed = 0;
+  let worksheetEntryCount = 0;
+
+  for (let i = 0; i < totalEntries && pos + 46 <= cdOffset + cdSize; i++) {
+    if (view.getUint32(pos, true) !== 0x02014b50) break;
+    const cdComp = view.getUint32(pos + 20, true);
+    const cdUncomp = view.getUint32(pos + 24, true);
+    const nameLen = view.getUint16(pos + 28, true);
+    const extraLen = view.getUint16(pos + 30, true);
+    const commentLen = view.getUint16(pos + 32, true);
+    const localHeaderOffset = view.getUint32(pos + 42, true);
+
+    if (pos + 46 + nameLen > bytes.length) break;
+    const entryName = decoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
+    if (/^xl\/worksheets\/[^/]+\.xml$/i.test(entryName)) {
+      worksheetEntryCount += 1;
+      if (worksheetEntryCount > MAX_EXCEL_SHEETS) {
+        throw new ExcelImportError(
+          "TOO_MANY_ROWS",
+          `This workbook contains too many worksheets (>${MAX_EXCEL_SHEETS}). Please split it into smaller files.`
+        );
+      }
+    }
+
+    let lhComp = 0;
+    let lhUncomp = 0;
+    if (
+      localHeaderOffset + 30 <= bytes.length &&
+      view.getUint32(localHeaderOffset, true) === 0x04034b50
+    ) {
+      lhComp = view.getUint32(localHeaderOffset + 18, true);
+      lhUncomp = view.getUint32(localHeaderOffset + 22, true);
+    }
+
+    const effectiveUncomp = Math.max(cdUncomp, lhUncomp);
+    const effectiveComp = Math.max(cdComp, lhComp);
+
+    if (
+      cdUncomp === 0xffffffff ||
+      lhUncomp === 0xffffffff ||
+      effectiveUncomp > MAX_ZIP_ENTRY_UNCOMPRESSED_BYTES
+    ) {
+      throw new ExcelImportError(
+        "FILE_TOO_LARGE",
+        "This Excel file expands past the safe size limit and cannot be imported."
+      );
+    }
+
+    if (
+      effectiveUncomp > 1024 * 1024 &&
+      (effectiveComp === 0 ||
+        effectiveUncomp / effectiveComp > MAX_ZIP_COMPRESSION_RATIO)
+    ) {
+      throw new ExcelImportError(
+        "FILE_TOO_LARGE",
+        "This Excel file has an unsafe compression ratio and was rejected for safety."
+      );
+    }
+
+    totalUncompressed += effectiveUncomp;
+    if (totalUncompressed > MAX_ZIP_UNCOMPRESSED_BYTES) {
+      throw new ExcelImportError(
+        "FILE_TOO_LARGE",
+        "This Excel workbook expands beyond the safe 32 MB limit and was rejected."
+      );
+    }
+
+    pos += 46 + nameLen + extraLen + commentLen;
+  }
+}
+
 export async function parseExcelWorkbook(
   input: ArrayBuffer | Uint8Array,
   fileName: string
@@ -851,6 +969,19 @@ export async function parseExcelWorkbook(
 
   const signature = inspectFileSignature(bytes);
   validateSignatureForExtension(signature, ext, bytes, warnings);
+
+  if (signature === "zip") {
+    inspectZipContainerLimits(bytes);
+  }
+  if (signature === "xml") {
+    const sample = decodeLeadingAsciiLower(bytes, 16_384);
+    if (sample.includes("<!entity")) {
+      throw new ExcelImportError(
+        "INVALID_FORMAT",
+        "XML entity declarations are not permitted in uploaded spreadsheets."
+      );
+    }
+  }
 
   // Strip leading UTF-8 BOM/whitespace and transcode UTF-16BE for HTML/XML .xls
   // exports so SheetJS routes them to its HTML/XML parser instead of CSV/PRN.
@@ -894,6 +1025,13 @@ export async function parseExcelWorkbook(
     throw new ExcelImportError(
       "EMPTY_WORKBOOK",
       "This Excel file contains no worksheets. Please upload a workbook with student rows."
+    );
+  }
+
+  if (workbook.SheetNames.length > MAX_EXCEL_SHEETS) {
+    throw new ExcelImportError(
+      "TOO_MANY_ROWS",
+      `This workbook has ${workbook.SheetNames.length} worksheets (max ${MAX_EXCEL_SHEETS}). Please save only the needed class sheets in a smaller file.`
     );
   }
 
@@ -1085,7 +1223,7 @@ export function detectSheetMapping(sheet: ParsedExcelSheet): DetectedSheetMappin
     };
   }
 
-  const scanLimit = Math.min(20, sheet.rows.length);
+  const scanLimit = Math.min(60, sheet.rows.length);
   let bestRowNumber: number | null = null;
   let bestRollCol = -1;
   let bestNameCol = -1;
@@ -1268,7 +1406,7 @@ export function validateExcelStudentRows(params: {
   const existingRolls = new Set(
     existingActiveStudentsInClass
       .filter((s) => !s.is_archived)
-      .map((s) => s.roll_no.trim().toUpperCase())
+      .map((s) => normalizeRollComparisonKey(s.roll_no))
   );
   const firstSeenRowByRoll = new Map<string, number>();
 
@@ -1303,6 +1441,38 @@ export function validateExcelStudentRows(params: {
     }
 
     summary.total++;
+
+    if (
+      FORMULA_INJECTION_PREFIX_RE.test(rollCell.text) ||
+      FORMULA_INJECTION_PREFIX_RE.test(rollNo)
+    ) {
+      summary.invalid++;
+      rows.push({
+        lineNumber: row.excelRowNumber,
+        roll_no: rollNo,
+        name,
+        status: "invalid",
+        error:
+          "Roll No cannot begin with a spreadsheet formula character (=, +, -, @).",
+      });
+      continue;
+    }
+
+    if (
+      FORMULA_INJECTION_PREFIX_RE.test(nameCell.text) ||
+      FORMULA_INJECTION_PREFIX_RE.test(name)
+    ) {
+      summary.invalid++;
+      rows.push({
+        lineNumber: row.excelRowNumber,
+        roll_no: rollNo,
+        name,
+        status: "invalid",
+        error:
+          "Student Name cannot begin with a spreadsheet formula character (=, +, -, @).",
+      });
+      continue;
+    }
 
     if (rollCell.isFormulaError || EXCEL_ERROR_LITERALS.has(rollNo.toUpperCase())) {
       summary.invalid++;
@@ -1366,7 +1536,7 @@ export function validateExcelStudentRows(params: {
       continue;
     }
 
-    const normRoll = rollNo.toUpperCase();
+    const normRoll = normalizeRollComparisonKey(rollNo);
 
     if (existingRolls.has(normRoll)) {
       summary.duplicateExisting++;

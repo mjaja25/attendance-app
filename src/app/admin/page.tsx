@@ -1,5 +1,10 @@
+import { Suspense } from "react";
 import { AdminPortalView } from "@/components/AdminPortalView";
 
 export default function AdminPage() {
-  return <AdminPortalView />;
+  return (
+    <Suspense fallback={null}>
+      <AdminPortalView />
+    </Suspense>
+  );
 }

@@ -23,6 +23,42 @@ import { useAppBootstrap } from "./useAppBootstrap";
 
 type WallTab = "signin" | "signup";
 
+const PENDING_SIGNUP_STORAGE_KEY = "mtc_pending_signup_request_v1";
+
+interface PendingSignupState {
+  profile: CloudAuthUser;
+  needsEmailVerification: boolean;
+}
+
+function readPersistedPendingSignup(): PendingSignupState | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_SIGNUP_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingSignupState;
+    if (!parsed?.profile?.email || !parsed?.profile?.displayName) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedPendingSignup(next: PendingSignupState | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (!next) {
+      window.sessionStorage.removeItem(PENDING_SIGNUP_STORAGE_KEY);
+    } else {
+      window.sessionStorage.setItem(
+        PENDING_SIGNUP_STORAGE_KEY,
+        JSON.stringify(next)
+      );
+    }
+  } catch {
+    // Ignore storage quota / privacy mode failures
+  }
+}
+
 export function AuthGate({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const { ready, authState, refreshAuthState, applyAuthState } = useAppBootstrap();
@@ -53,12 +89,21 @@ export function AuthGate({ children }: { children: ReactNode }) {
   const [checkingStatus, setCheckingStatus] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
-  const [submittedPending, setSubmittedPending] = useState<{
-    profile: CloudAuthUser;
-    needsEmailVerification: boolean;
-  } | null>(null);
+  const [submittedPending, setSubmittedPending] =
+    useState<PendingSignupState | null>(() => readPersistedPendingSignup());
 
   const isAdminRoute = pathname === "/admin" || pathname?.startsWith("/admin/");
+
+  useEffect(() => {
+    setSetupUrl((prev) => prev || settings.supabase_url);
+    setSetupKey((prev) => prev || settings.supabase_anon_key);
+  }, [settings.supabase_url, settings.supabase_anon_key]);
+
+  useEffect(() => {
+    if (authState.status === "approved") {
+      writePersistedPendingSignup(null);
+    }
+  }, [authState.status]);
 
   useEffect(() => {
     if (isAdminRoute || authState.status === "approved" || !authState.configured) {
@@ -146,6 +191,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
       const next = await signInFaculty(loginEmail, loginPassword);
       setLoginPassword("");
       setSubmittedPending(null);
+      writePersistedPendingSignup(null);
       applyAuthState(next);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Sign in failed.");
@@ -169,10 +215,14 @@ export function AuthGate({ children }: { children: ReactNode }) {
       });
       setSignupPassword("");
       if (next.profile) {
-        setSubmittedPending({
+        const pendingVal: PendingSignupState = {
           profile: next.profile,
           needsEmailVerification: Boolean(next.needsEmailVerification),
-        });
+        };
+        setSubmittedPending(pendingVal);
+        writePersistedPendingSignup(
+          pendingVal.needsEmailVerification ? pendingVal : null
+        );
       }
       if (!next.needsEmailVerification) {
         applyAuthState(next);
@@ -200,6 +250,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
         setInfoMsg("Your account is currently deactivated.");
       } else if (next.status === "unauthenticated") {
         setSubmittedPending(null);
+        writePersistedPendingSignup(null);
         setInfoMsg("Your session expired or was removed. Please sign in again.");
       }
     } catch (err) {
@@ -218,7 +269,10 @@ export function AuthGate({ children }: { children: ReactNode }) {
     try {
       await signOutFaculty({ clearLocalCache: false });
       setSubmittedPending(null);
+      writePersistedPendingSignup(null);
       await refreshAuthState({ force: true });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Could not sign out.");
     } finally {
       setBusy(false);
     }
@@ -410,6 +464,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
                     type="button"
                     onClick={() => {
                       setSubmittedPending(null);
+                      writePersistedPendingSignup(null);
                       setTab("signin");
                       setErrorMsg(null);
                       setInfoMsg(null);
@@ -529,13 +584,26 @@ export function AuthGate({ children }: { children: ReactNode }) {
                   return (
                     <button
                       key={item.id}
+                      id={`auth-tab-${item.id}`}
                       type="button"
                       role="tab"
                       aria-selected={isActive}
+                      aria-controls={`auth-panel-${item.id}`}
+                      tabIndex={isActive ? 0 : -1}
                       onClick={() => {
                         setTab(item.id);
                         setErrorMsg(null);
                         setInfoMsg(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+                          e.preventDefault();
+                          const nextTab = tab === "signin" ? "signup" : "signin";
+                          setTab(nextTab);
+                          setErrorMsg(null);
+                          setInfoMsg(null);
+                          document.getElementById(`auth-tab-${nextTab}`)?.focus();
+                        }
                       }}
                       className={`relative py-3 text-[13px] font-bold cursor-pointer transition-colors duration-100 ${
                         isActive
@@ -556,7 +624,13 @@ export function AuthGate({ children }: { children: ReactNode }) {
               </div>
 
               {tab === "signin" ? (
-                <form onSubmit={handleSignIn} className="p-5 space-y-3.5">
+                <form
+                  id="auth-panel-signin"
+                  role="tabpanel"
+                  aria-labelledby="auth-tab-signin"
+                  onSubmit={handleSignIn}
+                  className="p-5 space-y-3.5"
+                >
                   <div>
                     <h1 className="text-[15.5px] font-bold text-[#1A2233]">
                       Faculty Sign In
@@ -642,7 +716,13 @@ export function AuthGate({ children }: { children: ReactNode }) {
                   </p>
                 </form>
               ) : (
-                <form onSubmit={handleSignUpRequest} className="p-5 space-y-3">
+                <form
+                  id="auth-panel-signup"
+                  role="tabpanel"
+                  aria-labelledby="auth-tab-signup"
+                  onSubmit={handleSignUpRequest}
+                  className="p-5 space-y-3"
+                >
                   <div>
                     <h1 className="text-[15.5px] font-bold text-[#1A2233]">
                       Request Faculty Access

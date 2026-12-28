@@ -1,5 +1,10 @@
+import { Suspense } from "react";
 import { ManageView } from "@/components/ManageView";
 
 export default function ManagePage() {
-  return <ManageView />;
+  return (
+    <Suspense fallback={null}>
+      <ManageView />
+    </Suspense>
+  );
 }

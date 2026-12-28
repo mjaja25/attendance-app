@@ -2,6 +2,7 @@ import type { AccountStatus, FacultyRole, InstitutionSettings } from "./types";
 
 const SETTINGS_KEY = "mtc_attendance_settings_v1";
 const SEED_STATE_KEY = "mtc_attendance_seed_state_v1";
+const LAST_CLOUD_USER_KEY = "mtc_attendance_last_cloud_user_v1";
 
 const LEGACY_PLACEHOLDER_DEPARTMENTS = new Set([
   "Department of Computer Science",
@@ -53,19 +54,23 @@ export function getInstitutionSettings(): InstitutionSettings {
       return cachedParsedSettings;
     }
     const parsed = JSON.parse(raw) as Partial<InstitutionSettings>;
+    const isAuthenticatedSettings = Boolean(
+      (typeof parsed.auth_user_id === "string" && parsed.auth_user_id.trim()) ||
+        (typeof parsed.auth_email === "string" && parsed.auth_email.trim())
+    );
     const rawProfiles = Array.isArray(parsed.faculty_profiles)
       ? parsed.faculty_profiles
           .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
           .map((x) => x.trim())
       : [];
-    const facultyProfiles = rawProfiles.filter(
-      (name) => !isLegacyPlaceholderProfile(name)
-    );
+    const facultyProfiles = isAuthenticatedSettings
+      ? rawProfiles
+      : rawProfiles.filter((name) => !isLegacyPlaceholderProfile(name));
 
     const rawFacultyName =
       typeof parsed.faculty_name === "string" ? parsed.faculty_name.trim() : "";
     const resolvedFacultyName =
-      isLegacyPlaceholderProfile(rawFacultyName) && !parsed.auth_email
+      !isAuthenticatedSettings && isLegacyPlaceholderProfile(rawFacultyName)
         ? ""
         : rawFacultyName;
 
@@ -105,6 +110,8 @@ export function getInstitutionSettings(): InstitutionSettings {
     };
     return cachedParsedSettings;
   } catch {
+    cachedRawSettings = null;
+    cachedParsedSettings = DEFAULT_INSTITUTION_SETTINGS;
     return DEFAULT_INSTITUTION_SETTINGS;
   }
 }
@@ -136,6 +143,9 @@ export function updateInstitutionSettings(
     window.localStorage.setItem(SETTINGS_KEY, serialized);
     cachedRawSettings = serialized;
     cachedParsedSettings = next;
+    if (typeof patch.auth_user_id === "string" && patch.auth_user_id.trim()) {
+      setLastCloudUserId(patch.auth_user_id);
+    }
     emitSettingsChange();
   }
   return next;
@@ -158,4 +168,27 @@ export function getSeedPreference(): "auto" | "seeded" | "cleared" {
 export function setSeedPreference(state: "auto" | "seeded" | "cleared"): void {
   if (typeof window === "undefined") return;
   window.localStorage.setItem(SEED_STATE_KEY, state);
+}
+
+export function getLastCloudUserId(): string | undefined {
+  if (typeof window === "undefined") return undefined;
+  try {
+    const val = window.localStorage.getItem(LAST_CLOUD_USER_KEY);
+    return val && val.trim().length > 0 ? val.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function setLastCloudUserId(userId: string | undefined): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (userId && userId.trim().length > 0) {
+      window.localStorage.setItem(LAST_CLOUD_USER_KEY, userId.trim());
+    } else {
+      window.localStorage.removeItem(LAST_CLOUD_USER_KEY);
+    }
+  } catch {
+    // Ignore storage failures
+  }
 }

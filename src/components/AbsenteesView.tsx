@@ -62,9 +62,10 @@ function groupItemsBySection(
 }
 
 export function AbsenteesView() {
-  const { ready, swUpdateReady, applySwUpdate, refreshAuthState } =
+  const { ready, authState, swUpdateReady, applySwUpdate, refreshAuthState } =
     useAppBootstrap();
   const settings = useInstitutionSettings();
+  const actorName = authState.user?.displayName || settings.faculty_name || "Faculty";
 
   const [selectedDate, setSelectedDate] = useState<string>(() =>
     getTodayLocalDate()
@@ -307,7 +308,7 @@ export function AbsenteesView() {
         date: selectedDate,
         mode: groupMode,
         scopeLabel,
-        settings,
+        settings: { ...settings, faculty_name: actorName },
         absentItems: report.absentItems,
         leaveItems: report.leaveItems,
       });
@@ -531,8 +532,9 @@ export function AbsenteesView() {
         >
           <button
             type="button"
+            aria-pressed={groupMode === "class"}
             onClick={() => setGroupMode("class")}
-            className={`px-2.5 py-1 text-[11.5px] font-semibold cursor-pointer ${
+            className={`min-h-[38px] px-3 py-1 text-[11.5px] font-semibold cursor-pointer ${
               groupMode === "class"
                 ? "bg-[#103778] text-white"
                 : "bg-[#F6F8FB] text-[#475569]"
@@ -542,8 +544,9 @@ export function AbsenteesView() {
           </button>
           <button
             type="button"
+            aria-pressed={groupMode === "period"}
             onClick={() => setGroupMode("period")}
-            className={`px-2.5 py-1 text-[11.5px] font-semibold cursor-pointer ${
+            className={`min-h-[38px] px-3 py-1 text-[11.5px] font-semibold cursor-pointer ${
               groupMode === "period"
                 ? "bg-[#103778] text-white"
                 : "bg-[#F6F8FB] text-[#475569]"
@@ -595,9 +598,9 @@ export function AbsenteesView() {
             type="button"
             onClick={() => setExportError(null)}
             aria-label="Dismiss error"
-            className="text-[#C93636] cursor-pointer"
+            className="w-10 h-10 -my-2 -mr-2 inline-flex items-center justify-center text-[#C93636] cursor-pointer"
           >
-            <X className="w-3.5 h-3.5" />
+            <X className="w-4 h-4" />
           </button>
         </div>
       )}

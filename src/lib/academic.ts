@@ -69,9 +69,9 @@ export function getDayOfWeekLabel(day: DayOfWeek, short = false): string {
  * Returns Mon–Sat (1..6) for a YYYY-MM-DD local date, or null on Sunday.
  */
 export function getAcademicDayOfWeek(dateStr: string): DayOfWeek | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
-  const { year, month, day } = parseLocalDateParts(dateStr);
-  const dt = new Date(year, month - 1, day);
+  const parts = parseLocalDateParts(dateStr);
+  if (!parts) return null;
+  const dt = new Date(parts.year, parts.month - 1, parts.day);
   const dow = dt.getDay();
   if (dow >= 1 && dow <= 6) {
     return dow as DayOfWeek;

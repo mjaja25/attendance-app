@@ -32,25 +32,36 @@ export function parseLocalDateParts(dateStr: string): {
   year: number;
   month: number;
   day: number;
-} {
-  const [yStr, mStr, dStr] = dateStr.split("-");
-  return {
-    year: parseInt(yStr ?? "2026", 10) || 2026,
-    month: parseInt(mStr ?? "1", 10) || 1,
-    day: parseInt(dStr ?? "1", 10) || 1,
-  };
+} | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  if (!match) return null;
+  const year = Number.parseInt(match[1]!, 10);
+  const month = Number.parseInt(match[2]!, 10);
+  const day = Number.parseInt(match[3]!, 10);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const dt = new Date(year, month - 1, day);
+  if (
+    dt.getFullYear() !== year ||
+    dt.getMonth() !== month - 1 ||
+    dt.getDate() !== day
+  ) {
+    return null;
+  }
+  return { year, month, day };
 }
 
 export function formatShortDate(dateStr: string): string {
-  const { month, day } = parseLocalDateParts(dateStr);
-  const monLabel = SHORT_MONTHS[month - 1] ?? "Jan";
-  return `${day} ${monLabel}`;
+  const parts = parseLocalDateParts(dateStr);
+  if (!parts) return dateStr;
+  const monLabel = SHORT_MONTHS[parts.month - 1] ?? "Jan";
+  return `${parts.day} ${monLabel}`;
 }
 
 export function formatLongDate(dateStr: string): string {
-  const { year, month, day } = parseLocalDateParts(dateStr);
-  const monLabel = SHORT_MONTHS[month - 1] ?? "Jan";
-  return `${String(day).padStart(2, "0")} ${monLabel} ${year}`;
+  const parts = parseLocalDateParts(dateStr);
+  if (!parts) return dateStr;
+  const monLabel = SHORT_MONTHS[parts.month - 1] ?? "Jan";
+  return `${String(parts.day).padStart(2, "0")} ${monLabel} ${parts.year}`;
 }
 
 export function formatMonthLabel(yearMonth: string): string {
@@ -70,8 +81,9 @@ export function formatFullMonthLabel(yearMonth: string): string {
 }
 
 export function getShortMonthName(dateStr: string): string {
-  const { month } = parseLocalDateParts(dateStr);
-  return SHORT_MONTHS[month - 1] ?? "Jan";
+  const parts = parseLocalDateParts(dateStr);
+  if (!parts) return "";
+  return SHORT_MONTHS[parts.month - 1] ?? "Jan";
 }
 
 export function formatShortDateFromIso(isoString: string): string {

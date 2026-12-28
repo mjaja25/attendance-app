@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Check, Pencil, Search, X } from "lucide-react";
 import {
   DAY_OF_WEEK_OPTIONS,
@@ -40,6 +40,7 @@ import type {
 } from "@/lib/types";
 import { ArchiveIcon } from "../Icons";
 import { InlineFilterStrip, InlineSelectSlot } from "../InlineFilterStrip";
+import { useModalA11y } from "../useModalA11y";
 
 export type ListCategory =
   | "semesters"
@@ -135,6 +136,23 @@ export function ManageListsTab({
   const [formError, setFormError] = useState<string | null>(null);
   const [classChangeNotice, setClassChangeNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [departmentOptions, setDepartmentOptions] = useState<string[]>(() =>
+    getCachedDepartmentNames()
+  );
+  const listModalRef = useRef<HTMLDivElement>(null);
+
+  useModalA11y({
+    open: modalOpen,
+    onClose: () => setModalOpen(false),
+    containerRef: listModalRef,
+    disabled: saving,
+  });
+
+  useEffect(() => {
+    if (modalOpen) {
+      setDepartmentOptions(getCachedDepartmentNames());
+    }
+  }, [modalOpen]);
 
   const semMap = useMemo(
     () => new Map(semesters.map((s) => [s.id, s.name])),
@@ -152,8 +170,6 @@ export function ManageListsTab({
     () => new Map(periods.map((p) => [p.id, p])),
     [periods]
   );
-
-  const departmentOptions = useMemo(() => getCachedDepartmentNames(), []);
 
   const effectiveClassSemFilter = useMemo(() => {
     if (classSemFilter === "ALL") return "ALL";
@@ -561,25 +577,39 @@ export function ManageListsTab({
     if (!currentId || !targetId) return;
     ids[index] = targetId;
     ids[swapIdx] = currentId;
-    await reorderMasterItems(category, ids, facultyName);
+    try {
+      await reorderMasterItems(category, ids, facultyName);
+    } catch (err) {
+      onFeedback(
+        err instanceof Error ? err.message : "Could not reorder items.",
+        true
+      );
+    }
   };
 
   const handleArchive = async (id: string, name: string) => {
-    if (category === "timetable") {
-      await setTimetableSlotArchived(id, true, facultyName);
-      onFeedback(`Archived timetable slot "${name}". Restore anytime from Archived.`);
-      return;
+    try {
+      if (category === "timetable") {
+        await setTimetableSlotArchived(id, true, facultyName);
+        onFeedback(`Archived timetable slot "${name}". Restore anytime from Archived.`);
+        return;
+      }
+      let impactSuffix = "";
+      if (category === "classes") {
+        const stuCount = students.filter((s) => !s.is_archived && s.class_id === id).length;
+        if (stuCount > 0) impactSuffix = ` (${stuCount} students stay safe in history)`;
+      } else if (category === "semesters") {
+        const clsCount = classes.filter((c) => !c.is_archived && c.semester_id === id).length;
+        if (clsCount > 0) impactSuffix = ` (${clsCount} classes remain safe in history)`;
+      }
+      await setMasterItemArchived(category, id, true, facultyName);
+      onFeedback(`Archived "${name}"${impactSuffix}. Restore anytime from Archived.`);
+    } catch (err) {
+      onFeedback(
+        err instanceof Error ? err.message : `Could not archive "${name}".`,
+        true
+      );
     }
-    let impactSuffix = "";
-    if (category === "classes") {
-      const stuCount = students.filter((s) => !s.is_archived && s.class_id === id).length;
-      if (stuCount > 0) impactSuffix = ` (${stuCount} students stay safe in history)`;
-    } else if (category === "semesters") {
-      const clsCount = classes.filter((c) => !c.is_archived && c.semester_id === id).length;
-      if (clsCount > 0) impactSuffix = ` (${clsCount} classes remain safe in history)`;
-    }
-    await setMasterItemArchived(category, id, true, facultyName);
-    onFeedback(`Archived "${name}"${impactSuffix}. Restore anytime from Archived.`);
   };
 
   const toggleElectiveStudent = (studentId: string) => {
@@ -814,7 +844,7 @@ export function ManageListsTab({
                           disabled={idx === 0}
                           onClick={() => handleMove(idx, -1)}
                           aria-label={`Move ${title} up`}
-                          className="w-9 h-9 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#103778] disabled:opacity-30 cursor-pointer"
+                          className="w-10 h-10 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#103778] disabled:opacity-30 cursor-pointer"
                         >
                           <ArrowUp className="w-4 h-4" />
                         </button>
@@ -823,7 +853,7 @@ export function ManageListsTab({
                           disabled={idx === activeItems.length - 1}
                           onClick={() => handleMove(idx, 1)}
                           aria-label={`Move ${title} down`}
-                          className="w-9 h-9 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#103778] disabled:opacity-30 cursor-pointer"
+                          className="w-10 h-10 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#103778] disabled:opacity-30 cursor-pointer"
                         >
                           <ArrowDown className="w-4 h-4" />
                         </button>
@@ -833,7 +863,7 @@ export function ManageListsTab({
                       type="button"
                       onClick={() => openEditModal(item.id)}
                       aria-label={`Edit ${title}`}
-                      className="w-9 h-9 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#103778] cursor-pointer"
+                      className="w-10 h-10 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#103778] cursor-pointer"
                     >
                       <Pencil className="w-4 h-4" />
                     </button>
@@ -841,7 +871,7 @@ export function ManageListsTab({
                       type="button"
                       onClick={() => handleArchive(item.id, title)}
                       aria-label={`Archive ${title}`}
-                      className="w-9 h-9 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#E14C4C] cursor-pointer"
+                      className="w-10 h-10 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#C93636] cursor-pointer"
                     >
                       <ArchiveIcon duotone={false} className="w-[17px] h-[17px]" />
                     </button>
@@ -867,9 +897,12 @@ export function ManageListsTab({
           role="dialog"
           aria-modal="true"
           aria-labelledby="list-item-modal-title"
-          onClick={() => setModalOpen(false)}
+          onClick={() => {
+            if (!saving) setModalOpen(false);
+          }}
         >
           <div
+            ref={listModalRef}
             className="modal-panel w-full sm:max-w-[460px] max-h-[90dvh] flex flex-col"
             onClick={(e) => e.stopPropagation()}
           >
@@ -882,9 +915,10 @@ export function ManageListsTab({
               </h2>
               <button
                 type="button"
+                disabled={saving}
                 onClick={() => setModalOpen(false)}
                 aria-label="Close modal"
-                className="w-9 h-9 inline-flex items-center justify-center text-[#475569] cursor-pointer"
+                className="w-10 h-10 inline-flex items-center justify-center text-[#475569] cursor-pointer disabled:opacity-50"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -897,10 +931,14 @@ export function ManageListsTab({
               {category === "classes" && (
                 <>
                   <div>
-                    <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                    <label
+                      htmlFor="list-form-class-sem"
+                      className="block text-[12px] font-semibold text-[#475569] mb-1"
+                    >
                       Semester
                     </label>
                     <select
+                      id="list-form-class-sem"
                       value={effectiveFormSemId}
                       onChange={(e) => setItemSemId(e.target.value)}
                       className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233]"
@@ -914,10 +952,14 @@ export function ManageListsTab({
                   </div>
                   <div className="grid grid-cols-2 gap-2.5">
                     <div>
-                      <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                      <label
+                        htmlFor="list-form-class-stream"
+                        className="block text-[12px] font-semibold text-[#475569] mb-1"
+                      >
                         Stream
                       </label>
                       <select
+                        id="list-form-class-stream"
                         value={itemStream}
                         onChange={(e) =>
                           setItemStream(e.target.value as ClassStream)
@@ -929,10 +971,14 @@ export function ManageListsTab({
                       </select>
                     </div>
                     <div>
-                      <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                      <label
+                        htmlFor="list-form-class-dept"
+                        className="block text-[12px] font-semibold text-[#475569] mb-1"
+                      >
                         Department
                       </label>
                       <select
+                        id="list-form-class-dept"
                         value={itemDepartment}
                         onChange={(e) => setItemDepartment(e.target.value)}
                         className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233]"
@@ -957,10 +1003,14 @@ export function ManageListsTab({
               {(category === "subjects" || category === "timetable") && (
                 <div className="grid grid-cols-2 gap-2.5">
                   <div>
-                    <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                    <label
+                      htmlFor="list-form-sem"
+                      className="block text-[12px] font-semibold text-[#475569] mb-1"
+                    >
                       Semester
                     </label>
                     <select
+                      id="list-form-sem"
                       value={effectiveFormSemId}
                       onChange={(e) => {
                         const nextSemId = e.target.value;
@@ -976,8 +1026,18 @@ export function ManageListsTab({
                         if (category === "timetable") {
                           setTtFaculty(firstSubj?.assigned_faculty_name ?? "");
                         }
-                        setClassChangeNotice(null);
-                        setElectiveStudentIds([]);
+                        if (
+                          category === "subjects" &&
+                          editingId &&
+                          electiveStudentIds.length > 0
+                        ) {
+                          setClassChangeNotice(
+                            "Changing semester keeps currently checked students below — verify the roster before saving."
+                          );
+                        } else {
+                          setClassChangeNotice(null);
+                          setElectiveStudentIds([]);
+                        }
                       }}
                       className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233]"
                     >
@@ -989,10 +1049,14 @@ export function ManageListsTab({
                     </select>
                   </div>
                   <div>
-                    <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                    <label
+                      htmlFor="list-form-class"
+                      className="block text-[12px] font-semibold text-[#475569] mb-1"
+                    >
                       Class
                     </label>
                     <select
+                      id="list-form-class"
                       value={effectiveFormClassId}
                       disabled={classesForFormSem.length === 0}
                       onChange={(e) => {
@@ -1016,7 +1080,7 @@ export function ManageListsTab({
                           setTtFaculty(nextSubj?.assigned_faculty_name ?? "");
                         }
                       }}
-                      className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] disabled:bg-[#F6F8FB] disabled:text-[#64748B]"
+                      className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] disabled:bg-[#F6F8FB] disabled:text-[#475569]"
                     >
                       {classesForFormSem.length === 0 ? (
                         <option value="">No classes in semester</option>
@@ -1042,10 +1106,14 @@ export function ManageListsTab({
                 <>
                   <div className="grid grid-cols-2 gap-2.5">
                     <div>
-                      <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                      <label
+                        htmlFor="list-form-tt-day"
+                        className="block text-[12px] font-semibold text-[#475569] mb-1"
+                      >
                         Weekday
                       </label>
                       <select
+                        id="list-form-tt-day"
                         value={String(ttDay)}
                         onChange={(e) =>
                           setTtDay(Number(e.target.value) as DayOfWeek)
@@ -1060,10 +1128,14 @@ export function ManageListsTab({
                       </select>
                     </div>
                     <div>
-                      <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                      <label
+                        htmlFor="list-form-tt-period"
+                        className="block text-[12px] font-semibold text-[#475569] mb-1"
+                      >
                         Period
                       </label>
                       <select
+                        id="list-form-tt-period"
                         value={effectiveTtPeriodId}
                         onChange={(e) => setTtPeriodId(e.target.value)}
                         className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233]"
@@ -1077,10 +1149,14 @@ export function ManageListsTab({
                     </div>
                   </div>
                   <div>
-                    <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                    <label
+                      htmlFor="list-form-tt-subject"
+                      className="block text-[12px] font-semibold text-[#475569] mb-1"
+                    >
                       Subject
                     </label>
                     <select
+                      id="list-form-tt-subject"
                       value={effectiveTtSubjectId}
                       disabled={subjectsForFormClass.length === 0}
                       onChange={(e) => {
@@ -1088,7 +1164,7 @@ export function ManageListsTab({
                         const chosen = subMap.get(e.target.value);
                         setTtFaculty(chosen?.assigned_faculty_name ?? "");
                       }}
-                      className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] disabled:bg-[#F6F8FB] disabled:text-[#64748B]"
+                      className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] disabled:bg-[#F6F8FB] disabled:text-[#475569]"
                     >
                       {subjectsForFormClass.length === 0 ? (
                         <option value="">No subjects in this class</option>
@@ -1103,10 +1179,14 @@ export function ManageListsTab({
                   </div>
                   <div className="grid grid-cols-2 gap-2.5">
                     <div>
-                      <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                      <label
+                        htmlFor="list-form-tt-faculty"
+                        className="block text-[12px] font-semibold text-[#475569] mb-1"
+                      >
                         Faculty (Optional)
                       </label>
                       <input
+                        id="list-form-tt-faculty"
                         type="text"
                         value={ttFaculty}
                         onChange={(e) => setTtFaculty(e.target.value)}
@@ -1115,10 +1195,14 @@ export function ManageListsTab({
                       />
                     </div>
                     <div>
-                      <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                      <label
+                        htmlFor="list-form-tt-room"
+                        className="block text-[12px] font-semibold text-[#475569] mb-1"
+                      >
                         Room (Optional)
                       </label>
                       <input
+                        id="list-form-tt-room"
                         type="text"
                         value={ttRoom}
                         onChange={(e) => setTtRoom(e.target.value)}
@@ -1132,10 +1216,14 @@ export function ManageListsTab({
 
               {category !== "timetable" && (
                 <div>
-                  <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                  <label
+                    htmlFor="list-form-item-name"
+                    className="block text-[12px] font-semibold text-[#475569] mb-1"
+                  >
                     {categorySingular} Name
                   </label>
                   <input
+                    id="list-form-item-name"
                     type="text"
                     required
                     value={itemName}
@@ -1157,12 +1245,16 @@ export function ManageListsTab({
               {(category === "subjects" || category === "periods") && (
                 <div className={category === "subjects" ? "grid grid-cols-2 gap-2.5" : undefined}>
                   <div>
-                    <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                    <label
+                      htmlFor="list-form-code-or-time"
+                      className="block text-[12px] font-semibold text-[#475569] mb-1"
+                    >
                       {category === "subjects"
                         ? "Paper Code (Optional)"
                         : "Timing (Optional)"}
                     </label>
                     <input
+                      id="list-form-code-or-time"
                       type="text"
                       value={itemCodeOrTime}
                       onChange={(e) => setItemCodeOrTime(e.target.value)}
@@ -1176,10 +1268,14 @@ export function ManageListsTab({
                   </div>
                   {category === "subjects" && (
                     <div>
-                      <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                      <label
+                        htmlFor="list-form-paper-type"
+                        className="block text-[12px] font-semibold text-[#475569] mb-1"
+                      >
                         Paper Type
                       </label>
                       <select
+                        id="list-form-paper-type"
                         value={itemPaperType}
                         onChange={(e) => {
                           const nextType = e.target.value as SubjectPaperType;
@@ -1214,10 +1310,14 @@ export function ManageListsTab({
                 <>
                   <div className="grid grid-cols-2 gap-2.5">
                     <div>
-                      <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                      <label
+                        htmlFor="list-form-subj-dept"
+                        className="block text-[12px] font-semibold text-[#475569] mb-1"
+                      >
                         Department
                       </label>
                       <select
+                        id="list-form-subj-dept"
                         value={itemDepartment}
                         onChange={(e) => setItemDepartment(e.target.value)}
                         className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233]"
@@ -1236,10 +1336,14 @@ export function ManageListsTab({
                       </select>
                     </div>
                     <div>
-                      <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                      <label
+                        htmlFor="list-form-subj-faculty"
+                        className="block text-[12px] font-semibold text-[#475569] mb-1"
+                      >
                         Faculty Owner
                       </label>
                       <input
+                        id="list-form-subj-faculty"
                         type="text"
                         value={itemAssignedFaculty}
                         onChange={(e) => setItemAssignedFaculty(e.target.value)}
@@ -1311,7 +1415,7 @@ export function ManageListsTab({
                                       )
                                 );
                               }}
-                              className="text-[#103778] cursor-pointer"
+                              className="min-h-[36px] px-1.5 -my-1.5 inline-flex items-center text-[#103778] cursor-pointer"
                             >
                               Toggle All
                             </button>
@@ -1321,10 +1425,11 @@ export function ManageListsTab({
                           <Search className="w-3.5 h-3.5 text-[#94A3B8] absolute left-4 top-1/2 -translate-y-1/2" />
                           <input
                             type="text"
+                            aria-label="Filter enrolled students by roll number or name"
                             value={studentPickerSearch}
                             onChange={(e) => setStudentPickerSearch(e.target.value)}
                             placeholder="Filter students by roll or name..."
-                            className="w-full h-7 pl-6 pr-2 text-[12px] bg-transparent border-none text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none"
+                            className="w-full h-8 pl-6 pr-2 text-[12px] bg-transparent border-none text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none"
                           />
                         </div>
                         <div className="max-h-[170px] overflow-y-auto divide-y divide-[#E5E9F0]">
@@ -1387,7 +1492,7 @@ export function ManageListsTab({
               )}
 
               {formError && (
-                <p className="text-[12px] font-medium text-[#E14C4C]">
+                <p className="text-[12px] font-medium text-[#C93636]">
                   {formError}
                 </p>
               )}

@@ -139,6 +139,7 @@ export interface LockedMonthRecord {
   class_id: string; // specific class_id or "ALL"
   is_locked: boolean;
   locked_by: string;
+  locked_by_user_id?: string;
   locked_at: string;
   updated_at: string;
 }
@@ -166,6 +167,7 @@ export interface SyncQueueItem {
   payload: Record<string, unknown>;
   status: SyncItemStatus;
   created_at: string;
+  seq?: number;
   synced_at?: string;
   error_message?: string;
 }

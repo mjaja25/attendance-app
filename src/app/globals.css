@@ -24,10 +24,10 @@
   --ink-leave: #B45309;
   --ink-absent: #C93636;
 
-  /* Semantic Status Fills */
-  --status-present: #3CB381;
+  /* Semantic Status Fills (WCAG AA >= 4.5:1 against white & inverse text) */
+  --status-present: #1E7E57;
   --status-present-tint: #ECF8F2;
-  --status-absent: #E14C4C;
+  --status-absent: #C93636;
   --status-absent-tint: #FDECEC;
   --status-leave: #B45309;
   --status-leave-tint: #FEF5E7;
@@ -213,27 +213,18 @@ body {
   position: absolute;
   inset: 0;
   width: 55%;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(255, 255, 255, 0.28) 50%,
-    transparent 100%
-  );
+  background-color: rgba(255, 255, 255, 0.16);
   pointer-events: none;
   transform: translateX(-100%);
 }
 
 .btn-navy-outline.btn-progress-sweep[data-loading="true"]::after {
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(16, 55, 120, 0.14) 50%,
-    transparent 100%
-  );
+  background-color: rgba(16, 55, 120, 0.1);
 }
 
 /* Top-right utility chip */
 .utility-chip {
+  position: relative;
   height: 30px;
   padding: 0 10px;
   border-radius: 4px;
@@ -248,6 +239,12 @@ body {
   cursor: pointer;
   white-space: nowrap;
   transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease, transform 90ms ease-out;
+}
+
+.utility-chip::before {
+  content: "";
+  position: absolute;
+  inset: -6px 0;
 }
 
 .utility-chip:hover:not(:disabled) {
@@ -416,8 +413,22 @@ body {
   outline: none;
 }
 
+.scrollbar-none {
+  scrollbar-width: none;
+}
+
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
 .inline-filter-slot:focus-within .inline-filter-label {
   color: var(--navy-primary);
+}
+
+.inline-filter-slot:has(:focus-visible) {
+  outline: 2px solid var(--navy-primary);
+  outline-offset: -2px;
+  border-radius: 3px;
 }
 
 /* 4px square monogram avatar (34px below 380px, 38px above) */
@@ -643,7 +654,7 @@ body {
   }
 
   .pal-btn-wrap[data-active="true"][data-pop="true"] .pal-btn-box {
-    animation: pal-pop 180ms cubic-bezier(0.2, 0.8, 0.2, 1) 1;
+    animation: pal-pop 140ms cubic-bezier(0.2, 0.8, 0.2, 1) 1;
   }
 
   .modal-panel {

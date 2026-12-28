@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   ArrowDown,
   ArrowUp,
@@ -39,9 +40,16 @@ type AdminTab = "requests" | "faculty" | "deactivated" | "departments";
 
 type ConfirmAction =
   | { kind: "promote"; profileId: string }
-  | { kind: "demote"; profileId: string }
+  | { kind: "demote"; profileId: string; nextRole: FacultyRole }
   | { kind: "deactivate"; profileId: string }
   | { kind: "delete"; profileId: string; isPendingReject?: boolean };
+
+function sanitizeTelHref(rawPhone: string): string | null {
+  const cleaned = rawPhone.replace(/[^\d+\-() ]/g, "").replace(/\s+/g, "");
+  const digits = cleaned.replace(/\D/g, "");
+  if (digits.length < 3) return null;
+  return `tel:${cleaned}`;
+}
 
 const ROLE_OPTIONS: Array<{ value: FacultyRole; label: string }> = [
   { value: "faculty", label: "Faculty" },
@@ -57,6 +65,9 @@ function formatShortDate(iso: string): string {
 }
 
 export function AdminPortalView() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const searchParamsKey = searchParams?.toString() ?? "";
   const { swUpdateReady, applySwUpdate, refreshAuthState, applyAuthState } =
     useAppBootstrap();
 
@@ -64,6 +75,9 @@ export function AdminPortalView() {
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
+  const [confirmDeleteDeptId, setConfirmDeleteDeptId] = useState<string | null>(
+    null
+  );
   const [portalState, setPortalState] = useState<AdminPortalLoadResult | null>(
     null
   );
@@ -71,6 +85,10 @@ export function AdminPortalView() {
     text: string;
     isError?: boolean;
   } | null>(null);
+  const loadReqIdRef = useRef(0);
+  const lastServerProfileByIdRef = useRef<Map<string, AdminFacultyProfile>>(
+    new Map()
+  );
 
   // Inline Admin Sign-in form (when unauthenticated)
   const [loginEmail, setLoginEmail] = useState("");
@@ -93,7 +111,10 @@ export function AdminPortalView() {
   const [editingNameValue, setEditingNameValue] = useState("");
 
   useEffect(() => {
-    const tab = new URLSearchParams(window.location.search).get("tab");
+    const query =
+      searchParamsKey ||
+      (typeof window !== "undefined" ? window.location.search : "");
+    const tab = new URLSearchParams(query).get("tab");
     if (
       tab === "requests" ||
       tab === "faculty" ||
@@ -101,37 +122,60 @@ export function AdminPortalView() {
       tab === "departments"
     ) {
       setActiveTab(tab);
+      setConfirmAction(null);
+      setConfirmDeleteDeptId(null);
     }
-  }, []);
+  }, [searchParamsKey]);
 
   const loadData = useCallback(async () => {
+    const reqId = ++loadReqIdRef.current;
     setLoading(true);
     try {
       const res = await fetchAdminPortalData();
+      if (reqId !== loadReqIdRef.current) return;
       setPortalState(res);
       if (res.status === "ok") {
+        const prevServerMap = lastServerProfileByIdRef.current;
         setDraftRoleById((prev) => {
-          const next = { ...prev };
+          const next: Record<string, FacultyRole> = {};
           for (const p of res.profiles) {
-            if (!next[p.id]) next[p.id] = p.role;
+            const prevServer = prevServerMap.get(p.id);
+            const existingDraft = prev[p.id];
+            const userEdited =
+              existingDraft !== undefined &&
+              prevServer !== undefined &&
+              existingDraft !== prevServer.role;
+            next[p.id] = userEdited ? existingDraft : p.role;
           }
           return next;
         });
         setDraftDeptById((prev) => {
-          const next = { ...prev };
+          const next: Record<string, string> = {};
           for (const p of res.profiles) {
-            if (next[p.id] === undefined) next[p.id] = p.department_name;
+            const prevServer = prevServerMap.get(p.id);
+            const existingDraft = prev[p.id];
+            const userEdited =
+              existingDraft !== undefined &&
+              prevServer !== undefined &&
+              existingDraft !== prevServer.department_name;
+            next[p.id] = userEdited ? existingDraft : p.department_name;
           }
           return next;
         });
+        lastServerProfileByIdRef.current = new Map(
+          res.profiles.map((p) => [p.id, p])
+        );
       }
     } catch (err) {
+      if (reqId !== loadReqIdRef.current) return;
       setFeedback({
         text: err instanceof Error ? err.message : "Could not load Admin Portal.",
         isError: true,
       });
     } finally {
-      setLoading(false);
+      if (reqId === loadReqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -187,9 +231,20 @@ export function AdminPortalView() {
   };
 
   const handleSignOut = async () => {
-    await signOutFaculty({ clearLocalCache: false });
-    await refreshAuthState({ force: true });
-    await loadData();
+    setBusyId("signout");
+    setFeedback(null);
+    try {
+      await signOutFaculty({ clearLocalCache: false });
+      await refreshAuthState({ force: true });
+      await loadData();
+    } catch (err) {
+      setFeedback({
+        text: err instanceof Error ? err.message : "Could not sign out.",
+        isError: true,
+      });
+    } finally {
+      setBusyId(null);
+    }
   };
 
   const handleApprovePending = async (profile: AdminFacultyProfile) => {
@@ -360,7 +415,7 @@ export function AdminPortalView() {
           {profile.display_name}
         </span>
         {isSelf && (
-          <span className="px-1.5 py-0.5 rounded-[4px] bg-[#F6F8FB] border border-[#E5E9F0] text-[10px] font-semibold text-[#64748B] shrink-0">
+          <span className="px-1.5 py-0.5 rounded-[4px] bg-[#F6F8FB] border border-[#E5E9F0] text-[10px] font-semibold text-[#475569] shrink-0">
             You
           </span>
         )}
@@ -370,7 +425,7 @@ export function AdminPortalView() {
           onClick={() => handleStartEditName(profile)}
           aria-label={`Edit name for ${profile.display_name}`}
           title="Edit faculty name"
-          className="w-7 h-7 inline-flex items-center justify-center rounded-[4px] text-[#64748B] hover:text-[#103778] hover:bg-[#F6F8FB] shrink-0 cursor-pointer disabled:opacity-45"
+          className="w-10 h-10 -my-1.5 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#103778] hover:bg-[#F6F8FB] shrink-0 cursor-pointer disabled:opacity-45"
         >
           <Pencil className="w-3.5 h-3.5" />
         </button>
@@ -440,6 +495,7 @@ export function AdminPortalView() {
   const handleRemoveDepartment = async (id: string, name: string) => {
     setBusyId(`dept:${id}`);
     setFeedback(null);
+    setConfirmDeleteDeptId(null);
     try {
       await removeSharedDepartment(id);
       setFeedback({ text: `Removed "${name}" from shared departments.` });
@@ -486,16 +542,37 @@ export function AdminPortalView() {
         </button>
       }
       subTabsOverride={
-        isAuthorizedAdmin
-          ? subTabs.map((tab) => {
+        isAuthorizedAdmin ? (
+          <div role="tablist" aria-label="Admin portal sections" className="flex items-center gap-5">
+            {subTabs.map((tab, tabIdx) => {
               const isActive = tab.id === activeTab;
               return (
                 <button
                   key={tab.id}
+                  id={`admin-tab-${tab.id}`}
                   type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  tabIndex={isActive ? 0 : -1}
                   onClick={() => {
                     setActiveTab(tab.id);
                     setConfirmAction(null);
+                    setConfirmDeleteDeptId(null);
+                    router.replace(`/admin?tab=${tab.id}`, { scroll: false });
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+                    e.preventDefault();
+                    const nextIdx =
+                      e.key === "ArrowRight"
+                        ? (tabIdx + 1) % subTabs.length
+                        : (tabIdx - 1 + subTabs.length) % subTabs.length;
+                    const nextTab = subTabs[nextIdx]!;
+                    setActiveTab(nextTab.id);
+                    setConfirmAction(null);
+                    setConfirmDeleteDeptId(null);
+                    router.replace(`/admin?tab=${nextTab.id}`, { scroll: false });
+                    document.getElementById(`admin-tab-${nextTab.id}`)?.focus();
                   }}
                   className={`relative py-2.5 text-[13.5px] font-semibold whitespace-nowrap cursor-pointer transition-colors duration-100 ${
                     isActive
@@ -512,8 +589,9 @@ export function AdminPortalView() {
                   )}
                 </button>
               );
-            })
-          : undefined
+            })}
+          </div>
+        ) : undefined
       }
     >
       {feedback && (
@@ -530,9 +608,9 @@ export function AdminPortalView() {
             type="button"
             onClick={() => setFeedback(null)}
             aria-label="Dismiss notification"
-            className="text-[#64748B] cursor-pointer shrink-0"
+            className="w-10 h-10 -my-2 -mr-2 inline-flex items-center justify-center text-[#475569] cursor-pointer shrink-0"
           >
-            <X className="w-3.5 h-3.5" />
+            <X className="w-4 h-4" />
           </button>
         </div>
       )}
@@ -656,8 +734,9 @@ export function AdminPortalView() {
           <div className="mt-4 flex justify-center gap-2">
             <button
               type="button"
+              disabled={busyId === "signout"}
               onClick={() => void handleSignOut()}
-              className="utility-chip h-9 px-3"
+              className="utility-chip h-10 px-3"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span>Sign Out</span>
@@ -676,7 +755,7 @@ export function AdminPortalView() {
           <div className="px-4 py-2.5 bg-[#F6F8FB] hairline-b flex flex-wrap items-center justify-between gap-2 text-[12px]">
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 tabular-mono text-[#1A2233]">
               <span className="inline-flex items-center gap-1.5">
-                <span className="w-[6px] h-[6px] rounded-full bg-[#3CB381]" />
+                <span className="w-[6px] h-[6px] rounded-full bg-[#1E7E57]" />
                 <strong>{activeProfiles.length}</strong> Active
               </span>
               <span className="text-[#CBD5E1]">•</span>
@@ -707,7 +786,7 @@ export function AdminPortalView() {
             pendingProfiles.length === 0 ? (
               <div className="px-4 py-12 text-center max-w-[420px] mx-auto">
                 <UserCheck
-                  className="w-6 h-6 text-[#3CB381] mx-auto mb-2"
+                  className="w-6 h-6 text-[#1E7E57] mx-auto mb-2"
                   strokeWidth={1.75}
                 />
                 <p className="text-[14px] font-semibold text-[#1A2233]">
@@ -746,15 +825,25 @@ export function AdminPortalView() {
                           </div>
                           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[12px] text-[#475569]">
                             {profile.phone ? (
-                              <a
-                                href={`tel:${profile.phone}`}
-                                className="inline-flex items-center gap-1 tabular-mono text-[#103778] hover:underline"
-                              >
-                                <Phone className="w-3 h-3 shrink-0" />
-                                <span>{profile.phone}</span>
-                              </a>
+                              (() => {
+                                const telHref = sanitizeTelHref(profile.phone);
+                                return telHref ? (
+                                  <a
+                                    href={telHref}
+                                    className="inline-flex items-center gap-1 tabular-mono text-[#103778] hover:underline"
+                                  >
+                                    <Phone className="w-3 h-3 shrink-0" />
+                                    <span>{profile.phone}</span>
+                                  </a>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 tabular-mono text-[#475569]">
+                                    <Phone className="w-3 h-3 shrink-0" />
+                                    <span>{profile.phone}</span>
+                                  </span>
+                                );
+                              })()
                             ) : (
-                              <span className="text-[#94A3B8]">No phone</span>
+                              <span className="text-[#64748B]">No phone</span>
                             )}
                             {reqDate && (
                               <span className="text-[#64748B] tabular-mono">
@@ -812,7 +901,7 @@ export function AdminPortalView() {
                           type="button"
                           disabled={isBusyRow}
                           onClick={() => void handleApprovePending(profile)}
-                          className="h-9 px-3.5 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12px] font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                          className="h-10 px-3.5 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12px] font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                         >
                           <Check className="w-3.5 h-3.5" />
                           <span>Approve</span>
@@ -828,7 +917,7 @@ export function AdminPortalView() {
                               isPendingReject: true,
                             })
                           }
-                          className="h-9 px-3 rounded-[4px] border border-[#F5C2C2] bg-[#FDECEC] text-[#C93636] text-[12px] font-semibold cursor-pointer disabled:opacity-50"
+                          className="h-10 px-3 rounded-[4px] border border-[#F5C2C2] bg-[#FDECEC] text-[#C93636] text-[12px] font-semibold cursor-pointer disabled:opacity-50"
                         >
                           Reject &amp; Remove
                         </button>
@@ -844,14 +933,14 @@ export function AdminPortalView() {
                               type="button"
                               disabled={isBusyRow}
                               onClick={() => void handleDeleteUser(profile, true)}
-                              className="h-8 px-3 rounded-[4px] bg-[#C93636] text-white text-[11.5px] font-bold cursor-pointer disabled:opacity-60"
+                              className="h-10 px-3 rounded-[4px] bg-[#C93636] text-white text-[11.5px] font-bold cursor-pointer disabled:opacity-60"
                             >
                               Confirm Remove
                             </button>
                             <button
                               type="button"
                               onClick={() => setConfirmAction(null)}
-                              className="h-8 px-2.5 rounded-[4px] border border-[#CBD5E1] bg-white text-[#475569] text-[11.5px] font-semibold cursor-pointer"
+                              className="h-10 px-2.5 rounded-[4px] border border-[#CBD5E1] bg-white text-[#475569] text-[11.5px] font-semibold cursor-pointer"
                             >
                               Cancel
                             </button>
@@ -910,15 +999,24 @@ export function AdminPortalView() {
                           <div className="text-[12px] text-[#64748B] tabular-mono truncate">
                             {profile.email}
                           </div>
-                          {profile.phone && (
-                            <a
-                              href={`tel:${profile.phone}`}
-                              className="inline-flex items-center gap-1 text-[12px] tabular-mono text-[#103778] hover:underline"
-                            >
-                              <Phone className="w-3 h-3 shrink-0" />
-                              <span>{profile.phone}</span>
-                            </a>
-                          )}
+                          {profile.phone &&
+                            (() => {
+                              const telHref = sanitizeTelHref(profile.phone);
+                              return telHref ? (
+                                <a
+                                  href={telHref}
+                                  className="inline-flex items-center gap-1 text-[12px] tabular-mono text-[#103778] hover:underline"
+                                >
+                                  <Phone className="w-3 h-3 shrink-0" />
+                                  <span>{profile.phone}</span>
+                                </a>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 text-[12px] tabular-mono text-[#475569]">
+                                  <Phone className="w-3 h-3 shrink-0" />
+                                  <span>{profile.phone}</span>
+                                </span>
+                              );
+                            })()}
                         </div>
                         <span
                           className={`px-2 py-0.5 rounded-[4px] text-[10.5px] font-bold uppercase tracking-[0.04em] shrink-0 ${
@@ -973,12 +1071,13 @@ export function AdminPortalView() {
                               setConfirmAction({
                                 kind: "demote",
                                 profileId: profile.id,
+                                nextRole,
                               });
                               return;
                             }
                             void handleUpdateAccount(profile, { role: nextRole });
                           }}
-                          className="h-9 px-2 text-[16px] md:text-[12.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] disabled:opacity-55"
+                          className="h-10 px-2 text-[16px] md:text-[12.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] disabled:opacity-55"
                         >
                           {ROLE_OPTIONS.map((r) => (
                             <option key={r.value} value={r.value}>
@@ -999,7 +1098,7 @@ export function AdminPortalView() {
                                 profileId: profile.id,
                               })
                             }
-                            className="h-8 px-2.5 rounded-[4px] border border-[#CBD5E1] bg-[#F6F8FB] hover:bg-[#EDF2F9] text-[#103778] text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-45"
+                            className="h-10 px-2.5 rounded-[4px] border border-[#CBD5E1] bg-[#F6F8FB] hover:bg-[#EDF2F9] text-[#103778] text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-45"
                           >
                             <ArrowUp className="w-3.5 h-3.5" />
                             <span>Promote to Admin</span>
@@ -1017,9 +1116,10 @@ export function AdminPortalView() {
                               setConfirmAction({
                                 kind: "demote",
                                 profileId: profile.id,
+                                nextRole: "faculty",
                               })
                             }
-                            className="h-8 px-2.5 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#475569] text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                            className="h-10 px-2.5 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#475569] text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                           >
                             <ArrowDown className="w-3.5 h-3.5" />
                             <span>Demote to Faculty</span>
@@ -1040,7 +1140,7 @@ export function AdminPortalView() {
                               profileId: profile.id,
                             })
                           }
-                          className="h-8 px-2.5 rounded-[4px] border border-[#F5D0A9] bg-[#FEF5E7] text-[#B45309] text-[11.5px] font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                          className="h-10 px-2.5 rounded-[4px] border border-[#F5D0A9] bg-[#FEF5E7] text-[#B45309] text-[11.5px] font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           Deactivate
                         </button>
@@ -1061,7 +1161,7 @@ export function AdminPortalView() {
                               profileId: profile.id,
                             })
                           }
-                          className="h-8 px-2.5 rounded-[4px] border border-[#F5C2C2] bg-[#FDECEC] text-[#C93636] text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                          className="h-10 px-2.5 rounded-[4px] border border-[#F5C2C2] bg-[#FDECEC] text-[#C93636] text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           <Trash2 className="w-3 h-3" />
                           <span>Remove</span>
@@ -1082,7 +1182,10 @@ export function AdminPortalView() {
                             {activeConfirm.kind === "promote"
                               ? `Promote ${profile.display_name} to Admin? They will be able to approve requests, promote/demote, deactivate, and remove users.`
                               : activeConfirm.kind === "demote"
-                                ? `Demote ${profile.display_name} from Admin to Faculty?`
+                                ? `Demote ${profile.display_name} from Admin to ${
+                                    ROLE_OPTIONS.find((r) => r.value === activeConfirm.nextRole)?.label ??
+                                    activeConfirm.nextRole.toUpperCase()
+                                  }?`
                                 : activeConfirm.kind === "deactivate"
                                   ? `Deactivate ${profile.display_name}? Their access will be suspended until reactivated.`
                                   : `Permanently remove ${profile.display_name}? Attendance history stays intact (names are stored as text), and they can re-apply later.`}
@@ -1099,10 +1202,15 @@ export function AdminPortalView() {
                                     `Promoted ${profile.display_name} to Admin.`
                                   );
                                 } else if (activeConfirm.kind === "demote") {
+                                  const roleLabel =
+                                    ROLE_OPTIONS.find(
+                                      (r) => r.value === activeConfirm.nextRole
+                                    )?.label ??
+                                    activeConfirm.nextRole.toUpperCase();
                                   void handleUpdateAccount(
                                     profile,
-                                    { role: "faculty" },
-                                    `Demoted ${profile.display_name} to Faculty.`
+                                    { role: activeConfirm.nextRole },
+                                    `Demoted ${profile.display_name} to ${roleLabel}.`
                                   );
                                 } else if (activeConfirm.kind === "deactivate") {
                                   void handleUpdateAccount(profile, {
@@ -1113,7 +1221,7 @@ export function AdminPortalView() {
                                   void handleDeleteUser(profile, false);
                                 }
                               }}
-                              className={`h-8 px-3 rounded-[4px] text-white text-[11.5px] font-bold cursor-pointer disabled:opacity-60 ${
+                              className={`h-10 px-3 rounded-[4px] text-white text-[11.5px] font-bold cursor-pointer disabled:opacity-60 ${
                                 activeConfirm.kind === "promote"
                                   ? "bg-[#103778]"
                                   : activeConfirm.kind === "delete"
@@ -1132,7 +1240,7 @@ export function AdminPortalView() {
                             <button
                               type="button"
                               onClick={() => setConfirmAction(null)}
-                              className="h-8 px-2.5 rounded-[4px] border border-[#CBD5E1] bg-white text-[#475569] text-[11.5px] font-semibold cursor-pointer"
+                              className="h-10 px-2.5 rounded-[4px] border border-[#CBD5E1] bg-white text-[#475569] text-[11.5px] font-semibold cursor-pointer"
                             >
                               Cancel
                             </button>
@@ -1169,15 +1277,24 @@ export function AdminPortalView() {
                             {profile.email}
                           </div>
                           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[12px] text-[#475569]">
-                            {profile.phone && (
-                              <a
-                                href={`tel:${profile.phone}`}
-                                className="inline-flex items-center gap-1 tabular-mono text-[#103778] hover:underline"
-                              >
-                                <Phone className="w-3 h-3 shrink-0" />
-                                <span>{profile.phone}</span>
-                              </a>
-                            )}
+                            {profile.phone &&
+                              (() => {
+                                const telHref = sanitizeTelHref(profile.phone);
+                                return telHref ? (
+                                  <a
+                                    href={telHref}
+                                    className="inline-flex items-center gap-1 tabular-mono text-[#103778] hover:underline"
+                                  >
+                                    <Phone className="w-3 h-3 shrink-0" />
+                                    <span>{profile.phone}</span>
+                                  </a>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 tabular-mono text-[#475569]">
+                                    <Phone className="w-3 h-3 shrink-0" />
+                                    <span>{profile.phone}</span>
+                                  </span>
+                                );
+                              })()}
                             {profile.department_name && (
                               <span>{profile.department_name}</span>
                             )}
@@ -1202,7 +1319,7 @@ export function AdminPortalView() {
                               `Reactivated ${profile.display_name}. They can access the register again.`
                             )
                           }
-                          className="h-9 px-3.5 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12px] font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                          className="h-10 px-3.5 rounded-[4px] bg-[#103778] hover:bg-[#0B2859] text-white text-[12px] font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                         >
                           <Check className="w-3.5 h-3.5" />
                           <span>Reactivate</span>
@@ -1217,7 +1334,7 @@ export function AdminPortalView() {
                               profileId: profile.id,
                             })
                           }
-                          className="h-9 px-3 rounded-[4px] border border-[#F5C2C2] bg-[#FDECEC] text-[#C93636] text-[12px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          className="h-10 px-3 rounded-[4px] border border-[#F5C2C2] bg-[#FDECEC] text-[#C93636] text-[12px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                           <span>Remove Permanently</span>
@@ -1234,14 +1351,14 @@ export function AdminPortalView() {
                               type="button"
                               disabled={isBusyRow}
                               onClick={() => void handleDeleteUser(profile, false)}
-                              className="h-8 px-3 rounded-[4px] bg-[#C93636] text-white text-[11.5px] font-bold cursor-pointer disabled:opacity-60"
+                              className="h-10 px-3 rounded-[4px] bg-[#C93636] text-white text-[11.5px] font-bold cursor-pointer disabled:opacity-60"
                             >
                               Confirm Remove
                             </button>
                             <button
                               type="button"
                               onClick={() => setConfirmAction(null)}
-                              className="h-8 px-2.5 rounded-[4px] border border-[#CBD5E1] bg-white text-[#475569] text-[11.5px] font-semibold cursor-pointer"
+                              className="h-10 px-2.5 rounded-[4px] border border-[#CBD5E1] bg-white text-[#475569] text-[11.5px] font-semibold cursor-pointer"
                             >
                               Cancel
                             </button>
@@ -1267,6 +1384,12 @@ export function AdminPortalView() {
                 </p>
 
                 <div className="flex gap-2">
+                  <label
+                    htmlFor="shared-department-input"
+                    className="sr-only"
+                  >
+                    New shared department name
+                  </label>
                   <input
                     id="shared-department-input"
                     type="text"
@@ -1295,31 +1418,64 @@ export function AdminPortalView() {
                 <div>
                   {departments.map((dept) => {
                     const isBusyRow = busyId === `dept:${dept.id}`;
+                    const isConfirmingDeptDelete = confirmDeleteDeptId === dept.id;
                     return (
                       <div
                         key={dept.id}
-                        className="register-row px-4 py-3 hairline-b flex items-center justify-between gap-2"
+                        className="px-4 py-3 hairline-b space-y-2.5"
                       >
-                        <div className="min-w-0 flex-1">
-                          <div className="text-[13.5px] font-semibold text-[#1A2233] truncate">
-                            {dept.name}
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[13.5px] font-semibold text-[#1A2233] truncate">
+                              {dept.name}
+                            </div>
+                            <div className="text-[12px] text-[#64748B] mt-0.5 truncate">
+                              Added by {dept.created_by}
+                            </div>
                           </div>
-                          <div className="text-[12px] text-[#64748B] mt-0.5 truncate">
-                            Added by {dept.created_by}
-                          </div>
+
+                          <button
+                            type="button"
+                            disabled={isBusyRow}
+                            onClick={() =>
+                              setConfirmDeleteDeptId((curr) =>
+                                curr === dept.id ? null : dept.id
+                              )
+                            }
+                            aria-expanded={isConfirmingDeptDelete}
+                            aria-label={`Remove ${dept.name} from shared departments`}
+                            className="w-10 h-10 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#C93636] cursor-pointer disabled:opacity-40 shrink-0"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
                         </div>
 
-                        <button
-                          type="button"
-                          disabled={isBusyRow}
-                          onClick={() =>
-                            void handleRemoveDepartment(dept.id, dept.name)
-                          }
-                          aria-label={`Remove ${dept.name} from shared departments`}
-                          className="w-9 h-9 inline-flex items-center justify-center rounded-[4px] text-[#475569] hover:text-[#C93636] cursor-pointer disabled:opacity-40 shrink-0"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        {isConfirmingDeptDelete && (
+                          <div className="p-2.5 rounded-[4px] bg-[#FDECEC] border border-[#F5C2C2] flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                            <span className="text-[#1A2233] font-medium">
+                              Remove <strong>{dept.name}</strong> from shared departments? Existing faculty profiles are kept intact.
+                            </span>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                disabled={isBusyRow}
+                                onClick={() =>
+                                  void handleRemoveDepartment(dept.id, dept.name)
+                                }
+                                className="h-10 px-3 rounded-[4px] bg-[#C93636] text-white text-[11.5px] font-bold cursor-pointer disabled:opacity-60"
+                              >
+                                Confirm Remove
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteDeptId(null)}
+                                className="h-10 px-2.5 rounded-[4px] border border-[#CBD5E1] bg-white text-[#475569] text-[11.5px] font-semibold cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })}

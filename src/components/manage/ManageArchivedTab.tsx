@@ -19,6 +19,7 @@ import {
 import type {
   AttendanceSessionRecord,
   ClassRecord,
+  FacultyRole,
   PeriodRecord,
   SemesterRecord,
   StudentRecord,
@@ -35,6 +36,7 @@ interface ManageArchivedTabProps {
   timetableSlots: TimetableSlotRecord[];
   students: StudentRecord[];
   facultyName: string;
+  actorRole?: FacultyRole;
   canDeleteArchived: boolean;
   currentUserId?: string;
   isAdmin?: boolean;
@@ -51,6 +53,7 @@ export function ManageArchivedTab({
   timetableSlots,
   students,
   facultyName,
+  actorRole,
   canDeleteArchived,
   currentUserId,
   isAdmin = false,
@@ -198,6 +201,7 @@ export function ManageArchivedTab({
         studentId: stu.id,
         confirmName: confirmNameInput,
         deletedBy: facultyName,
+        actorRole,
       });
       setConfirmDeleteKey(null);
       setConfirmNameInput("");
@@ -289,7 +293,7 @@ export function ManageArchivedTab({
   }
 
   return (
-    <div className="flex-1 bg-white divide-y divide-[#E5E9F0]">
+    <div className="flex-1 bg-white">
       {archivedSessions && archivedSessions.length > 0 && (
         <section>
           <div className="px-4 py-2 bg-[#F6F8FB] hairline-b text-[11px] font-bold uppercase tracking-[0.06em] text-[#475569]">
@@ -387,13 +391,13 @@ export function ManageArchivedTab({
                             setConfirmNameInput("");
                           }
                         }}
-                        className="h-[30px] px-2.5 rounded-[4px] border border-[#F5C2C2] bg-[#FDECEC] hover:bg-[#FADADA] text-[#C93636] text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        className="h-10 px-3 rounded-[4px] border border-[#F5C2C2] bg-[#FDECEC] hover:bg-[#FADADA] text-[#C93636] text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                         <span>Delete Permanently</span>
                       </button>
                     ) : countsReady && !hasRecords && !canDeleteArchived ? (
-                      <span className="text-[11px] font-medium text-[#94A3B8] px-1">
+                      <span className="text-[11px] font-medium text-[#64748B] px-1">
                         HOD / Admin only
                       </span>
                     ) : null}
@@ -548,13 +552,13 @@ export function ManageArchivedTab({
                             setConfirmNameInput("");
                           }
                         }}
-                        className="h-[30px] px-2.5 rounded-[4px] border border-[#F5C2C2] bg-[#FDECEC] hover:bg-[#FADADA] text-[#C93636] text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        className="h-10 px-3 rounded-[4px] border border-[#F5C2C2] bg-[#FDECEC] hover:bg-[#FADADA] text-[#C93636] text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                         <span>Delete Permanently</span>
                       </button>
                     ) : countsReady && !hasSessions && !canDeleteSubject ? (
-                      <span className="text-[11px] font-medium text-[#94A3B8] px-1">
+                      <span className="text-[11px] font-medium text-[#64748B] px-1">
                         Creator / Admin only
                       </span>
                     ) : null}
@@ -771,10 +775,10 @@ export function ManageArchivedTab({
 
       {tombstones && tombstones.length > 0 && (
         <section>
-          <div className="px-4 py-2 bg-[#F6F8FB] hairline-b text-[11px] font-bold uppercase tracking-[0.06em] text-[#64748B]">
-            Deletion Tombstones ({tombstones.length})
+          <div className="px-4 py-2 bg-[#F6F8FB] hairline-b text-[11px] font-bold uppercase tracking-[0.06em] text-[#475569]">
+            Deletion Tombstones ({tombstones.length} — Latest 25)
           </div>
-          <div className="divide-y divide-[#E5E9F0]">
+          <div className="divide-y divide-[#E5E9F0] hairline-b">
             {tombstones.map((t) => (
               <div
                 key={t.id}

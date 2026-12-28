@@ -9,12 +9,14 @@ import {
 import {
   detectPeriodSessionConflicts,
   isRollNumberUnique,
+  normalizeRollComparisonKey,
   sortStudentsByRoll,
 } from "./attendance-math";
 import {
   DEFAULT_INSTITUTION_SETTINGS,
   getInstitutionSettings,
   getSeedPreference,
+  setLastCloudUserId,
   setSeedPreference,
   updateInstitutionSettings,
 } from "./settings";
@@ -252,6 +254,13 @@ interface EnqueueSyncEntry {
   payload: Record<string, unknown>;
 }
 
+let nextSyncQueueSeq = 0;
+
+function allocSyncQueueSeq(): number {
+  nextSyncQueueSeq += 1;
+  return nextSyncQueueSeq;
+}
+
 async function enqueueSyncBatch(
   database: CollegeAttendanceDB,
   entries: readonly EnqueueSyncEntry[]
@@ -266,6 +275,7 @@ async function enqueueSyncBatch(
     payload: entry.payload,
     status: "pending",
     created_at: createdAt,
+    seq: allocSyncQueueSeq(),
   }));
   await database.sync_queue.bulkPut(items);
 }
@@ -480,7 +490,11 @@ export async function clearAllDatabaseData(
   setSeedPreference("cleared");
   if (database === db) {
     invalidateDataViewCaches();
+    setLastCloudUserId(undefined);
     updateInstitutionSettings({
+      department_name: "",
+      faculty_name: "",
+      faculty_profiles: [],
       last_pulled_at: undefined,
       last_synced_at: undefined,
     });
@@ -507,12 +521,20 @@ export async function toggleMonthLock(
   database: CollegeAttendanceDB = db,
   options?: {
     actorRole?: FacultyRole;
+    actorUserId?: string;
     enforceUnlockPermission?: boolean;
   }
 ): Promise<LockedMonthRecord> {
   const normalizedMonth = month.slice(0, 7);
   const id = `${normalizedMonth}__${classId}`;
   const nowIso = new Date().toISOString();
+  const settings =
+    typeof window !== "undefined" ? getInstitutionSettings() : undefined;
+  const resolvedActorUserId = options?.actorUserId ?? settings?.auth_user_id;
+  const resolvedActorRole =
+    options?.actorRole ??
+    (settings?.auth_status === "approved" ? settings.auth_role : undefined);
+  const enforceUnlock = options?.enforceUnlockPermission ?? true;
 
   const next = await database.transaction(
     "rw",
@@ -521,18 +543,37 @@ export async function toggleMonthLock(
       const existing = await database.locked_months.get(id);
       const currentlyLocked = existing?.is_locked ?? false;
 
-      if (
-        currentlyLocked &&
-        options?.enforceUnlockPermission &&
-        options.actorRole !== "hod" &&
-        options.actorRole !== "admin"
-      ) {
-        const locker = (existing?.locked_by ?? "").trim().toLowerCase();
-        const actor = facultyName.trim().toLowerCase();
-        if (locker && locker !== actor) {
+      if (currentlyLocked && enforceUnlock) {
+        if (
+          resolvedActorRole !== "faculty" &&
+          resolvedActorRole !== "hod" &&
+          resolvedActorRole !== "admin"
+        ) {
           throw new Error(
-            `This month was locked by ${existing!.locked_by}. Only ${existing!.locked_by}, an HOD, or an Admin can unlock it.`
+            "Only an authenticated faculty locker, HOD, or Admin can unlock a locked month."
           );
+        }
+        if (
+          resolvedActorRole !== "hod" &&
+          resolvedActorRole !== "admin"
+        ) {
+          const locker = (existing?.locked_by ?? "").trim().toLowerCase();
+          const actor = facultyName.trim().toLowerCase();
+          if (existing?.locked_by_user_id) {
+            if (
+              !resolvedActorUserId ||
+              resolvedActorUserId !== existing.locked_by_user_id
+            ) {
+              throw new Error(
+                `This month was locked by ${existing.locked_by}. Only ${existing.locked_by}, an HOD, or an Admin can unlock it.`
+              );
+            }
+          }
+          if (!actor || (locker && locker !== actor)) {
+            throw new Error(
+              `This month was locked by ${existing!.locked_by}. Only ${existing!.locked_by}, an HOD, or an Admin can unlock it.`
+            );
+          }
         }
       }
 
@@ -542,6 +583,7 @@ export async function toggleMonthLock(
         class_id: classId,
         is_locked: !currentlyLocked,
         locked_by: facultyName,
+        ...(resolvedActorUserId ? { locked_by_user_id: resolvedActorUserId } : {}),
         locked_at: nowIso,
         updated_at: nowIso,
       };
@@ -613,6 +655,7 @@ export async function saveAttendanceRegister(
       database.classes,
       database.subjects,
       database.subject_enrollments,
+      database.students,
       database.attendance_sessions,
       database.attendance_records,
       database.locked_months,
@@ -626,16 +669,31 @@ export async function saveAttendanceRegister(
         );
       }
 
-      const [clsRow, allSubjects, allEnrollments, sameDayClassSessions] =
+      const [clsRow, allSubjects, allEnrollments, allStudents, sameDayAllSessions] =
         await Promise.all([
           database.classes.get(class_id),
           database.subjects.toArray(),
           database.subject_enrollments.toArray(),
-          database.attendance_sessions
-            .where("[date+class_id]")
-            .equals([date, class_id])
-            .toArray(),
+          database.students.toArray(),
+          database.attendance_sessions.where("date").equals(date).toArray(),
         ]);
+
+      const studentById = new Map(allStudents.map((st) => [st.id, st]));
+      const extraClassIds = new Set<string>();
+      for (const entry of normalizedEntries) {
+        const stu = studentById.get(entry.student_id);
+        if (stu && stu.class_id && stu.class_id !== class_id) {
+          extraClassIds.add(stu.class_id);
+        }
+      }
+      for (const homeClassId of extraClassIds) {
+        const homeLocked = await isMonthLocked(date, homeClassId, database);
+        if (homeLocked) {
+          throw new Error(
+            `Month ${homeLocked.month} is locked for an enrolled student's home class by ${homeLocked.locked_by}. Unlock the month in Monthly view before editing.`
+          );
+        }
+      }
 
       const resolvedSemesterId = clsRow ? clsRow.semester_id : semester_id;
       if (clsRow && clsRow.semester_id !== semester_id) {
@@ -651,7 +709,10 @@ export async function saveAttendanceRegister(
         );
       }
 
-      const otherActiveSamePeriod = sameDayClassSessions.filter(
+      const sameDayClassSessions = sameDayAllSessions.filter(
+        (s) => s.class_id === class_id
+      );
+      const otherActiveSamePeriod = sameDayAllSessions.filter(
         (s) =>
           !s.is_archived &&
           s.period_id === period_id &&
@@ -680,6 +741,7 @@ export async function saveAttendanceRegister(
           subjects: allSubjects,
           recordsBySessionId: recsBySession,
           enrollments: allEnrollments,
+          students: allStudents,
         });
         const blocking = conflicts.find((c) => c.kind !== "parallel_allowed");
         if (blocking) {
@@ -703,6 +765,10 @@ export async function saveAttendanceRegister(
         existing?.id ??
         archivedSameKey?.id ??
         makeDeterministicSessionId(date, class_id, subject_id, period_id);
+      const originalFacultyName =
+        existing && existing.faculty_name.trim().length > 0
+          ? existing.faculty_name
+          : faculty_name;
       const session: AttendanceSessionRecord = {
         id: sessionId,
         date,
@@ -710,7 +776,7 @@ export async function saveAttendanceRegister(
         class_id,
         subject_id,
         period_id,
-        faculty_name,
+        faculty_name: originalFacultyName,
         is_archived: false,
         created_at: existing?.created_at ?? archivedSameKey?.created_at ?? nowIso,
         updated_at: nowIso,
@@ -770,6 +836,7 @@ export async function setAttendanceSessionArchived(
       database.attendance_records,
       database.subjects,
       database.subject_enrollments,
+      database.students,
       database.locked_months,
       database.sync_queue,
     ],
@@ -784,11 +851,42 @@ export async function setAttendanceSessionArchived(
         );
       }
 
+      const targetRecs = await database.attendance_records
+        .where("session_id")
+        .equals(existing.id)
+        .toArray();
+      if (targetRecs.length > 0) {
+        const stuRows = await database.students.bulkGet(
+          Array.from(new Set(targetRecs.map((r) => r.student_id)))
+        );
+        const homeClassIds = new Set<string>();
+        for (const st of stuRows) {
+          if (st && st.class_id && st.class_id !== existing.class_id) {
+            homeClassIds.add(st.class_id);
+          }
+        }
+        for (const homeClassId of homeClassIds) {
+          const homeLocked = await isMonthLocked(
+            existing.date,
+            homeClassId,
+            database
+          );
+          if (homeLocked) {
+            throw new Error(
+              `Month ${homeLocked.month} is locked for an enrolled student's home class by ${homeLocked.locked_by}. Unlock the month before ${isArchived ? "archiving" : "restoring"} this session.`
+            );
+          }
+        }
+      }
+
       if (!isArchived) {
-        const sameSlot = await database.attendance_sessions
-          .where("[date+class_id]")
-          .equals([existing.date, existing.class_id])
+        const sameDateAll = await database.attendance_sessions
+          .where("date")
+          .equals(existing.date)
           .toArray();
+        const sameSlot = sameDateAll.filter(
+          (s) => s.class_id === existing.class_id
+        );
         const activeSameKey = sameSlot.find(
           (s) =>
             !s.is_archived &&
@@ -802,7 +900,7 @@ export async function setAttendanceSessionArchived(
           );
         }
 
-        const otherActiveSamePeriod = sameSlot.filter(
+        const otherActiveSamePeriod = sameDateAll.filter(
           (s) =>
             !s.is_archived &&
             s.id !== existing.id &&
@@ -810,14 +908,11 @@ export async function setAttendanceSessionArchived(
             s.subject_id !== existing.subject_id
         );
         if (otherActiveSamePeriod.length > 0) {
-          const [allSubjects, allEnrollments, targetRecs, otherRecs] =
+          const [allSubjects, allEnrollments, allStudents, otherRecs] =
             await Promise.all([
               database.subjects.toArray(),
               database.subject_enrollments.toArray(),
-              database.attendance_records
-                .where("session_id")
-                .equals(existing.id)
-                .toArray(),
+              database.students.toArray(),
               database.attendance_records
                 .where("session_id")
                 .anyOf(otherActiveSamePeriod.map((s) => s.id))
@@ -835,7 +930,9 @@ export async function setAttendanceSessionArchived(
               ? targetRecs.map((r) => r.student_id)
               : targetSubject && getSubjectEnrollmentMode(targetSubject) === "custom"
                 ? resolveEnrolledStudentIdsForSubject(targetSubject, allEnrollments)
-                : [];
+                : allStudents
+                    .filter((st) => !st.is_archived && st.class_id === existing.class_id)
+                    .map((st) => st.id);
           const conflicts = detectPeriodSessionConflicts({
             date: existing.date,
             classId: existing.class_id,
@@ -846,6 +943,7 @@ export async function setAttendanceSessionArchived(
             subjects: allSubjects,
             recordsBySessionId: recsBySession,
             enrollments: allEnrollments,
+            students: allStudents,
           });
           const blocking = conflicts.find((c) => c.kind !== "parallel_allowed");
           if (blocking) {
@@ -1503,12 +1601,23 @@ export async function permanentlyDeleteArchivedStudentLocal(
     studentId: string;
     confirmName: string;
     deletedBy: string;
+    actorRole?: FacultyRole;
     enqueueForSync?: boolean;
     serverTombstone?: DeletionTombstoneRecord;
   },
   database: CollegeAttendanceDB = db
 ): Promise<DeletionTombstoneRecord> {
   const enqueue = params.enqueueForSync ?? true;
+  const settings =
+    typeof window !== "undefined" ? getInstitutionSettings() : undefined;
+  const effectiveRole =
+    params.actorRole ??
+    (settings?.auth_status === "approved" ? settings.auth_role : undefined);
+  if (effectiveRole !== "hod" && effectiveRole !== "admin") {
+    throw new Error(
+      "Only active HODs or administrators can permanently delete archived students."
+    );
+  }
 
   const tombstone = await database.transaction(
     "rw",
@@ -1678,19 +1787,26 @@ export async function permanentlyDeleteArchivedSubjectLocal(
       }
 
       if (existing) {
-        if (
-          params.isAdmin !== undefined ||
+        const settings =
+          typeof window !== "undefined" ? getInstitutionSettings() : undefined;
+        const effectiveIsAdmin =
+          params.isAdmin !== undefined
+            ? Boolean(params.isAdmin)
+            : settings?.auth_status === "approved" && settings.auth_role === "admin";
+        const effectiveUserId =
           params.currentUserId !== undefined
-        ) {
-          const isAllowed =
-            Boolean(params.isAdmin) ||
-            (Boolean(params.currentUserId) &&
-              existing.created_by_user_id === params.currentUserId);
-          if (!isAllowed) {
-            throw new Error(
-              "Only an administrator or the faculty member who created this subject can permanently delete it."
-            );
-          }
+            ? params.currentUserId
+            : settings?.auth_status === "approved"
+              ? settings.auth_user_id
+              : undefined;
+        const isAllowed =
+          effectiveIsAdmin ||
+          (Boolean(effectiveUserId) &&
+            existing.created_by_user_id === effectiveUserId);
+        if (!isAllowed) {
+          throw new Error(
+            "Only an administrator or the faculty member who created this subject can permanently delete it."
+          );
         }
         if (!existing.is_archived) {
           throw new Error("Archive the subject before permanently deleting it.");
@@ -1821,16 +1937,23 @@ export async function bulkImportStudents(
       const activeSet = new Set(
         existing
           .filter((s) => !s.is_archived)
-          .map((s) => s.roll_no.trim().toUpperCase())
+          .map((s) => normalizeRollComparisonKey(s.roll_no))
       );
+
+      const cleanImportField = (raw: string): string =>
+        raw
+          .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, "")
+          .replace(/[\u00A0\t\r\n]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim();
 
       const nowIso = new Date().toISOString();
       const created: StudentRecord[] = [];
 
       for (const row of params.rows) {
-        const rollNo = row.roll_no.trim();
-        const name = row.name.trim();
-        const norm = rollNo.toUpperCase();
+        const rollNo = cleanImportField(row.roll_no);
+        const name = cleanImportField(row.name);
+        const norm = normalizeRollComparisonKey(rollNo);
         if (!rollNo || !name || activeSet.has(norm)) continue;
         activeSet.add(norm);
         created.push({
@@ -2039,6 +2162,7 @@ export async function upsertSubject(
       database.classes,
       database.subjects,
       database.subject_enrollments,
+      database.students,
       database.timetable_slots,
       database.attendance_sessions,
       database.sync_queue,
@@ -2180,13 +2304,14 @@ export async function upsertSubject(
           .toArray();
         const activeLinkedSlots = linkedSlots.filter((sl) => !sl.is_archived);
         if (activeLinkedSlots.length > 0) {
-          const allEnrollments = await database.subject_enrollments.toArray();
+          const [allEnrollments, allStudents, allTimetableSlots] =
+            await Promise.all([
+              database.subject_enrollments.toArray(),
+              database.students.toArray(),
+              database.timetable_slots.toArray(),
+            ]);
           const allSubjectsById = new Map(all.map((s) => [s.id, s]));
           allSubjectsById.set(next.id, next);
-          const targetClassSlots = await database.timetable_slots
-            .where("class_id")
-            .equals(next.class_id)
-            .toArray();
           for (const slot of activeLinkedSlots) {
             const conflict = findTimetableSlotConflict({
               dayOfWeek: slot.day_of_week,
@@ -2194,9 +2319,10 @@ export async function upsertSubject(
               classId: next.class_id,
               subjectId: next.id,
               targetSubject: next,
-              candidateSlots: targetClassSlots,
+              candidateSlots: allTimetableSlots,
               subjectById: allSubjectsById,
               enrollments: allEnrollments,
+              students: allStudents,
               excludeIds: new Set([slot.id]),
             });
             if (conflict) {
@@ -2320,6 +2446,7 @@ function findTimetableSlotConflict(params: {
   candidateSlots: readonly TimetableSlotRecord[];
   subjectById: ReadonlyMap<string, SubjectRecord>;
   enrollments: readonly SubjectEnrollmentRecord[];
+  students?: readonly Pick<StudentRecord, "id" | "class_id" | "is_archived">[];
   excludeIds: ReadonlySet<string>;
 }): string | null {
   const {
@@ -2331,45 +2458,66 @@ function findTimetableSlotConflict(params: {
     candidateSlots,
     subjectById,
     enrollments,
+    students,
     excludeIds,
   } = params;
 
+  const getStudentIdsForSlot = (
+    subj: SubjectRecord | undefined,
+    slotClassId: string
+  ): string[] => {
+    const mode = getSubjectEnrollmentMode(subj);
+    if (mode === "custom" && subj) {
+      return resolveEnrolledStudentIdsForSubject(subj, enrollments);
+    }
+    if (students) {
+      return students
+        .filter((st) => !st.is_archived && st.class_id === slotClassId)
+        .map((st) => st.id);
+    }
+    return [];
+  };
+
   const targetMode = getSubjectEnrollmentMode(targetSubject);
-  const targetEnrolledSet =
-    targetMode === "custom" && targetSubject
-      ? new Set(resolveEnrolledStudentIdsForSubject(targetSubject, enrollments))
-      : null;
+  const targetStudentIds = getStudentIdsForSlot(targetSubject, classId);
+  const targetStudentSet = new Set(targetStudentIds);
 
   for (const s of candidateSlots) {
     if (s.is_archived) continue;
     if (excludeIds.has(s.id)) continue;
-    if (
-      s.day_of_week !== dayOfWeek ||
-      s.class_id !== classId ||
-      s.period_id !== periodId
-    ) {
+    if (s.day_of_week !== dayOfWeek || s.period_id !== periodId) {
       continue;
     }
 
     const otherSubject = subjectById.get(s.subject_id);
     const otherName = otherSubject?.name ?? "another subject";
 
-    if (s.subject_id === subjectId) {
-      return `Schedule conflict: ${otherName} is already assigned to this class and period on that day.`;
+    if (s.class_id === classId) {
+      if (s.subject_id === subjectId) {
+        return `Schedule conflict: ${otherName} is already assigned to this class and period on that day.`;
+      }
+
+      const otherMode = getSubjectEnrollmentMode(otherSubject);
+      if (targetMode === "class" || otherMode === "class") {
+        return `Schedule conflict: ${otherName} is already assigned to this class and period on that day.`;
+      }
+
+      if (targetStudentSet.size > 0 && otherSubject) {
+        const otherIds = getStudentIdsForSlot(otherSubject, s.class_id);
+        const overlapCount = otherIds.filter((id) =>
+          targetStudentSet.has(id)
+        ).length;
+        if (overlapCount > 0) {
+          return `Schedule conflict: ${overlapCount} enrolled ${overlapCount === 1 ? "student is" : "students are"} already scheduled in ${otherName} during this same period.`;
+        }
+      }
+      continue;
     }
 
-    const otherMode = getSubjectEnrollmentMode(otherSubject);
-    if (targetMode === "class" || otherMode === "class") {
-      return `Schedule conflict: ${otherName} is already assigned to this class and period on that day.`;
-    }
-
-    if (targetEnrolledSet && otherSubject) {
-      const otherIds = resolveEnrolledStudentIdsForSubject(
-        otherSubject,
-        enrollments
-      );
+    if (targetStudentSet.size > 0) {
+      const otherIds = getStudentIdsForSlot(otherSubject, s.class_id);
       const overlapCount = otherIds.filter((id) =>
-        targetEnrolledSet.has(id)
+        targetStudentSet.has(id)
       ).length;
       if (overlapCount > 0) {
         return `Schedule conflict: ${overlapCount} enrolled ${overlapCount === 1 ? "student is" : "students are"} already scheduled in ${otherName} during this same period.`;
@@ -2401,19 +2549,21 @@ export async function upsertTimetableSlot(
       database.classes,
       database.subjects,
       database.subject_enrollments,
+      database.students,
       database.timetable_slots,
       database.sync_queue,
     ],
     async () => {
-      const [clsRow, subjRow, allSubjects, allEnrollments, existingSlots] =
+      const [clsRow, subjRow, allSubjects, allEnrollments, allStudents, existingSlots] =
         await Promise.all([
           database.classes.get(params.class_id),
           database.subjects.get(params.subject_id),
           database.subjects.toArray(),
           database.subject_enrollments.toArray(),
+          database.students.toArray(),
           database.timetable_slots
-            .where("[class_id+day_of_week]")
-            .equals([params.class_id, params.day_of_week])
+            .where("[day_of_week+period_id]")
+            .equals([params.day_of_week, params.period_id])
             .toArray(),
         ]);
 
@@ -2453,6 +2603,7 @@ export async function upsertTimetableSlot(
         candidateSlots: existingSlots,
         subjectById,
         enrollments: allEnrollments,
+        students: allStudents,
         excludeIds,
       });
       if (conflictMessage) {
@@ -2555,6 +2706,7 @@ export async function setTimetableSlotArchived(
       database.timetable_slots,
       database.subjects,
       database.subject_enrollments,
+      database.students,
       database.sync_queue,
     ],
     async () => {
@@ -2562,14 +2714,16 @@ export async function setTimetableSlotArchived(
       if (!existing) return;
 
       if (!isArchived) {
-        const [sameDayClassSlots, allSubjects, allEnrollments] = await Promise.all([
-          database.timetable_slots
-            .where("[class_id+day_of_week]")
-            .equals([existing.class_id, existing.day_of_week])
-            .toArray(),
-          database.subjects.toArray(),
-          database.subject_enrollments.toArray(),
-        ]);
+        const [sameDayPeriodSlots, allSubjects, allEnrollments, allStudents] =
+          await Promise.all([
+            database.timetable_slots
+              .where("[day_of_week+period_id]")
+              .equals([existing.day_of_week, existing.period_id])
+              .toArray(),
+            database.subjects.toArray(),
+            database.subject_enrollments.toArray(),
+            database.students.toArray(),
+          ]);
         const subjectById = new Map(allSubjects.map((s) => [s.id, s]));
         const conflict = findTimetableSlotConflict({
           dayOfWeek: existing.day_of_week,
@@ -2577,9 +2731,10 @@ export async function setTimetableSlotArchived(
           classId: existing.class_id,
           subjectId: existing.subject_id,
           targetSubject: subjectById.get(existing.subject_id),
-          candidateSlots: sameDayClassSlots,
+          candidateSlots: sameDayPeriodSlots,
           subjectById,
           enrollments: allEnrollments,
+          students: allStudents,
           excludeIds: new Set([existing.id]),
         });
         if (conflict) {
@@ -2747,7 +2902,7 @@ export async function reorderMasterItems(
   facultyName: string,
   database: CollegeAttendanceDB = db
 ): Promise<void> {
-  const validIds = orderedIds.filter(Boolean);
+  const validIds = Array.from(new Set(orderedIds.filter(Boolean)));
   if (validIds.length === 0) return;
 
   const nowIso = new Date().toISOString();
@@ -2759,20 +2914,32 @@ export async function reorderMasterItems(
         SemesterRecord | ClassRecord | SubjectRecord | PeriodRecord,
         string
       >(table);
-      const existingItems = await tbl.bulkGet(validIds);
-      const presentSortOrders = existingItems
-        .filter((x): x is SemesterRecord | ClassRecord | SubjectRecord | PeriodRecord => Boolean(x))
+      const allItems = await tbl.toArray();
+      const itemById = new Map(allItems.map((x) => [x.id, x]));
+      const selectedItems = validIds
+        .map((id) => itemById.get(id))
+        .filter((x): x is SemesterRecord | ClassRecord | SubjectRecord | PeriodRecord => Boolean(x));
+      if (selectedItems.length === 0) return;
+
+      const selectedIdSet = new Set(selectedItems.map((x) => x.id));
+      const occupiedOrders = new Set(
+        allItems.filter((x) => !selectedIdSet.has(x.id)).map((x) => x.sort_order)
+      );
+      const presentSortOrders = selectedItems
         .map((x) => x.sort_order)
         .sort((a, b) => a - b);
-      // Preserve existing slot positions when reordering a filtered subset (avoids colliding with other semesters/classes).
+      // Preserve existing slot positions when reordering a filtered subset without colliding with unselected or duplicate sort_orders.
       const targetSlots: number[] = [];
-      for (let i = 0; i < validIds.length; i++) {
-        const slot = presentSortOrders[i];
-        if (slot !== undefined && (targetSlots.length === 0 || slot > targetSlots[targetSlots.length - 1]!)) {
-          targetSlots.push(slot);
-        } else {
-          targetSlots.push((targetSlots[targetSlots.length - 1] ?? 0) + 1);
+      for (let i = 0; i < selectedItems.length; i++) {
+        const lastSlot = i === 0 ? Number.NEGATIVE_INFINITY : targetSlots[i - 1]!;
+        let candidate = presentSortOrders[i] ?? lastSlot + 1;
+        if (candidate <= lastSlot) {
+          candidate = lastSlot + 1;
         }
+        while (occupiedOrders.has(candidate)) {
+          candidate += 1;
+        }
+        targetSlots.push(candidate);
       }
 
       const updatedItems: Array<
@@ -2780,10 +2947,8 @@ export async function reorderMasterItems(
       > = [];
       const queueEntries: EnqueueSyncEntry[] = [];
 
-      for (let i = 0; i < validIds.length; i++) {
-        const id = validIds[i]!;
-        const item = existingItems[i];
-        if (!item) continue;
+      for (let i = 0; i < selectedItems.length; i++) {
+        const item = selectedItems[i]!;
         const nextSortOrder = targetSlots[i] ?? i + 1;
         const updated = {
           ...item,
@@ -2794,7 +2959,7 @@ export async function reorderMasterItems(
         updatedItems.push(updated);
         queueEntries.push({
           tableName: table,
-          recordId: id,
+          recordId: item.id,
           operation: "upsert",
           payload: updated as unknown as Record<string, unknown>,
         });
@@ -2826,6 +2991,198 @@ export interface FullBackupPayload {
     locked_months: LockedMonthRecord[];
     deletion_tombstones?: DeletionTombstoneRecord[];
   };
+}
+
+function sanitizeBackupSettingsForExport(
+  raw: InstitutionSettings
+): InstitutionSettings {
+  return {
+    college_name: raw.college_name,
+    department_name: raw.department_name,
+    faculty_name: raw.faculty_name,
+    faculty_profiles: [...raw.faculty_profiles],
+    supabase_url: "",
+    supabase_anon_key: "",
+  };
+}
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+
+function assertNonEmptyStringField(
+  row: Record<string, unknown>,
+  field: string,
+  tableLabel: string,
+  idx: number
+): void {
+  const val = row[field];
+  if (typeof val !== "string" || val.trim().length === 0) {
+    throw new Error(
+      `Invalid backup data: ${tableLabel}[${idx}].${field} must be a non-empty string.`
+    );
+  }
+}
+
+function assertStringField(
+  row: Record<string, unknown>,
+  field: string,
+  tableLabel: string,
+  idx: number
+): void {
+  if (typeof row[field] !== "string") {
+    throw new Error(
+      `Invalid backup data: ${tableLabel}[${idx}].${field} must be a string.`
+    );
+  }
+}
+
+function validateBackupRows(data: FullBackupPayload["data"]): void {
+  const checkArray = (
+    rows: unknown,
+    tableLabel: string,
+    validateRow: (row: Record<string, unknown>, idx: number) => void
+  ) => {
+    if (!Array.isArray(rows)) {
+      throw new Error(`Backup JSON is missing required collection "${tableLabel}".`);
+    }
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!isPlainRecord(row)) {
+        throw new Error(`Invalid backup data: ${tableLabel}[${i}] must be an object.`);
+      }
+      assertNonEmptyStringField(row, "id", tableLabel, i);
+      validateRow(row, i);
+    }
+  };
+
+  checkArray(data.semesters, "semesters", (row, i) => {
+    assertNonEmptyStringField(row, "name", "semesters", i);
+  });
+  checkArray(data.classes, "classes", (row, i) => {
+    assertNonEmptyStringField(row, "semester_id", "classes", i);
+    assertNonEmptyStringField(row, "name", "classes", i);
+  });
+  checkArray(data.subjects, "subjects", (row, i) => {
+    assertNonEmptyStringField(row, "semester_id", "subjects", i);
+    assertNonEmptyStringField(row, "class_id", "subjects", i);
+    assertNonEmptyStringField(row, "name", "subjects", i);
+  });
+  checkArray(data.periods, "periods", (row, i) => {
+    assertNonEmptyStringField(row, "name", "periods", i);
+  });
+  checkArray(data.students, "students", (row, i) => {
+    assertNonEmptyStringField(row, "class_id", "students", i);
+    assertNonEmptyStringField(row, "roll_no", "students", i);
+    assertNonEmptyStringField(row, "name", "students", i);
+  });
+  checkArray(data.attendance_sessions, "attendance_sessions", (row, i) => {
+    assertNonEmptyStringField(row, "date", "attendance_sessions", i);
+    assertNonEmptyStringField(row, "semester_id", "attendance_sessions", i);
+    assertNonEmptyStringField(row, "class_id", "attendance_sessions", i);
+    assertNonEmptyStringField(row, "subject_id", "attendance_sessions", i);
+    assertNonEmptyStringField(row, "period_id", "attendance_sessions", i);
+  });
+  checkArray(data.attendance_records, "attendance_records", (row, i) => {
+    assertNonEmptyStringField(row, "session_id", "attendance_records", i);
+    assertNonEmptyStringField(row, "student_id", "attendance_records", i);
+    if (row.status !== "P" && row.status !== "A" && row.status !== "L") {
+      throw new Error(
+        `Invalid backup data: attendance_records[${i}].status must be P, A, or L.`
+      );
+    }
+  });
+  checkArray(data.locked_months, "locked_months", (row, i) => {
+    assertNonEmptyStringField(row, "month", "locked_months", i);
+    assertNonEmptyStringField(row, "class_id", "locked_months", i);
+    if (typeof row.is_locked !== "boolean") {
+      throw new Error(
+        `Invalid backup data: locked_months[${i}].is_locked must be a boolean.`
+      );
+    }
+  });
+
+  if (data.subject_enrollments !== undefined) {
+    checkArray(data.subject_enrollments, "subject_enrollments", (row, i) => {
+      assertNonEmptyStringField(row, "subject_id", "subject_enrollments", i);
+      assertNonEmptyStringField(row, "student_id", "subject_enrollments", i);
+    });
+  }
+  if (data.timetable_slots !== undefined) {
+    checkArray(data.timetable_slots, "timetable_slots", (row, i) => {
+      assertNonEmptyStringField(row, "semester_id", "timetable_slots", i);
+      assertNonEmptyStringField(row, "class_id", "timetable_slots", i);
+      assertNonEmptyStringField(row, "subject_id", "timetable_slots", i);
+      assertNonEmptyStringField(row, "period_id", "timetable_slots", i);
+      if (
+        typeof row.day_of_week !== "number" ||
+        row.day_of_week < 1 ||
+        row.day_of_week > 6
+      ) {
+        throw new Error(
+          `Invalid backup data: timetable_slots[${i}].day_of_week must be 1..6.`
+        );
+      }
+    });
+  }
+  if (data.deletion_tombstones !== undefined) {
+    checkArray(data.deletion_tombstones, "deletion_tombstones", (row, i) => {
+      if (row.table_name !== "students" && row.table_name !== "subjects") {
+        throw new Error(
+          `Invalid backup data: deletion_tombstones[${i}].table_name must be students or subjects.`
+        );
+      }
+      assertNonEmptyStringField(row, "record_id", "deletion_tombstones", i);
+      assertStringField(row, "deleted_at", "deletion_tombstones", i);
+    });
+  }
+}
+
+function validateAndWhitelistBackupSettings(
+  rawSettings: unknown
+): Partial<InstitutionSettings> | null {
+  if (rawSettings === undefined) return null;
+  if (!isPlainRecord(rawSettings)) {
+    throw new Error("Invalid backup settings object.");
+  }
+
+  const patch: Partial<InstitutionSettings> = {};
+  if (rawSettings.college_name !== undefined) {
+    if (typeof rawSettings.college_name !== "string") {
+      throw new Error("Invalid backup settings: college_name must be a string.");
+    }
+    patch.college_name =
+      rawSettings.college_name.trim() || DEFAULT_INSTITUTION_SETTINGS.college_name;
+  }
+  if (rawSettings.department_name !== undefined) {
+    if (typeof rawSettings.department_name !== "string") {
+      throw new Error(
+        "Invalid backup settings: department_name must be a string."
+      );
+    }
+    patch.department_name = rawSettings.department_name.trim();
+  }
+  if (rawSettings.faculty_name !== undefined) {
+    if (typeof rawSettings.faculty_name !== "string") {
+      throw new Error("Invalid backup settings: faculty_name must be a string.");
+    }
+    patch.faculty_name = rawSettings.faculty_name.trim();
+  }
+  if (rawSettings.faculty_profiles !== undefined) {
+    if (
+      !Array.isArray(rawSettings.faculty_profiles) ||
+      rawSettings.faculty_profiles.some((x) => typeof x !== "string")
+    ) {
+      throw new Error(
+        "Invalid backup settings: faculty_profiles must be a string array."
+      );
+    }
+    patch.faculty_profiles = rawSettings.faculty_profiles
+      .map((x) => x.trim())
+      .filter((x) => x.length > 0);
+  }
+
+  return patch;
 }
 
 export async function exportFullBackupJson(
@@ -2860,7 +3217,7 @@ export async function exportFullBackupJson(
   return {
     schema_version: 2,
     exported_at: new Date().toISOString(),
-    settings: getInstitutionSettings(),
+    settings: sanitizeBackupSettingsForExport(getInstitutionSettings()),
     data: {
       semesters,
       classes,
@@ -2908,6 +3265,9 @@ export async function importFullBackupJson(
   if (requiredArrays.some((arr) => !Array.isArray(arr))) {
     throw new Error("Backup JSON is missing required table collections.");
   }
+
+  validateBackupRows(data);
+  const safeSettingsPatch = validateAndWhitelistBackupSettings(parsed.settings);
 
   await database.transaction(
     "rw",
@@ -3069,6 +3429,7 @@ export async function importFullBackupJson(
               payload: row as unknown as Record<string, unknown>,
               status: "pending",
               created_at: createdAt,
+              seq: allocSyncQueueSeq(),
             });
           }
         };
@@ -3092,11 +3453,8 @@ export async function importFullBackupJson(
     }
   );
 
-  if (parsed.settings) {
-    updateInstitutionSettings({
-      ...DEFAULT_INSTITUTION_SETTINGS,
-      ...parsed.settings,
-    });
+  if (safeSettingsPatch) {
+    updateInstitutionSettings(safeSettingsPatch);
   }
   setSeedPreference("seeded");
   notifyLocalMutation(database);
@@ -3172,6 +3530,8 @@ export async function applyRemoteSyncSnapshot(
     tablesToOpen.add(database.subjects);
     tablesToOpen.add(database.subject_enrollments);
     tablesToOpen.add(database.timetable_slots);
+    tablesToOpen.add(database.attendance_sessions);
+    tablesToOpen.add(database.attendance_records);
   }
 
   await database.transaction("rw", Array.from(tablesToOpen), async () => {
@@ -3215,15 +3575,49 @@ export async function applyRemoteSyncSnapshot(
         }
 
         const deleteSet = new Set(studentIdsToDelete);
-        const enrollmentsToDelete = await database.subject_enrollments
-          .where("student_id")
-          .anyOf(studentIdsToDelete)
-          .toArray();
+        const [enrollmentsToDelete, orphanRecords] = await Promise.all([
+          database.subject_enrollments
+            .where("student_id")
+            .anyOf(studentIdsToDelete)
+            .toArray(),
+          database.attendance_records
+            .where("student_id")
+            .anyOf(studentIdsToDelete)
+            .toArray(),
+        ]);
         const enrollmentDeleteIds = enrollmentsToDelete.map((e) => e.id);
         const enrollmentDeleteIdSet = new Set(enrollmentDeleteIds);
         if (enrollmentDeleteIds.length > 0) {
           await database.subject_enrollments.bulkDelete(enrollmentDeleteIds);
           appliedCount += enrollmentDeleteIds.length;
+        }
+
+        const orphanRecordIds = orphanRecords.map((r) => r.id);
+        const orphanRecordIdSet = new Set(orphanRecordIds);
+        if (orphanRecordIds.length > 0) {
+          await database.attendance_records.bulkDelete(orphanRecordIds);
+          appliedCount += orphanRecordIds.length;
+        }
+
+        // Scrub tombstoned student IDs from all local subjects' elective_student_ids without re-enqueueing
+        const localSubjects = await database.subjects.toArray();
+        const scrubbedSubjects: SubjectRecord[] = [];
+        for (const subj of localSubjects) {
+          if (
+            Array.isArray(subj.elective_student_ids) &&
+            subj.elective_student_ids.some((id) => deleteSet.has(id))
+          ) {
+            scrubbedSubjects.push({
+              ...subj,
+              elective_student_ids: subj.elective_student_ids.filter(
+                (id) => !deleteSet.has(id)
+              ),
+            });
+          }
+        }
+        if (scrubbedSubjects.length > 0) {
+          await database.subjects.bulkPut(scrubbedSubjects);
+          appliedCount += scrubbedSubjects.length;
         }
 
         for (const item of pendingAll) {
@@ -3234,6 +3628,10 @@ export async function applyRemoteSyncSnapshot(
             (item.table_name === "subject_enrollments" &&
               item.operation === "upsert" &&
               (enrollmentDeleteIdSet.has(item.record_id) ||
+                deleteSet.has(String(item.payload?.student_id ?? "")))) ||
+            (item.table_name === "attendance_records" &&
+              item.operation === "upsert" &&
+              (orphanRecordIdSet.has(item.record_id) ||
                 deleteSet.has(String(item.payload?.student_id ?? ""))))
           ) {
             staleUpsertIdSet.add(item.id);
@@ -3253,16 +3651,21 @@ export async function applyRemoteSyncSnapshot(
         }
 
         const deleteSubjectSet = new Set(subjectIdsToDelete);
-        const [enrollmentsToDelete, slotsToDelete] = await Promise.all([
-          database.subject_enrollments
-            .where("subject_id")
-            .anyOf(subjectIdsToDelete)
-            .toArray(),
-          database.timetable_slots
-            .where("subject_id")
-            .anyOf(subjectIdsToDelete)
-            .toArray(),
-        ]);
+        const [enrollmentsToDelete, slotsToDelete, sessionsToDelete] =
+          await Promise.all([
+            database.subject_enrollments
+              .where("subject_id")
+              .anyOf(subjectIdsToDelete)
+              .toArray(),
+            database.timetable_slots
+              .where("subject_id")
+              .anyOf(subjectIdsToDelete)
+              .toArray(),
+            database.attendance_sessions
+              .where("subject_id")
+              .anyOf(subjectIdsToDelete)
+              .toArray(),
+          ]);
         const enrollmentDeleteIds = enrollmentsToDelete.map((e) => e.id);
         const enrollmentDeleteIdSet = new Set(enrollmentDeleteIds);
         if (enrollmentDeleteIds.length > 0) {
@@ -3277,6 +3680,24 @@ export async function applyRemoteSyncSnapshot(
           appliedCount += slotDeleteIds.length;
         }
 
+        const sessionDeleteIds = sessionsToDelete.map((s) => s.id);
+        const sessionDeleteIdSet = new Set(sessionDeleteIds);
+        let sessionRecordIds: string[] = [];
+        if (sessionDeleteIds.length > 0) {
+          const orphanSessionRecs = await database.attendance_records
+            .where("session_id")
+            .anyOf(sessionDeleteIds)
+            .toArray();
+          sessionRecordIds = orphanSessionRecs.map((r) => r.id);
+          if (sessionRecordIds.length > 0) {
+            await database.attendance_records.bulkDelete(sessionRecordIds);
+            appliedCount += sessionRecordIds.length;
+          }
+          await database.attendance_sessions.bulkDelete(sessionDeleteIds);
+          appliedCount += sessionDeleteIds.length;
+        }
+        const sessionRecordIdSet = new Set(sessionRecordIds);
+
         for (const item of pendingAll) {
           if (
             (item.table_name === "subjects" &&
@@ -3289,7 +3710,15 @@ export async function applyRemoteSyncSnapshot(
             (item.table_name === "timetable_slots" &&
               item.operation === "upsert" &&
               (slotDeleteIdSet.has(item.record_id) ||
-                deleteSubjectSet.has(String(item.payload?.subject_id ?? ""))))
+                deleteSubjectSet.has(String(item.payload?.subject_id ?? "")))) ||
+            (item.table_name === "attendance_sessions" &&
+              item.operation === "upsert" &&
+              (sessionDeleteIdSet.has(item.record_id) ||
+                deleteSubjectSet.has(String(item.payload?.subject_id ?? "")))) ||
+            (item.table_name === "attendance_records" &&
+              item.operation === "upsert" &&
+              (sessionRecordIdSet.has(item.record_id) ||
+                sessionDeleteIdSet.has(String(item.payload?.session_id ?? ""))))
           ) {
             staleUpsertIdSet.add(item.id);
           }

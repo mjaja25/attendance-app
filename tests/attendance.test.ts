@@ -432,7 +432,9 @@ describe("Dexie IndexedDB Layer (9 Tables, Seeding, Idempotent Upsert, Locks)", 
   });
 
   it("blocks edits to a locked month and allows edits once unlocked", async () => {
-    await toggleMonthLock("2026-12", "cls-sem-3-ba-general", "Prof. R. Das", testDb);
+    await toggleMonthLock("2026-12", "cls-sem-3-ba-general", "Prof. R. Das", testDb, {
+      actorRole: "faculty",
+    });
 
     await expect(
       saveAttendanceRegister(
@@ -449,7 +451,9 @@ describe("Dexie IndexedDB Layer (9 Tables, Seeding, Idempotent Upsert, Locks)", 
       )
     ).rejects.toThrow(/locked/i);
 
-    await toggleMonthLock("2026-12", "cls-sem-3-ba-general", "Prof. R. Das", testDb);
+    await toggleMonthLock("2026-12", "cls-sem-3-ba-general", "Prof. R. Das", testDb, {
+      actorRole: "faculty",
+    });
     const saved = await saveAttendanceRegister(
       {
         date: "2026-12-12",
@@ -2290,6 +2294,7 @@ describe("Archived Student Permanent Deletion & Offline Tombstones", () => {
             studentId: activeStudent.id,
             confirmName: "Mistake Entry",
             deletedBy: "Vice Principal",
+            actorRole: "admin",
           },
           testDb
         )
@@ -2304,6 +2309,7 @@ describe("Archived Student Permanent Deletion & Offline Tombstones", () => {
             studentId: activeStudent.id,
             confirmName: "Wrong Name",
             deletedBy: "Vice Principal",
+            actorRole: "admin",
           },
           testDb
         )
@@ -2320,6 +2326,7 @@ describe("Archived Student Permanent Deletion & Offline Tombstones", () => {
             studentId: studentWithHistory.id,
             confirmName: studentWithHistory.name,
             deletedBy: "Vice Principal",
+            actorRole: "admin",
           },
           testDb
         )
@@ -2331,6 +2338,7 @@ describe("Archived Student Permanent Deletion & Offline Tombstones", () => {
           studentId: activeStudent.id,
           confirmName: "  mistake entry ",
           deletedBy: "Vice Principal",
+          actorRole: "admin",
         },
         testDb
       );
@@ -2490,6 +2498,7 @@ describe("Archived Student Permanent Deletion & Offline Tombstones", () => {
             studentId: stu.id,
             confirmName: "Typo Name",
             deletedBy: "Vice Principal",
+            actorRole: "admin",
           },
           { clientOverride: mockClient, database: testDb }
         )
@@ -2503,6 +2512,7 @@ describe("Archived Student Permanent Deletion & Offline Tombstones", () => {
           studentId: stu.id,
           confirmName: "Typo Name",
           deletedBy: "Vice Principal",
+          actorRole: "admin",
         },
         { clientOverride: mockClient, database: testDb }
       );
@@ -2529,6 +2539,7 @@ describe("Archived Student Permanent Deletion & Offline Tombstones", () => {
           studentId: queuedStu.id,
           confirmName: "Queued Typo",
           deletedBy: "Vice Principal",
+          actorRole: "admin",
           enqueueForSync: true,
         },
         testDb

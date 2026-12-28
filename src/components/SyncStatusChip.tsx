@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db } from "@/lib/db";
 import { syncBidirectional, type CloudAuthState } from "@/lib/sync";
@@ -21,7 +21,16 @@ export function SyncStatusChip({
   const { isSyncing: backgroundSyncing, triggerSyncNow } = useAppBootstrap();
   const [manualSyncing, setManualSyncing] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
+  const noteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncing = manualSyncing || backgroundSyncing;
+
+  useEffect(() => {
+    return () => {
+      if (noteTimerRef.current) {
+        clearTimeout(noteTimerRef.current);
+      }
+    };
+  }, []);
 
   const pendingCount =
     useLiveQuery(
@@ -85,7 +94,14 @@ export function SyncStatusChip({
     try {
       const result = await (triggerSyncNow ? triggerSyncNow() : syncBidirectional());
       setStatusNote(result.message);
-      setTimeout(() => setStatusNote(null), 3200);
+      if (noteTimerRef.current) clearTimeout(noteTimerRef.current);
+      noteTimerRef.current = setTimeout(() => setStatusNote(null), 3200);
+    } catch (err) {
+      setStatusNote(
+        err instanceof Error ? err.message : "Could not run cloud sync."
+      );
+      if (noteTimerRef.current) clearTimeout(noteTimerRef.current);
+      noteTimerRef.current = setTimeout(() => setStatusNote(null), 3200);
     } finally {
       setManualSyncing(false);
     }

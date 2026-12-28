@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useLiveQuery } from "dexie-react-hooks";
 import { X } from "lucide-react";
 import { db } from "@/lib/db";
@@ -42,6 +43,9 @@ const SUB_TABS: Array<{ id: ManageSubTab; label: string }> = [
 ];
 
 export function ManageView() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const searchParamsKey = searchParams?.toString() ?? "";
   const { ready, isOnline, authState, swUpdateReady, applySwUpdate, refreshAuthState } =
     useAppBootstrap();
   const settings = useInstitutionSettings();
@@ -63,7 +67,10 @@ export function ManageView() {
 
   // Sync optional ?tab=lists|college|archived&list=subjects|classes|semesters|periods|timetable&sem=...&class=... query params
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
+    const query =
+      searchParamsKey ||
+      (typeof window !== "undefined" ? window.location.search : "");
+    const params = new URLSearchParams(query);
     const tab = params.get("tab");
     if (
       tab === "lists" ||
@@ -87,7 +94,7 @@ export function ManageView() {
     if (sem) setSelectedSemId(sem);
     const cls = params.get("class");
     if (cls) setSelectedClassId(cls);
-  }, []);
+  }, [searchParamsKey]);
 
   const manageData = useLiveQuery(
     async (): Promise<AllMasterListsSnapshot> => {
@@ -189,29 +196,52 @@ export function ManageView() {
           <span>Import Excel</span>
         </button>
       }
-      subTabsOverride={SUB_TABS.map((tab) => {
-        const isActive = tab.id === activeSubTab;
-        return (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => setActiveSubTab(tab.id)}
-            className={`relative py-2.5 text-[14px] font-semibold whitespace-nowrap cursor-pointer transition-colors duration-100 ${
-              isActive
-                ? "text-[#103778]"
-                : "text-[#64748B] hover:text-[#1A2233]"
-            }`}
-          >
-            {tab.label}
-            {isActive && (
-              <span
-                aria-hidden="true"
-                className="absolute left-0 right-0 bottom-0 h-[2px] bg-[#103778]"
-              />
-            )}
-          </button>
-        );
-      })}
+      subTabsOverride={
+        <div role="tablist" aria-label="Manage sections" className="flex items-center gap-5">
+          {SUB_TABS.map((tab, tabIdx) => {
+            const isActive = tab.id === activeSubTab;
+            return (
+              <button
+                key={tab.id}
+                id={`manage-tab-${tab.id}`}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                tabIndex={isActive ? 0 : -1}
+                onClick={() => {
+                  setActiveSubTab(tab.id);
+                  router.replace(`/manage?tab=${tab.id}`, { scroll: false });
+                }}
+                onKeyDown={(e) => {
+                  if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+                  e.preventDefault();
+                  const nextIdx =
+                    e.key === "ArrowRight"
+                      ? (tabIdx + 1) % SUB_TABS.length
+                      : (tabIdx - 1 + SUB_TABS.length) % SUB_TABS.length;
+                  const nextTab = SUB_TABS[nextIdx]!;
+                  setActiveSubTab(nextTab.id);
+                  router.replace(`/manage?tab=${nextTab.id}`, { scroll: false });
+                  document.getElementById(`manage-tab-${nextTab.id}`)?.focus();
+                }}
+                className={`relative py-2.5 text-[14px] font-semibold whitespace-nowrap cursor-pointer transition-colors duration-100 ${
+                  isActive
+                    ? "text-[#103778]"
+                    : "text-[#64748B] hover:text-[#1A2233]"
+                }`}
+              >
+                {tab.label}
+                {isActive && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute left-0 right-0 bottom-0 h-[2px] bg-[#103778]"
+                  />
+                )}
+              </button>
+            );
+          })}
+        </div>
+      }
     >
       {feedback && (
         <div
@@ -230,9 +260,18 @@ export function ManageView() {
                 onClick={async () => {
                   const fn = feedback.undoAction;
                   setFeedback(null);
-                  if (fn) await fn();
+                  if (fn) {
+                    try {
+                      await fn();
+                    } catch (err) {
+                      showFeedback(
+                        err instanceof Error ? err.message : "Could not undo action.",
+                        true
+                      );
+                    }
+                  }
                 }}
-                className="font-bold text-[#103778] underline cursor-pointer"
+                className="min-h-[40px] px-1 inline-flex items-center font-bold text-[#103778] underline cursor-pointer"
               >
                 Undo
               </button>
@@ -241,9 +280,9 @@ export function ManageView() {
               type="button"
               onClick={() => setFeedback(null)}
               aria-label="Dismiss notification"
-              className="text-[#64748B] cursor-pointer"
+              className="w-10 h-10 -my-2 -mr-2 inline-flex items-center justify-center text-[#475569] cursor-pointer"
             >
-              <X className="w-3.5 h-3.5" />
+              <X className="w-4 h-4" />
             </button>
           </div>
         </div>
@@ -297,6 +336,7 @@ export function ManageView() {
           timetableSlots={allTimetableSlots}
           students={allStudents}
           facultyName={actorName}
+          actorRole={authState.user?.role}
           canDeleteArchived={
             authState.user?.role === "admin" || authState.user?.role === "hod"
           }

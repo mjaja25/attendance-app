@@ -66,3 +66,4 @@ Read [DESIGN-SPECS.md](./DESIGN-SPECS.md) for the stable visual identity and UI 
 | --- | --- | --- |
 | 2026-12-15 | Removed Copy WhatsApp feature and recorded explicit exclusion | Redundant; A4 PDF export is already used for sharing in groups. |
 | 2026-12-15 | Replaced 5-phase build prompt with tiered living docs aligned to codebase (v3 DB, 12 tables, `/admin`, Excel import, `Plus Jakarta Sans`) | Previous specs contradicted each other and lagged behind the app. |
+| 2026-12-27 | Updated active `P`/`A` status fill tokens in `DESIGN-SPECS.md` & `globals.css` (`#3CB381` → `#1E7E57`, `#E14C4C` → `#C93636`) | Achieve >= 4.5:1 WCAG AA contrast for white text on active Roll Call status buttons. |

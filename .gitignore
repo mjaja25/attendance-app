@@ -9,9 +9,15 @@ out/
 next-env.d.ts
 *.tsbuildinfo
 
-# Local env files
+# Local env files & secrets
 .env
 .env*.local
+.env.production
+.env.production.*
+.dev.vars
+.dev.vars.*
+*.pem
+*.key
 
 # Logs & OS files
 *.log

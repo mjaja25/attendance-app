@@ -3,6 +3,7 @@
 
 create schema if not exists private;
 revoke all on schema private from public, anon, authenticated;
+grant usage on schema private to authenticated;
 
 -- 1. Faculty Profiles (linked to Supabase Auth users)
 -- New accounts ALWAYS default to is_active = false and account_status = 'pending'
@@ -114,11 +115,16 @@ as $$
   );
 $$;
 
+drop policy if exists "faculty_profiles_update_self" on public.faculty_profiles;
+drop function if exists private.unchanged_faculty_privileges_v2(uuid, text, boolean, text);
+
 create or replace function private.unchanged_faculty_privileges_v2(
   target_id uuid,
   new_role text,
   new_is_active boolean,
-  new_account_status text
+  new_account_status text,
+  new_email text,
+  new_display_name text
 )
 returns boolean
 language sql
@@ -134,6 +140,8 @@ as $$
       and fp.role = new_role
       and fp.is_active = new_is_active
       and fp.account_status = new_account_status
+      and fp.email = new_email
+      and fp.display_name = new_display_name
   );
 $$;
 
@@ -146,8 +154,8 @@ grant execute on function private.is_admin_faculty() to authenticated;
 revoke execute on function private.is_hod_or_admin_faculty() from public, anon;
 grant execute on function private.is_hod_or_admin_faculty() to authenticated;
 
-revoke execute on function private.unchanged_faculty_privileges_v2(uuid, text, boolean, text) from public, anon;
-grant execute on function private.unchanged_faculty_privileges_v2(uuid, text, boolean, text) to authenticated;
+revoke execute on function private.unchanged_faculty_privileges_v2(uuid, text, boolean, text, text, text) from public, anon;
+grant execute on function private.unchanged_faculty_privileges_v2(uuid, text, boolean, text, text, text) to authenticated;
 
 create or replace function private.guard_faculty_profile_privileges()
 returns trigger
@@ -159,8 +167,10 @@ begin
   if (select auth.uid()) is not null and not (select private.is_admin_faculty()) then
     if new.role is distinct from old.role
       or new.is_active is distinct from old.is_active
-      or new.account_status is distinct from old.account_status then
-      raise exception 'Only administrators can modify faculty role or approval status.';
+      or new.account_status is distinct from old.account_status
+      or new.email is distinct from old.email
+      or new.display_name is distinct from old.display_name then
+      raise exception 'Only administrators can modify faculty role, approval status, email, or display name.';
     end if;
   end if;
 
@@ -175,6 +185,7 @@ begin
     and old.is_active = true
     and old.account_status = 'approved'
     and (new.role <> 'admin' or new.is_active = false or new.account_status <> 'approved') then
+    perform pg_catalog.pg_advisory_xact_lock(74219081);
     if not exists (
       select 1
       from public.faculty_profiles fp
@@ -200,6 +211,7 @@ set search_path = ''
 as $$
 begin
   if old.role = 'admin' and old.is_active = true and old.account_status = 'approved' then
+    perform pg_catalog.pg_advisory_xact_lock(74219081);
     if not exists (
       select 1
       from public.faculty_profiles fp
@@ -214,6 +226,9 @@ begin
   return old;
 end;
 $$;
+
+revoke execute on function private.guard_faculty_profile_privileges() from public, anon, authenticated;
+revoke execute on function private.guard_faculty_profile_delete() from public, anon, authenticated;
 
 drop trigger if exists guard_faculty_profile_privileges on public.faculty_profiles;
 create trigger guard_faculty_profile_privileges
@@ -361,6 +376,10 @@ create policy "faculty_profiles_insert_self"
     and role = 'faculty'
     and is_active = false
     and account_status = 'pending'
+    and (
+      (select auth.jwt() ->> 'email') is null
+      or lower(trim(email)) = lower(trim((select auth.jwt() ->> 'email')))
+    )
   );
 
 drop policy if exists "faculty_profiles_update_self" on public.faculty_profiles;
@@ -371,7 +390,7 @@ create policy "faculty_profiles_update_self"
   using ((select auth.uid()) = id and is_active = true and account_status = 'approved')
   with check (
     (select auth.uid()) = id
-    and (select private.unchanged_faculty_privileges_v2(id, role, is_active, account_status))
+    and (select private.unchanged_faculty_privileges_v2(id, role, is_active, account_status, email, display_name))
   );
 
 drop function if exists private.unchanged_faculty_privileges(uuid, text, boolean);
@@ -427,6 +446,8 @@ create trigger on_auth_user_created_faculty
   after insert on auth.users
   for each row execute function private.handle_new_faculty_user();
 
+revoke execute on function private.handle_new_faculty_user() from public, anon, authenticated;
+
 -- Disable legacy auto-activation on email confirmation
 drop trigger if exists on_auth_user_confirmed_faculty on auth.users;
 drop function if exists private.activate_verified_approved_faculty();
@@ -461,6 +482,8 @@ begin
 end;
 $$;
 
+revoke execute on function private.set_server_updated_at() from public, anon, authenticated;
+
 -- 2. Domain Tables (mirrored in IndexedDB; sync_queue remains local-only)
 create table if not exists public.semesters (
   id text primary key,
@@ -479,7 +502,7 @@ create unique index if not exists idx_semesters_active_name_unique
 
 create table if not exists public.classes (
   id text primary key,
-  semester_id text not null references public.semesters(id) on delete cascade,
+  semester_id text not null references public.semesters(id) on delete restrict,
   name text not null,
   department_name text not null default '',
   stream text not null default '' check (stream in ('', 'general', 'honours')),
@@ -535,8 +558,8 @@ create unique index if not exists idx_classes_active_name_unique
 
 create table if not exists public.subjects (
   id text primary key,
-  semester_id text not null references public.semesters(id) on delete cascade,
-  class_id text not null references public.classes(id) on delete cascade,
+  semester_id text not null references public.semesters(id) on delete restrict,
+  class_id text not null references public.classes(id) on delete restrict,
   name text not null,
   code text not null default '',
   department_name text not null default '',
@@ -629,12 +652,129 @@ begin
 end;
 $$;
 
-revoke execute on function private.guard_subject_creator() from public, anon;
+revoke execute on function private.guard_subject_creator() from public, anon, authenticated;
 
 drop trigger if exists guard_subject_creator on public.subjects;
 create trigger guard_subject_creator
   before insert or update on public.subjects
   for each row execute function private.guard_subject_creator();
+
+create or replace function private.can_manage_department(target_department text)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+    from public.faculty_profiles fp
+    where fp.id = (select auth.uid())
+      and fp.is_active = true
+      and fp.account_status = 'approved'
+      and (
+        fp.role = 'admin'
+        or (
+          fp.role = 'hod'
+          and (
+            coalesce(trim(target_department), '') = ''
+            or lower(trim(fp.department_name)) = lower(trim(target_department))
+          )
+        )
+      )
+  );
+$$;
+
+create or replace function private.can_manage_subject(
+  p_created_by uuid,
+  p_assigned_to uuid,
+  p_department_name text
+)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+    from public.faculty_profiles fp
+    where fp.id = (select auth.uid())
+      and fp.is_active = true
+      and fp.account_status = 'approved'
+      and (
+        fp.role = 'admin'
+        or p_created_by = fp.id
+        or p_assigned_to = fp.id
+        or (
+          fp.role = 'hod'
+          and (
+            coalesce(trim(p_department_name), '') = ''
+            or lower(trim(fp.department_name)) = lower(trim(p_department_name))
+          )
+        )
+        or (
+          p_created_by is null
+          and p_assigned_to is null
+          and (
+            coalesce(trim(p_department_name), '') = ''
+            or lower(trim(fp.department_name)) = lower(trim(p_department_name))
+          )
+        )
+      )
+  );
+$$;
+
+revoke execute on function private.can_manage_department(text) from public, anon;
+grant execute on function private.can_manage_department(text) to authenticated;
+
+revoke execute on function private.can_manage_subject(uuid, uuid, text) from public, anon;
+grant execute on function private.can_manage_subject(uuid, uuid, text) to authenticated;
+
+create or replace function private.guard_subject_mutations()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if (select auth.uid()) is null then
+    return new;
+  end if;
+
+  if (select private.can_manage_subject(old.created_by_user_id, old.assigned_faculty_user_id, old.department_name)) then
+    return new;
+  end if;
+
+  if new.semester_id is not distinct from old.semester_id
+    and new.class_id is not distinct from old.class_id
+    and new.name is not distinct from old.name
+    and new.code is not distinct from old.code
+    and new.department_name is not distinct from old.department_name
+    and new.paper_type is not distinct from old.paper_type
+    and new.enrollment_mode is not distinct from old.enrollment_mode
+    and new.assigned_faculty_name is not distinct from old.assigned_faculty_name
+    and new.assigned_faculty_user_id is not distinct from old.assigned_faculty_user_id
+    and new.created_by_user_id is not distinct from old.created_by_user_id
+    and new.is_elective is not distinct from old.is_elective
+    and new.sort_order is not distinct from old.sort_order
+    and new.is_archived is not distinct from old.is_archived
+    and jsonb_typeof(coalesce(new.elective_student_ids, '[]'::jsonb)) = 'array'
+    and jsonb_array_length(coalesce(new.elective_student_ids, '[]'::jsonb))
+      <= jsonb_array_length(coalesce(old.elective_student_ids, '[]'::jsonb)) then
+    return new;
+  end if;
+
+  raise exception 'Only an administrator, department HOD, or the subject creator/assigned faculty can modify this subject.';
+end;
+$$;
+
+revoke execute on function private.guard_subject_mutations() from public, anon, authenticated;
+
+drop trigger if exists guard_subject_mutations on public.subjects;
+create trigger guard_subject_mutations
+  before update on public.subjects
+  for each row execute function private.guard_subject_mutations();
 
 create table if not exists public.periods (
   id text primary key,
@@ -675,7 +815,7 @@ create unique index if not exists idx_timetable_slots_active_natural_unique
 
 create table if not exists public.students (
   id text primary key,
-  class_id text not null references public.classes(id) on delete cascade,
+  class_id text not null references public.classes(id) on delete restrict,
   roll_no text not null,
   name text not null,
   is_archived boolean not null default false,
@@ -728,10 +868,10 @@ on conflict (subject_id, student_id) do nothing;
 create table if not exists public.attendance_sessions (
   id text primary key,
   date date not null,
-  semester_id text not null references public.semesters(id) on delete cascade,
-  class_id text not null references public.classes(id) on delete cascade,
-  subject_id text not null references public.subjects(id) on delete cascade,
-  period_id text not null references public.periods(id) on delete cascade,
+  semester_id text not null references public.semesters(id) on delete restrict,
+  class_id text not null references public.classes(id) on delete restrict,
+  subject_id text not null references public.subjects(id) on delete restrict,
+  period_id text not null references public.periods(id) on delete restrict,
   faculty_name text not null default 'Faculty',
   is_archived boolean not null default false,
   created_at timestamptz not null default now(),
@@ -746,8 +886,8 @@ create unique index if not exists idx_sessions_natural_key_unique
 
 create table if not exists public.attendance_records (
   id text primary key,
-  session_id text not null references public.attendance_sessions(id) on delete cascade,
-  student_id text not null references public.students(id) on delete cascade,
+  session_id text not null references public.attendance_sessions(id) on delete restrict,
+  student_id text not null references public.students(id) on delete restrict,
   status text not null check (status in ('P', 'A', 'L')),
   note text,
   updated_at timestamptz not null default now(),
@@ -758,14 +898,102 @@ create table if not exists public.attendance_records (
 
 create table if not exists public.locked_months (
   id text primary key,
-  month text not null, -- YYYY-MM
+  month text not null check (month ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'), -- YYYY-MM
   class_id text not null,
   is_locked boolean not null default false,
   locked_by text not null default 'Faculty',
+  locked_by_user_id uuid references public.faculty_profiles(id) on delete set null,
   locked_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   server_updated_at timestamptz not null default now()
 );
+
+alter table public.locked_months
+  add column if not exists locked_by_user_id uuid references public.faculty_profiles(id) on delete set null;
+
+create index if not exists idx_locked_months_locked_by_user
+  on public.locked_months (locked_by_user_id)
+  where locked_by_user_id is not null;
+
+alter table public.locked_months
+  drop constraint if exists locked_months_month_format_check,
+  add constraint locked_months_month_format_check
+  check (month ~ '^[0-9]{4}-(0[1-9]|1[0-2])$');
+
+-- Ensure pre-existing deployments convert historical FKs from CASCADE to RESTRICT
+do $$
+declare
+  rec record;
+begin
+  for rec in
+    select c.conname, c.conrelid::regclass as tbl
+    from pg_constraint c
+    join pg_attribute a
+      on a.attrelid = c.conrelid
+     and a.attnum = c.conkey[1]
+    where c.contype = 'f'
+      and array_length(c.conkey, 1) = 1
+      and (
+        (c.conrelid = 'public.classes'::regclass and a.attname = 'semester_id' and c.conname <> 'classes_semester_id_fkey')
+        or (c.conrelid = 'public.subjects'::regclass and a.attname in ('semester_id', 'class_id') and c.conname not in ('subjects_semester_id_fkey', 'subjects_class_id_fkey'))
+        or (c.conrelid = 'public.students'::regclass and a.attname = 'class_id' and c.conname <> 'students_class_id_fkey')
+        or (c.conrelid = 'public.attendance_sessions'::regclass and a.attname in ('semester_id', 'class_id', 'subject_id', 'period_id') and c.conname not in ('attendance_sessions_semester_id_fkey', 'attendance_sessions_class_id_fkey', 'attendance_sessions_subject_id_fkey', 'attendance_sessions_period_id_fkey'))
+        or (c.conrelid = 'public.attendance_records'::regclass and a.attname in ('session_id', 'student_id') and c.conname not in ('attendance_records_session_id_fkey', 'attendance_records_student_id_fkey'))
+      )
+  loop
+    execute format('alter table %s drop constraint if exists %I;', rec.tbl, rec.conname);
+  end loop;
+end $$;
+
+alter table public.classes
+  drop constraint if exists classes_semester_id_fkey,
+  add constraint classes_semester_id_fkey
+  foreign key (semester_id) references public.semesters(id) on delete restrict;
+
+alter table public.subjects
+  drop constraint if exists subjects_semester_id_fkey,
+  add constraint subjects_semester_id_fkey
+  foreign key (semester_id) references public.semesters(id) on delete restrict;
+
+alter table public.subjects
+  drop constraint if exists subjects_class_id_fkey,
+  add constraint subjects_class_id_fkey
+  foreign key (class_id) references public.classes(id) on delete restrict;
+
+alter table public.students
+  drop constraint if exists students_class_id_fkey,
+  add constraint students_class_id_fkey
+  foreign key (class_id) references public.classes(id) on delete restrict;
+
+alter table public.attendance_sessions
+  drop constraint if exists attendance_sessions_semester_id_fkey,
+  add constraint attendance_sessions_semester_id_fkey
+  foreign key (semester_id) references public.semesters(id) on delete restrict;
+
+alter table public.attendance_sessions
+  drop constraint if exists attendance_sessions_class_id_fkey,
+  add constraint attendance_sessions_class_id_fkey
+  foreign key (class_id) references public.classes(id) on delete restrict;
+
+alter table public.attendance_sessions
+  drop constraint if exists attendance_sessions_subject_id_fkey,
+  add constraint attendance_sessions_subject_id_fkey
+  foreign key (subject_id) references public.subjects(id) on delete restrict;
+
+alter table public.attendance_sessions
+  drop constraint if exists attendance_sessions_period_id_fkey,
+  add constraint attendance_sessions_period_id_fkey
+  foreign key (period_id) references public.periods(id) on delete restrict;
+
+alter table public.attendance_records
+  drop constraint if exists attendance_records_session_id_fkey,
+  add constraint attendance_records_session_id_fkey
+  foreign key (session_id) references public.attendance_sessions(id) on delete restrict;
+
+alter table public.attendance_records
+  drop constraint if exists attendance_records_student_id_fkey,
+  add constraint attendance_records_student_id_fkey
+  foreign key (student_id) references public.students(id) on delete restrict;
 
 do $$
 begin
@@ -862,6 +1090,9 @@ set search_path = ''
 as $$
 declare
   stu public.students%rowtype;
+  stu_class_dept text := '';
+  actor_role text := '';
+  actor_dept text := '';
   existing_tombstone public.deletion_tombstones%rowtype;
   rec_count bigint := 0;
   actor_name text := 'Admin';
@@ -896,6 +1127,28 @@ begin
     raise exception 'Student not found.';
   end if;
 
+  select
+    fp.role,
+    coalesce(fp.department_name, ''),
+    coalesce(nullif(trim(fp.display_name), ''), 'Admin')
+  into actor_role, actor_dept, actor_name
+  from public.faculty_profiles fp
+  where fp.id = (select auth.uid());
+
+  select coalesce(c.department_name, '')
+  into stu_class_dept
+  from public.classes c
+  where c.id = stu.class_id;
+
+  if actor_role <> 'admin'
+    and coalesce(trim(stu_class_dept), '') <> ''
+    and (
+      coalesce(trim(actor_dept), '') = ''
+      or lower(trim(stu_class_dept)) <> lower(trim(actor_dept))
+    ) then
+    raise exception 'HODs can only permanently delete archived students belonging to their own department (%) or general classes.', coalesce(nullif(trim(actor_dept), ''), 'unassigned');
+  end if;
+
   if stu.is_archived is distinct from true then
     raise exception 'Archive the student before permanently deleting them.';
   end if;
@@ -911,11 +1164,6 @@ begin
   if rec_count > 0 then
     raise exception 'Cannot permanently delete: student has % attendance record(s). Keep them archived to preserve history.', rec_count;
   end if;
-
-  select coalesce(nullif(trim(fp.display_name), ''), 'Admin')
-  into actor_name
-  from public.faculty_profiles fp
-  where fp.id = (select auth.uid());
 
   -- Clean up normalized subject enrollments and legacy elective subject rosters
   delete from public.subject_enrollments se
@@ -1067,10 +1315,192 @@ $$;
 revoke all on function public.delete_archived_subject_permanently(text, text) from public, anon;
 grant execute on function public.delete_archived_subject_permanently(text, text) to authenticated;
 
+-- Month lock ownership/unlock guard & server-side attendance month-lock triggers
+create or replace function private.guard_locked_months_mutation()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if (select auth.uid()) is null then
+    return new;
+  end if;
+
+  if not (select private.is_active_faculty()) then
+    raise exception 'Only active faculty members can manage month locks.';
+  end if;
+
+  if new.class_id = 'ALL' and not (select private.is_hod_or_admin_faculty()) then
+    raise exception 'Only active HODs or administrators can manage college-wide month locks.';
+  end if;
+
+  if tg_op = 'INSERT' then
+    new.locked_by_user_id := (select auth.uid());
+    return new;
+  end if;
+
+  if new.month is distinct from old.month or new.class_id is distinct from old.class_id then
+    raise exception 'Cannot change month or class on an existing locked_months record.';
+  end if;
+
+  if old.is_locked = true and new.is_locked = false then
+    if not (
+      (select private.is_hod_or_admin_faculty())
+      or (old.locked_by_user_id is not null and old.locked_by_user_id = (select auth.uid()))
+    ) then
+      raise exception 'Only the user who locked this month, an HOD, or an administrator can unlock it.';
+    end if;
+    new.locked_by_user_id := (select auth.uid());
+  elsif old.is_locked = true and new.is_locked = true then
+    if not (select private.is_hod_or_admin_faculty())
+      and (old.locked_by_user_id is null or old.locked_by_user_id <> (select auth.uid())) then
+      raise exception 'Month % is already locked by another user.', old.month;
+    end if;
+    new.locked_by_user_id := old.locked_by_user_id;
+  elsif old.is_locked = false and new.is_locked = true then
+    new.locked_by_user_id := (select auth.uid());
+  end if;
+
+  return new;
+end;
+$$;
+
+revoke execute on function private.guard_locked_months_mutation() from public, anon, authenticated;
+
+drop trigger if exists guard_locked_months_mutation on public.locked_months;
+create trigger guard_locked_months_mutation
+  before insert or update on public.locked_months
+  for each row execute function private.guard_locked_months_mutation();
+
+create or replace function private.guard_attendance_month_lock()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  target_month text;
+  old_month text;
+  sess_date date;
+  sess_class_id text;
+  stu_class_id text;
+  old_sess_date date;
+  old_sess_class_id text;
+  old_stu_class_id text;
+begin
+  if (select auth.uid()) is null then
+    return new;
+  end if;
+
+  if tg_table_name = 'attendance_sessions' then
+    target_month := to_char(new.date, 'YYYY-MM');
+    if exists (
+      select 1
+      from public.locked_months lm
+      where lm.is_locked = true
+        and lm.month = target_month
+        and lm.class_id in ('ALL', new.class_id)
+    ) then
+      raise exception 'Month % is locked. Unlock the month before modifying attendance sessions.', target_month;
+    end if;
+
+    if tg_op = 'UPDATE' then
+      old_month := to_char(old.date, 'YYYY-MM');
+      if exists (
+        select 1
+        from public.locked_months lm
+        where lm.is_locked = true
+          and lm.month = old_month
+          and lm.class_id in ('ALL', old.class_id)
+      ) then
+        raise exception 'Month % is locked. Unlock the month before modifying attendance sessions.', old_month;
+      end if;
+
+      if exists (
+        select 1
+        from public.attendance_records ar
+        join public.students st on st.id = ar.student_id
+        join public.locked_months lm
+          on lm.is_locked = true
+         and lm.month in (old_month, target_month)
+         and lm.class_id in ('ALL', st.class_id)
+        where ar.session_id = old.id
+      ) then
+        raise exception 'A student home class in this session is locked for month %.', old_month;
+      end if;
+    end if;
+    return new;
+  end if;
+
+  if tg_table_name = 'attendance_records' then
+    select s.date, s.class_id
+    into sess_date, sess_class_id
+    from public.attendance_sessions s
+    where s.id = new.session_id;
+
+    if sess_date is not null then
+      target_month := to_char(sess_date, 'YYYY-MM');
+      select st.class_id into stu_class_id
+      from public.students st
+      where st.id = new.student_id;
+
+      if exists (
+        select 1
+        from public.locked_months lm
+        where lm.is_locked = true
+          and lm.month = target_month
+          and lm.class_id in ('ALL', sess_class_id, coalesce(stu_class_id, sess_class_id))
+      ) then
+        raise exception 'Month % is locked. Unlock the month before modifying attendance records.', target_month;
+      end if;
+    end if;
+
+    if tg_op = 'UPDATE' and (old.session_id is distinct from new.session_id or old.student_id is distinct from new.student_id) then
+      select s.date, s.class_id
+      into old_sess_date, old_sess_class_id
+      from public.attendance_sessions s
+      where s.id = old.session_id;
+
+      if old_sess_date is not null then
+        old_month := to_char(old_sess_date, 'YYYY-MM');
+        select st.class_id into old_stu_class_id
+        from public.students st
+        where st.id = old.student_id;
+
+        if exists (
+          select 1
+          from public.locked_months lm
+          where lm.is_locked = true
+            and lm.month = old_month
+            and lm.class_id in ('ALL', old_sess_class_id, coalesce(old_stu_class_id, old_sess_class_id))
+        ) then
+          raise exception 'Month % is locked. Unlock the month before modifying attendance records.', old_month;
+        end if;
+      end if;
+    end if;
+    return new;
+  end if;
+
+  return new;
+end;
+$$;
+
+revoke execute on function private.guard_attendance_month_lock() from public, anon, authenticated;
+
+drop trigger if exists guard_attendance_month_lock on public.attendance_sessions;
+create trigger guard_attendance_month_lock
+  before insert or update on public.attendance_sessions
+  for each row execute function private.guard_attendance_month_lock();
+
+drop trigger if exists guard_attendance_month_lock on public.attendance_records;
+create trigger guard_attendance_month_lock
+  before insert or update on public.attendance_records
+  for each row execute function private.guard_attendance_month_lock();
+
 -- Strict Row Level Security + server_updated_at triggers/indexes across all 10 synced tables
--- Note: direct DELETE on public.students and public.subjects is revoked; permanent deletion runs exclusively via RPCs above.
--- Offline-first month locks are enforced at write time in client DB; server keeps sync open so pre-lock
--- offline work is never silently stranded in sync_queue.
+-- Direct DELETE is revoked on all 10 synced tables; permanent student/subject deletion runs exclusively via RPCs above.
+-- Month locks and subject ownership/department permissions are enforced server-side via RLS and BEFORE triggers.
 do $$
 declare
   tbl text;
@@ -1088,24 +1518,21 @@ begin
     );
     execute format('alter table public.%I enable row level security;', tbl);
     execute format('revoke all on public.%I from public, anon;', tbl);
-    if tbl = 'students' then
-      execute format('grant select, insert, update on public.%I to authenticated;', tbl);
-      execute format('drop policy if exists "faculty_rw_students" on public.%I;', tbl);
-      execute format('drop policy if exists "students_select_active" on public.%I; create policy "students_select_active" on public.%I for select to authenticated using ((select private.is_active_faculty()));', tbl, tbl);
-      execute format('drop policy if exists "students_insert_active" on public.%I; create policy "students_insert_active" on public.%I for insert to authenticated with check ((select private.is_active_faculty()));', tbl, tbl);
-      execute format('drop policy if exists "students_update_active" on public.%I; create policy "students_update_active" on public.%I for update to authenticated using ((select private.is_active_faculty())) with check ((select private.is_active_faculty()));', tbl, tbl);
-    elsif tbl = 'subjects' then
-      execute format('grant select, insert, update on public.%I to authenticated;', tbl);
-      execute format('drop policy if exists "faculty_rw_subjects" on public.%I;', tbl);
+    execute format('revoke delete on public.%I from authenticated;', tbl);
+    execute format('grant select, insert, update on public.%I to authenticated;', tbl);
+    execute format('drop policy if exists "faculty_rw_%I" on public.%I;', tbl, tbl);
+    if tbl = 'subjects' then
       execute format('drop policy if exists "subjects_select_active" on public.%I; create policy "subjects_select_active" on public.%I for select to authenticated using ((select private.is_active_faculty()));', tbl, tbl);
       execute format('drop policy if exists "subjects_insert_active" on public.%I; create policy "subjects_insert_active" on public.%I for insert to authenticated with check ((select private.is_active_faculty()));', tbl, tbl);
-      execute format('drop policy if exists "subjects_update_active" on public.%I; create policy "subjects_update_active" on public.%I for update to authenticated using ((select private.is_active_faculty())) with check ((select private.is_active_faculty()));', tbl, tbl);
+      execute format('drop policy if exists "subjects_update_active" on public.%I; create policy "subjects_update_active" on public.%I for update to authenticated using ((select private.is_admin_faculty()) or (select private.can_manage_subject(created_by_user_id, assigned_faculty_user_id, department_name)) or (select private.is_active_faculty())) with check ((select private.is_admin_faculty()) or (select private.can_manage_subject(created_by_user_id, assigned_faculty_user_id, department_name)) or (select private.is_active_faculty()));', tbl, tbl);
+    elsif tbl = 'locked_months' then
+      execute format('drop policy if exists "locked_months_select_active" on public.%I; create policy "locked_months_select_active" on public.%I for select to authenticated using ((select private.is_active_faculty()));', tbl, tbl);
+      execute format('drop policy if exists "locked_months_insert_active" on public.%I; create policy "locked_months_insert_active" on public.%I for insert to authenticated with check ((select private.is_active_faculty()) and (class_id <> ''ALL'' or (select private.is_hod_or_admin_faculty())));', tbl, tbl);
+      execute format('drop policy if exists "locked_months_update_active" on public.%I; create policy "locked_months_update_active" on public.%I for update to authenticated using ((select private.is_active_faculty())) with check ((select private.is_active_faculty()) and (class_id <> ''ALL'' or (select private.is_hod_or_admin_faculty())));', tbl, tbl);
     else
-      execute format('grant select, insert, update, delete on public.%I to authenticated;', tbl);
-      execute format(
-        'drop policy if exists "faculty_rw_%I" on public.%I; create policy "faculty_rw_%I" on public.%I for all to authenticated using ((select private.is_active_faculty())) with check ((select private.is_active_faculty()));',
-        tbl, tbl, tbl, tbl
-      );
+      execute format('drop policy if exists "%I_select_active" on public.%I; create policy "%I_select_active" on public.%I for select to authenticated using ((select private.is_active_faculty()));', tbl, tbl, tbl, tbl);
+      execute format('drop policy if exists "%I_insert_active" on public.%I; create policy "%I_insert_active" on public.%I for insert to authenticated with check ((select private.is_active_faculty()));', tbl, tbl, tbl, tbl);
+      execute format('drop policy if exists "%I_update_active" on public.%I; create policy "%I_update_active" on public.%I for update to authenticated using ((select private.is_active_faculty())) with check ((select private.is_active_faculty()));', tbl, tbl, tbl, tbl);
     end if;
   end loop;
 end $$;

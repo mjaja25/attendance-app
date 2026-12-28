@@ -16,6 +16,7 @@ import {
 } from "@/lib/excel-import";
 import type { ClassRecord, SemesterRecord, StudentRecord } from "@/lib/types";
 import { ImportExcelIcon } from "../Icons";
+import { useModalA11y } from "../useModalA11y";
 
 interface ImportExcelModalProps {
   open: boolean;
@@ -77,6 +78,7 @@ export function ImportExcelModal({
   onImported,
 }: ImportExcelModalProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const modalPanelRef = useRef<HTMLDivElement>(null);
   const parseRequestIdRef = useRef(0);
   const wasOpenRef = useRef(false);
 
@@ -200,14 +202,12 @@ export function ImportExcelModal({
     resetFileState();
   }, [open, defaultClassId, resetFileState]);
 
-  useEffect(() => {
-    if (!open || importing) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") handleClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, importing, handleClose]);
+  useModalA11y({
+    open,
+    onClose: handleClose,
+    containerRef: modalPanelRef,
+    disabled: importing,
+  });
 
   if (!open) return null;
 
@@ -431,6 +431,7 @@ export function ImportExcelModal({
       onDrop={handleDrop}
     >
       <div
+        ref={modalPanelRef}
         className="modal-panel w-full sm:max-w-[560px] max-h-[92dvh] flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
@@ -606,7 +607,7 @@ export function ImportExcelModal({
                   type="button"
                   disabled={parsing || importing}
                   onClick={() => fileInputRef.current?.click()}
-                  className="utility-chip h-8 px-2.5 text-[11.5px] cursor-pointer disabled:opacity-50"
+                  className="utility-chip h-10 px-3 text-[11.5px] cursor-pointer disabled:opacity-50"
                 >
                   Replace
                 </button>
@@ -615,7 +616,7 @@ export function ImportExcelModal({
                   disabled={parsing || importing}
                   onClick={resetFileState}
                   aria-label="Remove selected file"
-                  className="w-8 h-8 inline-flex items-center justify-center rounded-[4px] border border-[#E5E9F0] bg-white text-[#475569] hover:text-[#C93636] cursor-pointer disabled:opacity-50"
+                  className="w-10 h-10 inline-flex items-center justify-center rounded-[4px] border border-[#E5E9F0] bg-white text-[#475569] hover:text-[#C93636] cursor-pointer disabled:opacity-50"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -835,7 +836,11 @@ export function ImportExcelModal({
                 </div>
 
                 {issueCount > 0 && (
-                  <div className="inline-flex items-center border border-[#CBD5E1] rounded-[4px] overflow-hidden bg-white text-[11px] font-semibold">
+                  <div
+                    role="group"
+                    aria-label="Filter preview rows"
+                    className="inline-flex items-center border border-[#CBD5E1] rounded-[4px] overflow-hidden bg-white text-[11px] font-semibold"
+                  >
                     {(
                       [
                         { id: "all", label: "All" },
@@ -846,11 +851,12 @@ export function ImportExcelModal({
                       <button
                         key={opt.id}
                         type="button"
+                        aria-pressed={previewFilter === opt.id}
                         onClick={() => {
                           setPreviewFilter(opt.id);
                           setVisiblePreviewCount(PREVIEW_PAGE_SIZE);
                         }}
-                        className={`px-2 py-0.5 cursor-pointer transition-colors duration-100 ${
+                        className={`min-h-[36px] px-2.5 py-0.5 cursor-pointer transition-colors duration-100 ${
                           previewFilter === opt.id
                             ? "bg-[#103778] text-white"
                             : "text-[#475569] hover:bg-[#F8FAFC]"
@@ -935,7 +941,7 @@ export function ImportExcelModal({
                     })}
                   </div>
                   {filteredPreviewRows.length > renderedPreviewRows.length && (
-                    <div className="px-3 py-1.5 bg-[#F6F8FB] hairline-t flex items-center justify-between gap-2 text-[11.5px] text-[#64748B]">
+                    <div className="px-3 py-1.5 bg-[#F6F8FB] hairline-t flex items-center justify-between gap-2 text-[11.5px] text-[#475569]">
                       <span className="tabular-mono">
                         Showing {renderedPreviewRows.length} of {filteredPreviewRows.length}
                       </span>

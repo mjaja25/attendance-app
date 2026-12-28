@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Pencil, Search, X } from "lucide-react";
 import { resolveEnrolledStudentIdsForSubject } from "@/lib/academic";
 import { getMonogramInitial, sortStudentsByRoll } from "@/lib/attendance-math";
@@ -20,6 +20,7 @@ import type {
 } from "@/lib/types";
 import { ArchiveIcon } from "../Icons";
 import { InlineFilterStrip, InlineSelectSlot } from "../InlineFilterStrip";
+import { useModalA11y } from "../useModalA11y";
 
 interface ManageStudentsTabProps {
   semesters: SemesterRecord[];
@@ -75,6 +76,26 @@ export function ManageStudentsTab({
   >("archive_old_class");
   const [promoteBusy, setPromoteBusy] = useState(false);
   const [promoteError, setPromoteError] = useState<string | null>(null);
+  const promoteModalRef = useRef<HTMLDivElement>(null);
+  const studentModalRef = useRef<HTMLDivElement>(null);
+
+  const isModalVisible = Boolean(editingStudent) || addModalOpen;
+
+  useModalA11y({
+    open: promoteModalOpen,
+    onClose: () => setPromoteModalOpen(false),
+    containerRef: promoteModalRef,
+    disabled: promoteBusy,
+  });
+
+  useModalA11y({
+    open: isModalVisible,
+    onClose: () => {
+      setEditingStudent(null);
+      onCloseAddModal();
+    },
+    containerRef: studentModalRef,
+  });
 
   const classesForSem = useMemo(
     () => classes.filter((c) => c.semester_id === selectedSemId),
@@ -206,10 +227,24 @@ export function ManageStudentsTab({
   };
 
   const handleArchive = async (student: StudentRecord) => {
-    await setStudentArchived(student.id, true, facultyName);
-    onFeedback(`Archived ${student.roll_no} — ${student.name}.`, false, async () => {
-      await setStudentArchived(student.id, false, facultyName);
-    });
+    try {
+      await setStudentArchived(student.id, true, facultyName);
+      onFeedback(`Archived ${student.roll_no} — ${student.name}.`, false, async () => {
+        try {
+          await setStudentArchived(student.id, false, facultyName);
+        } catch (err) {
+          onFeedback(
+            err instanceof Error ? err.message : "Could not restore student.",
+            true
+          );
+        }
+      });
+    } catch (err) {
+      onFeedback(
+        err instanceof Error ? err.message : "Could not archive student.",
+        true
+      );
+    }
   };
 
   const promoteTargetClasses = useMemo(
@@ -352,15 +387,6 @@ export function ManageStudentsTab({
     setPromoteError(null);
   };
 
-  useEffect(() => {
-    if (!promoteModalOpen || promoteBusy) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPromoteModalOpen(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [promoteModalOpen, promoteBusy]);
-
   const handleConfirmPromote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedClassId || !promoteSemId || !promoteClassId) {
@@ -447,8 +473,6 @@ export function ManageStudentsTab({
     }
   };
 
-  const isModalVisible = Boolean(editingStudent) || addModalOpen;
-
   return (
     <div className="flex-1 flex flex-col">
       {/* Borderless Inline Filter Strip: Sem | Class (count) */}
@@ -496,7 +520,7 @@ export function ManageStudentsTab({
               type="button"
               onClick={() => setSearchQuery("")}
               aria-label="Clear search"
-              className="w-9 h-9 inline-flex items-center justify-center absolute right-0 text-[#64748B] hover:text-[#1A2233] cursor-pointer"
+              className="w-10 h-10 inline-flex items-center justify-center absolute right-0 text-[#64748B] hover:text-[#1A2233] cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -630,6 +654,7 @@ export function ManageStudentsTab({
           }}
         >
           <div
+            ref={promoteModalRef}
             className="modal-panel w-full sm:max-w-[460px] max-h-[90dvh] flex flex-col p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
             onClick={(e) => e.stopPropagation()}
           >
@@ -703,7 +728,7 @@ export function ManageStudentsTab({
                       setPromoteClassId(e.target.value);
                       setPromoteError(null);
                     }}
-                    className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] font-medium border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778] disabled:bg-[#F6F8FB] disabled:text-[#64748B]"
+                    className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] font-medium border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778] disabled:bg-[#F6F8FB] disabled:text-[#475569]"
                   >
                     {promoteTargetClasses.length === 0 ? (
                       <option value="">No other classes in this semester</option>
@@ -885,6 +910,7 @@ export function ManageStudentsTab({
           }}
         >
           <div
+            ref={studentModalRef}
             className="modal-panel w-full sm:max-w-[400px] p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
             onClick={(e) => e.stopPropagation()}
           >
@@ -964,7 +990,7 @@ export function ManageStudentsTab({
                         setEnrollmentPolicy(movingAcrossSem ? "archive_old_class" : "keep");
                         setFormError(null);
                       }}
-                      className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] font-medium border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778] disabled:bg-[#F6F8FB] disabled:text-[#64748B]"
+                      className="w-full h-10 px-2.5 text-[16px] md:text-[13.5px] font-medium border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] focus:outline-none focus:border-[#103778] disabled:bg-[#F6F8FB] disabled:text-[#475569]"
                     >
                       {formClassesForSem.length === 0 ? (
                         <option value="">No classes in this semester</option>
@@ -1012,10 +1038,14 @@ export function ManageStudentsTab({
               )}
 
               <div>
-                <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                <label
+                  htmlFor="student-form-roll"
+                  className="block text-[12px] font-semibold text-[#475569] mb-1"
+                >
                   Roll Number
                 </label>
                 <input
+                  id="student-form-roll"
                   type="text"
                   required
                   value={formRoll}
@@ -1026,10 +1056,14 @@ export function ManageStudentsTab({
               </div>
 
               <div>
-                <label className="block text-[12px] font-semibold text-[#475569] mb-1">
+                <label
+                  htmlFor="student-form-name"
+                  className="block text-[12px] font-semibold text-[#475569] mb-1"
+                >
                   Full Name
                 </label>
                 <input
+                  id="student-form-name"
                   type="text"
                   required
                   value={formName}

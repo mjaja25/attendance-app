@@ -8,7 +8,12 @@ import {
   permanentlyDeleteArchivedSubjectLocal,
 } from "./db";
 import { isValidPhoneNumber, normalizePhoneNumber } from "./departments";
-import { getInstitutionSettings, updateInstitutionSettings } from "./settings";
+import {
+  getInstitutionSettings,
+  getLastCloudUserId,
+  setLastCloudUserId,
+  updateInstitutionSettings,
+} from "./settings";
 import type {
   AccountStatus,
   AttendanceRecord,
@@ -63,6 +68,8 @@ const OPTIONAL_MIGRATION_TABLES = new Set<SyncableTableName>([
 let cachedClientKey = "";
 let cachedClient: SupabaseClient | null = null;
 let activeSyncPromise: Promise<SyncRunResult> | null = null;
+let rescheduleSyncRequested = false;
+let authEpoch = 0;
 const syncStatusListeners = new Set<(syncing: boolean) => void>();
 
 export function getIsSyncing(): boolean {
@@ -174,6 +181,7 @@ function parseAccountStatus(
 
 function persistCachedAuthProfile(profile: CloudAuthUser): void {
   const current = getInstitutionSettings();
+  setLastCloudUserId(profile.id);
   updateInstitutionSettings({
     faculty_name: profile.displayName,
     department_name: profile.departmentName || current.department_name,
@@ -199,6 +207,20 @@ function clearCachedAuthProfile(options?: { clearFacultyName?: boolean }): void 
   });
 }
 
+async function isolateIfDifferentUser(nextUserId: string): Promise<boolean> {
+  const current = getInstitutionSettings();
+  const previousOwnerId = current.auth_user_id || getLastCloudUserId();
+  if (previousOwnerId && previousOwnerId !== nextUserId) {
+    authEpoch += 1;
+    clearCachedAuthProfile({ clearFacultyName: true });
+    await clearAllDatabaseData(db);
+    setLastCloudUserId(nextUserId);
+    return true;
+  }
+  setLastCloudUserId(nextUserId);
+  return false;
+}
+
 function buildFallbackProfileFromSession(sessionUser: {
   id: string;
   email?: string;
@@ -206,9 +228,9 @@ function buildFallbackProfileFromSession(sessionUser: {
 }): CloudAuthUser {
   const current = getInstitutionSettings();
   const email = sessionUser.email ?? current.auth_email ?? "";
-  const matchesCached =
-    (current.auth_user_id && current.auth_user_id === sessionUser.id) ||
-    (Boolean(email) && current.auth_email === email);
+  const matchesCached = current.auth_user_id
+    ? current.auth_user_id === sessionUser.id
+    : Boolean(email) && current.auth_email === email;
 
   const metaName =
     typeof sessionUser.user_metadata?.display_name === "string"
@@ -236,7 +258,7 @@ function buildFallbackProfileFromSession(sessionUser: {
     ? parseFacultyRole(current.auth_role)
     : "faculty";
   const accountStatus: AccountStatus = matchesCached
-    ? current.auth_status ?? (current.auth_email === email ? "approved" : "pending")
+    ? current.auth_status ?? "pending"
     : "pending";
 
   return {
@@ -280,6 +302,8 @@ export async function getUnsyncedQueueCount(
 export async function getCloudAuthState(options?: {
   forceRefresh?: boolean;
 }): Promise<CloudAuthState> {
+  // H9: live refresh runs whenever online; accept forceRefresh for caller compatibility.
+  void options;
   const client = getSupabaseClient();
   if (!client) {
     return { configured: false, status: "unconfigured", user: null };
@@ -291,26 +315,16 @@ export async function getCloudAuthState(options?: {
     return { configured: true, status: "unauthenticated", user: null };
   }
 
+  await isolateIfDifferentUser(sessionUser.id);
   const fallback = buildFallbackProfileFromSession(sessionUser);
-  const currentSettings = getInstitutionSettings();
   const isOnline = typeof navigator === "undefined" || navigator.onLine;
-  const needsProfileSync =
-    Boolean(options?.forceRefresh) ||
-    !currentSettings.auth_status ||
-    currentSettings.auth_user_id !== sessionUser.id ||
-    currentSettings.auth_email !== fallback.email;
 
-  if (needsProfileSync && isOnline) {
+  if (isOnline) {
     try {
       return await refreshLiveCloudProfile(client);
     } catch {
       return toCloudAuthStateFromProfile(fallback);
     }
-  }
-
-  if (fallback.accountStatus === "approved" && fallback.role === "admin" && isOnline) {
-    const pendingRequestCount = await fetchPendingRequestCountQuiet(client);
-    return toCloudAuthStateFromProfile(fallback, pendingRequestCount);
   }
 
   return toCloudAuthStateFromProfile(fallback);
@@ -341,6 +355,7 @@ export async function refreshLiveCloudProfile(
     return { configured: true, status: "unauthenticated", user: null };
   }
 
+  await isolateIfDifferentUser(sessionUser.id);
   const fallback = buildFallbackProfileFromSession(sessionUser);
   const loaded = await loadLiveFacultyProfile(client, sessionUser, fallback);
   if (!loaded) {
@@ -470,6 +485,7 @@ export async function signInFaculty(
     throw new Error(error?.message ?? "Sign in failed.");
   }
 
+  await isolateIfDifferentUser(data.user.id);
   const fallback = buildFallbackProfileFromSession(data.user);
   const loaded = await loadLiveFacultyProfile(client, data.user, fallback);
   if (!loaded) {
@@ -580,13 +596,38 @@ export async function signUpFacultyRequest(params: {
 export async function signOutFaculty(options?: {
   clearLocalCache?: boolean;
 }): Promise<void> {
+  authEpoch += 1;
+  const previousUserId = getInstitutionSettings().auth_user_id;
   const client = getSupabaseClient();
-  if (client) {
-    await client.auth.signOut();
-  }
-  clearCachedAuthProfile({ clearFacultyName: true });
-  if (options?.clearLocalCache) {
-    await clearAllDatabaseData(db);
+  const isOnline = typeof navigator === "undefined" || navigator.onLine !== false;
+  try {
+    if (client) {
+      if (isOnline) {
+        try {
+          await client.auth.signOut();
+        } catch {
+          try {
+            await client.auth.signOut({ scope: "local" });
+          } catch {
+            // Best-effort remote/local signOut; finally ensures local cleanup completes
+          }
+        }
+      } else {
+        try {
+          await client.auth.signOut({ scope: "local" });
+        } catch {
+          // Offline: local cleanup still runs in finally
+        }
+      }
+    }
+  } finally {
+    clearCachedAuthProfile({ clearFacultyName: true });
+    if (options?.clearLocalCache) {
+      await clearAllDatabaseData(db);
+    } else if (previousUserId) {
+      // Preserve last signed-in user identity so a different user on this shared device wipes stale cache
+      setLastCloudUserId(previousUserId);
+    }
   }
 }
 
@@ -598,7 +639,12 @@ export function sortAndDedupeSyncQueue(items: SyncQueueItem[]): {
     const depDiff =
       TABLE_DEPENDENCY_ORDER[a.table_name] - TABLE_DEPENDENCY_ORDER[b.table_name];
     if (depDiff !== 0) return depDiff;
-    return a.created_at.localeCompare(b.created_at);
+    const timeDiff = a.created_at.localeCompare(b.created_at);
+    if (timeDiff !== 0) return timeDiff;
+    const seqA = typeof a.seq === "number" ? a.seq : 0;
+    const seqB = typeof b.seq === "number" ? b.seq : 0;
+    if (seqA !== seqB) return seqA - seqB;
+    return a.id.localeCompare(b.id);
   });
 
   const latestByKey = new Map<string, SyncQueueItem>();
@@ -688,6 +734,7 @@ export async function deleteArchivedStudentWithSync(
     studentId: string;
     confirmName: string;
     deletedBy: string;
+    actorRole?: FacultyRole;
   },
   options?: {
     clientOverride?: SupabaseClient;
@@ -695,6 +742,16 @@ export async function deleteArchivedStudentWithSync(
   }
 ): Promise<DeletionTombstoneRecord> {
   const targetDb = options?.database ?? db;
+  const settings =
+    typeof window !== "undefined" ? getInstitutionSettings() : undefined;
+  const effectiveRole =
+    params.actorRole ??
+    (settings?.auth_status === "approved" ? settings.auth_role : undefined);
+  if (effectiveRole !== "hod" && effectiveRole !== "admin") {
+    throw new Error(
+      "Only active HODs or administrators can permanently delete archived students."
+    );
+  }
   const existing = await targetDb.students.get(params.studentId);
   if (!existing) {
     throw new Error("Student not found.");
@@ -725,6 +782,7 @@ export async function deleteArchivedStudentWithSync(
         studentId: params.studentId,
         confirmName: params.confirmName,
         deletedBy: params.deletedBy,
+        actorRole: effectiveRole,
         enqueueForSync: true,
       },
       targetDb
@@ -760,6 +818,7 @@ export async function deleteArchivedStudentWithSync(
       studentId: params.studentId,
       confirmName: params.confirmName,
       deletedBy: params.deletedBy,
+      actorRole: effectiveRole,
       enqueueForSync: false,
       serverTombstone: tombstone,
     },
@@ -876,9 +935,33 @@ export async function deleteArchivedSubjectWithSync(
   );
 }
 
+function toSyncErrorObj(err: unknown): { code?: string; message?: string } {
+  if (typeof err === "object" && err !== null) {
+    const rec = err as { code?: unknown; message?: unknown };
+    return {
+      code: typeof rec.code === "string" ? rec.code : undefined,
+      message: typeof rec.message === "string" ? rec.message : undefined,
+    };
+  }
+  return { message: String(err ?? "") };
+}
+
+function isRpcNotFoundError(err: unknown): boolean {
+  const msg = (toSyncErrorObj(err).message ?? "").toLowerCase();
+  return /\b(student|subject)\s+not\s+found\b/.test(msg);
+}
+
+function isForeignKeyConstraintError(err: unknown): boolean {
+  const obj = toSyncErrorObj(err);
+  const code = (obj.code ?? "").toUpperCase();
+  const msg = (obj.message ?? "").toLowerCase();
+  return code === "23503" || msg.includes("foreign key constraint");
+}
+
 export async function pushPendingQueue(
   client: SupabaseClient,
-  database: CollegeAttendanceDB = db
+  database: CollegeAttendanceDB = db,
+  options?: { skippedOptionalIdsOut?: Set<string> }
 ): Promise<{
   pushedCount: number;
   failedCount: number;
@@ -904,6 +987,56 @@ export async function pushPendingQueue(
   let pushedCount = 0;
   let failedCount = 0;
 
+  const tryCleanupTombstonedFkItem = async (
+    item: SyncQueueItem,
+    err: unknown
+  ): Promise<boolean> => {
+    if (!isForeignKeyConstraintError(err)) return false;
+
+    if (item.table_name === "attendance_records") {
+      const studentId =
+        typeof item.payload?.student_id === "string"
+          ? item.payload.student_id
+          : "";
+      const sessionId =
+        typeof item.payload?.session_id === "string"
+          ? item.payload.session_id
+          : "";
+      const stuTomb = studentId
+        ? await database.deletion_tombstones.get(`students__${studentId}`)
+        : undefined;
+      const localSess = sessionId
+        ? await database.attendance_sessions.get(sessionId)
+        : undefined;
+      if (stuTomb || (sessionId && !localSess)) {
+        await database.attendance_records.delete(item.record_id);
+        await database.sync_queue.delete(item.id);
+        return true;
+      }
+    }
+
+    if (item.table_name === "attendance_sessions") {
+      const subjectId =
+        typeof item.payload?.subject_id === "string"
+          ? item.payload.subject_id
+          : "";
+      const subjTomb = subjectId
+        ? await database.deletion_tombstones.get(`subjects__${subjectId}`)
+        : undefined;
+      if (subjTomb) {
+        await database.attendance_records
+          .where("session_id")
+          .equals(item.record_id)
+          .delete();
+        await database.attendance_sessions.delete(item.record_id);
+        await database.sync_queue.delete(item.id);
+        return true;
+      }
+    }
+
+    return false;
+  };
+
   const pushSingleItem = async (item: SyncQueueItem) => {
     try {
       if (item.operation === "delete") {
@@ -919,7 +1052,13 @@ export async function pushPendingQueue(
               p_confirm_name: confirmName,
             }
           );
-          if (error) throw error;
+          if (error) {
+            if (isRpcNotFoundError(error)) {
+              await database.sync_queue.delete(item.id);
+              return;
+            }
+            throw error;
+          }
         } else if (item.table_name === "subjects") {
           const confirmName =
             typeof item.payload?.confirm_name === "string"
@@ -932,7 +1071,13 @@ export async function pushPendingQueue(
               p_confirm_name: confirmName,
             }
           );
-          if (error) throw error;
+          if (error) {
+            if (isRpcNotFoundError(error)) {
+              await database.sync_queue.delete(item.id);
+              return;
+            }
+            throw error;
+          }
         } else {
           const { error } = await client
             .from(item.table_name)
@@ -950,6 +1095,16 @@ export async function pushPendingQueue(
       await database.sync_queue.delete(item.id);
       pushedCount++;
     } catch (err) {
+      if (
+        OPTIONAL_MIGRATION_TABLES.has(item.table_name) &&
+        isMissingRemoteTableError(toSyncErrorObj(err))
+      ) {
+        options?.skippedOptionalIdsOut?.add(item.id);
+        return;
+      }
+      if (await tryCleanupTombstonedFkItem(item, err)) {
+        return;
+      }
       failedCount++;
       const message =
         err instanceof Error
@@ -970,25 +1125,43 @@ export async function pushPendingQueue(
 
     const upserts = tableItems.filter((item) => item.operation === "upsert");
     const deletes = tableItems.filter((item) => item.operation === "delete");
+    let skipOptionalTable = false;
 
     for (let i = 0; i < upserts.length; i += PUSH_BATCH_SIZE) {
       const chunk = upserts.slice(i, i + PUSH_BATCH_SIZE);
-      const { error } = await client
-        .from(tableName)
-        .upsert(
-          chunk.map((item) => sanitizeSyncPayload(item.payload)),
-          { onConflict: "id" }
-        );
+      let batchErr: unknown = null;
+      try {
+        const { error } = await client
+          .from(tableName)
+          .upsert(
+            chunk.map((item) => sanitizeSyncPayload(item.payload)),
+            { onConflict: "id" }
+          );
+        if (error) batchErr = error;
+      } catch (err) {
+        batchErr = err;
+      }
 
-      if (!error) {
+      if (!batchErr) {
         await database.sync_queue.bulkDelete(chunk.map((item) => item.id));
         pushedCount += chunk.length;
+      } else if (
+        OPTIONAL_MIGRATION_TABLES.has(tableName) &&
+        isMissingRemoteTableError(toSyncErrorObj(batchErr))
+      ) {
+        for (const item of tableItems) {
+          options?.skippedOptionalIdsOut?.add(item.id);
+        }
+        skipOptionalTable = true;
+        break;
       } else {
         for (const item of chunk) {
           await pushSingleItem(item);
         }
       }
     }
+
+    if (skipOptionalTable) continue;
 
     for (let i = 0; i < deletes.length; i += PUSH_BATCH_SIZE) {
       const chunk = deletes.slice(i, i + PUSH_BATCH_SIZE);
@@ -998,17 +1171,31 @@ export async function pushPendingQueue(
         }
         continue;
       }
-      const { error } = await client
-        .from(tableName)
-        .delete()
-        .in(
-          "id",
-          chunk.map((item) => item.record_id)
-        );
+      let batchErr: unknown = null;
+      try {
+        const { error } = await client
+          .from(tableName)
+          .delete()
+          .in(
+            "id",
+            chunk.map((item) => item.record_id)
+          );
+        if (error) batchErr = error;
+      } catch (err) {
+        batchErr = err;
+      }
 
-      if (!error) {
+      if (!batchErr) {
         await database.sync_queue.bulkDelete(chunk.map((item) => item.id));
         pushedCount += chunk.length;
+      } else if (
+        OPTIONAL_MIGRATION_TABLES.has(tableName) &&
+        isMissingRemoteTableError(toSyncErrorObj(batchErr))
+      ) {
+        for (const item of tableItems) {
+          options?.skippedOptionalIdsOut?.add(item.id);
+        }
+        break;
       } else {
         for (const item of chunk) {
           await pushSingleItem(item);
@@ -1039,12 +1226,61 @@ function isNewerIsoTimestamp(candidate: string, currentMax: string | null): bool
   return candidate > currentMax;
 }
 
+async function fetchRemoteTombstones(
+  client: SupabaseClient,
+  overlapIso: string | null
+): Promise<{ rows: DeletionTombstoneRecord[]; maxTs: string | null }> {
+  const allTombstones: DeletionTombstoneRecord[] = [];
+  let tombstoneMaxTs: string | null = null;
+  let from = 0;
+
+  while (true) {
+    let query = client
+      .from("deletion_tombstones")
+      .select("id, table_name, record_id, deleted_by, deleted_at, server_updated_at")
+      .order("server_updated_at", { ascending: true })
+      .order("id", { ascending: true })
+      .range(from, from + PULL_PAGE_SIZE - 1);
+
+    if (overlapIso) {
+      query = query.gte("server_updated_at", overlapIso);
+    }
+
+    const { data, error } = await query;
+    if (error) {
+      if (isMissingTombstoneTableError(error)) {
+        return { rows: [] as DeletionTombstoneRecord[], maxTs: null };
+      }
+      throw new Error(`Failed pulling deletion_tombstones: ${error.message}`);
+    }
+    if (!data || data.length === 0) break;
+
+    for (const row of data) {
+      const srvTs = (row as { server_updated_at?: unknown }).server_updated_at;
+      if (
+        typeof srvTs === "string" &&
+        srvTs.length > 0 &&
+        isNewerIsoTimestamp(srvTs, tombstoneMaxTs)
+      ) {
+        tombstoneMaxTs = srvTs;
+      }
+      allTombstones.push(row as DeletionTombstoneRecord);
+    }
+
+    if (data.length < PULL_PAGE_SIZE) break;
+    from += PULL_PAGE_SIZE;
+  }
+
+  return { rows: allTombstones, maxTs: tombstoneMaxTs };
+}
+
 export async function pullFromSupabase(
   client: SupabaseClient,
   options?: {
     database?: CollegeAttendanceDB;
     lastPulledAt?: string;
     onAdvanceWatermark?: (maxServerUpdatedAt: string) => void;
+    shouldAbort?: () => Promise<boolean> | boolean;
   }
 ): Promise<{ appliedCount: number; maxServerUpdatedAt: string | null }> {
   const targetDb = options?.database ?? db;
@@ -1107,51 +1343,12 @@ export async function pullFromSupabase(
         return { tableName, rows: allRows, maxTs: tableMaxTs };
       })
     ),
-    (async () => {
-      const allTombstones: DeletionTombstoneRecord[] = [];
-      let tombstoneMaxTs: string | null = null;
-      let from = 0;
-
-      while (true) {
-        let query = client
-          .from("deletion_tombstones")
-          .select("id, table_name, record_id, deleted_by, deleted_at, server_updated_at")
-          .order("server_updated_at", { ascending: true })
-          .order("id", { ascending: true })
-          .range(from, from + PULL_PAGE_SIZE - 1);
-
-        if (overlapIso) {
-          query = query.gte("server_updated_at", overlapIso);
-        }
-
-        const { data, error } = await query;
-        if (error) {
-          if (isMissingTombstoneTableError(error)) {
-            return { rows: [] as DeletionTombstoneRecord[], maxTs: null };
-          }
-          throw new Error(`Failed pulling deletion_tombstones: ${error.message}`);
-        }
-        if (!data || data.length === 0) break;
-
-        for (const row of data) {
-          const srvTs = (row as { server_updated_at?: unknown }).server_updated_at;
-          if (
-            typeof srvTs === "string" &&
-            srvTs.length > 0 &&
-            isNewerIsoTimestamp(srvTs, tombstoneMaxTs)
-          ) {
-            tombstoneMaxTs = srvTs;
-          }
-          allTombstones.push(row as DeletionTombstoneRecord);
-        }
-
-        if (data.length < PULL_PAGE_SIZE) break;
-        from += PULL_PAGE_SIZE;
-      }
-
-      return { rows: allTombstones, maxTs: tombstoneMaxTs };
-    })(),
+    fetchRemoteTombstones(client, overlapIso),
   ]);
+
+  if (await options?.shouldAbort?.()) {
+    return { appliedCount: 0, maxServerUpdatedAt: null };
+  }
 
   const snapshot: RemoteSyncSnapshot = {};
   let maxServerUpdatedAt: string | null = null;
@@ -1200,6 +1397,7 @@ export async function pullFromSupabase(
 
 export async function syncBidirectional(): Promise<SyncRunResult> {
   if (activeSyncPromise) {
+    rescheduleSyncRequested = true;
     return activeSyncPromise;
   }
 
@@ -1238,7 +1436,8 @@ export async function syncBidirectional(): Promise<SyncRunResult> {
     }
 
     const { data: sessionData } = await client.auth.getSession();
-    if (!sessionData.session?.user) {
+    const sessionUser = sessionData.session?.user;
+    if (!sessionUser) {
       return {
         configured: true,
         authenticated: false,
@@ -1251,11 +1450,24 @@ export async function syncBidirectional(): Promise<SyncRunResult> {
       };
     }
 
-    const currentSettings = getInstitutionSettings();
-    if (
-      currentSettings.auth_status &&
-      currentSettings.auth_status !== "approved"
-    ) {
+    await isolateIfDifferentUser(sessionUser.id);
+
+    let isApproved = false;
+    try {
+      const liveAuth = await refreshLiveCloudProfile(client);
+      isApproved = liveAuth.status === "approved" && Boolean(liveAuth.user);
+    } catch {
+      const currentSettings = getInstitutionSettings();
+      isApproved =
+        currentSettings.auth_user_id === sessionUser.id &&
+        currentSettings.auth_status === "approved";
+    }
+
+    if (!isApproved) {
+      const latestPending = await db.sync_queue
+        .where("status")
+        .anyOf(["pending", "error"])
+        .count();
       return {
         configured: true,
         authenticated: false,
@@ -1263,34 +1475,136 @@ export async function syncBidirectional(): Promise<SyncRunResult> {
         pushedCount: 0,
         pulledCount: 0,
         failedCount: 0,
-        remainingPending: pendingCount,
+        remainingPending: latestPending,
         message: "Account approval is required before syncing with college cloud.",
       };
     }
 
-    const { pushedCount, failedCount } = await pushPendingQueue(client, db);
-    let pulledCount = 0;
+    let totalPushed = 0;
+    let totalPulled = 0;
+    let lastFailedCount = 0;
     let pullError: string | null = null;
+    const MAX_SYNC_PASSES = 5;
 
-    try {
-      const pullRes = await pullFromSupabase(client, {
-        database: db,
-        lastPulledAt: getInstitutionSettings().last_pulled_at,
-        onAdvanceWatermark: (maxServerUpdatedAt) => {
+    for (let pass = 0; pass < MAX_SYNC_PASSES; pass++) {
+      rescheduleSyncRequested = false;
+      const startEpoch = authEpoch;
+      const skippedOptionalIds = new Set<string>();
+
+      const checkSignedOutMidSync = async (): Promise<boolean> => {
+        if (authEpoch !== startEpoch) return true;
+        try {
+          const { data } = await client.auth.getSession();
+          return data.session?.user?.id !== sessionUser.id;
+        } catch {
+          return authEpoch !== startEpoch;
+        }
+      };
+
+      // Pre-pull deletion tombstones BEFORE pushing so deleted students/subjects purge orphaned local records & stale queue entries
+      try {
+        const sinceIso = parseValidIsoWatermark(
+          getInstitutionSettings().last_pulled_at
+        );
+        const sinceMs = sinceIso ? Date.parse(sinceIso) : Number.NaN;
+        const overlapIso =
+          sinceIso && Number.isFinite(sinceMs)
+            ? new Date(Math.max(0, sinceMs - 10_000)).toISOString()
+            : sinceIso;
+        const preTombstones = await fetchRemoteTombstones(client, overlapIso);
+        if (await checkSignedOutMidSync()) {
+          return {
+            configured: true,
+            authenticated: false,
+            online: true,
+            pushedCount: totalPushed,
+            pulledCount: totalPulled,
+            failedCount: lastFailedCount,
+            remainingPending: await getUnsyncedQueueCount(db),
+            message: "Signed out during sync.",
+          };
+        }
+        if (preTombstones.rows.length > 0) {
+          totalPulled += await applyRemoteSyncSnapshot(
+            { deletion_tombstones: preTombstones.rows },
+            db
+          );
+        }
+      } catch {
+        // Non-fatal pre-pull error; pullFromSupabase below surfaces authoritative pull failures
+      }
+
+      if (await checkSignedOutMidSync()) {
+        return {
+          configured: true,
+          authenticated: false,
+          online: true,
+          pushedCount: totalPushed,
+          pulledCount: totalPulled,
+          failedCount: lastFailedCount,
+          remainingPending: await getUnsyncedQueueCount(db),
+          message: "Signed out during sync.",
+        };
+      }
+
+      const pushRes = await pushPendingQueue(client, db, {
+        skippedOptionalIdsOut: skippedOptionalIds,
+      });
+      totalPushed += pushRes.pushedCount;
+      lastFailedCount = pushRes.failedCount;
+
+      const pendingIdsAfterPush = new Set<string>(
+        await db.sync_queue.where("status").equals("pending").primaryKeys()
+      );
+
+      pullError = null;
+      try {
+        const pullRes = await pullFromSupabase(client, {
+          database: db,
+          lastPulledAt: getInstitutionSettings().last_pulled_at,
+          shouldAbort: checkSignedOutMidSync,
+          onAdvanceWatermark: (maxServerUpdatedAt) => {
+            if (authEpoch !== startEpoch) return;
+            updateInstitutionSettings({
+              last_pulled_at: maxServerUpdatedAt,
+              last_synced_at: new Date().toISOString(),
+            });
+          },
+        });
+        if (await checkSignedOutMidSync()) {
+          return {
+            configured: true,
+            authenticated: false,
+            online: true,
+            pushedCount: totalPushed,
+            pulledCount: totalPulled,
+            failedCount: lastFailedCount,
+            remainingPending: await getUnsyncedQueueCount(db),
+            message: "Signed out during sync.",
+          };
+        }
+        totalPulled += pullRes.appliedCount;
+        if (!pullRes.maxServerUpdatedAt) {
           updateInstitutionSettings({
-            last_pulled_at: maxServerUpdatedAt,
             last_synced_at: new Date().toISOString(),
           });
-        },
-      });
-      pulledCount = pullRes.appliedCount;
-      if (!pullRes.maxServerUpdatedAt) {
-        updateInstitutionSettings({
-          last_synced_at: new Date().toISOString(),
-        });
+        }
+      } catch (err) {
+        pullError = err instanceof Error ? err.message : "Cloud pull failed.";
+        break;
       }
-    } catch (err) {
-      pullError = err instanceof Error ? err.message : "Cloud pull failed.";
+
+      const currentPendingIds = await db.sync_queue
+        .where("status")
+        .equals("pending")
+        .primaryKeys();
+      const hasNewMidSyncMutations = currentPendingIds.some(
+        (id) => !pendingIdsAfterPush.has(id) && !skippedOptionalIds.has(id)
+      );
+
+      if (!rescheduleSyncRequested && !hasNewMidSyncMutations) {
+        break;
+      }
     }
 
     const remainingPending = await db.sync_queue
@@ -1303,29 +1617,29 @@ export async function syncBidirectional(): Promise<SyncRunResult> {
         configured: true,
         authenticated: true,
         online: true,
-        pushedCount,
+        pushedCount: totalPushed,
         pulledCount: 0,
-        failedCount: failedCount + 1,
+        failedCount: lastFailedCount,
         remainingPending,
         message: pullError,
       };
     }
 
     const summaryParts: string[] = [];
-    if (pushedCount > 0) summaryParts.push(`pushed ${pushedCount}`);
-    if (pulledCount > 0) summaryParts.push(`pulled ${pulledCount}`);
+    if (totalPushed > 0) summaryParts.push(`pushed ${totalPushed}`);
+    if (totalPulled > 0) summaryParts.push(`pulled ${totalPulled}`);
 
     return {
       configured: true,
       authenticated: true,
       online: true,
-      pushedCount,
-      pulledCount,
-      failedCount,
+      pushedCount: totalPushed,
+      pulledCount: totalPulled,
+      failedCount: lastFailedCount,
       remainingPending,
       message:
-        failedCount > 0
-          ? `Synced with ${failedCount} failed item(s) still queued.`
+        lastFailedCount > 0
+          ? `Synced with ${lastFailedCount} failed item(s) still queued.`
           : summaryParts.length > 0
             ? `Cloud sync complete (${summaryParts.join(", ")}).`
             : "Cloud and device are up to date.",
@@ -1335,6 +1649,7 @@ export async function syncBidirectional(): Promise<SyncRunResult> {
   notifySyncStatus(true);
   activeSyncPromise = run().finally(() => {
     activeSyncPromise = null;
+    rescheduleSyncRequested = false;
     notifySyncStatus(false);
   });
   return activeSyncPromise;

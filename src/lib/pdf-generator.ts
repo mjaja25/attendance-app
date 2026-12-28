@@ -95,7 +95,6 @@ const COLOR_HEADER_BG = "#E1E9F5";
 const COLOR_ZEBRA = "#F3F7FA";
 const COLOR_SHORTAGE_BG = "#FCDFDF";
 const COLOR_SECTION_BG = "#F0F3F8";
-const COLOR_ABSENT_CELL_BG = "#CFD9E6";
 const COLOR_BORDER = "#CBD5E1";
 const COLOR_INK = "#1A2233";
 const COLOR_MUTED = "#475569";
@@ -171,11 +170,15 @@ function buildAccentRule(width: number): Content {
   };
 }
 
+type MetaCellText = string | string[];
+
 function buildInstitutionHeader(params: {
   settings: InstitutionSettings;
   title: string;
   width: number;
-  metaRows: Array<[string, string, string, string, string, string]>;
+  metaRows: Array<
+    [MetaCellText, MetaCellText, MetaCellText, MetaCellText, MetaCellText, MetaCellText]
+  >;
 }): Content[] {
   const { settings, title, width, metaRows } = params;
   return [
@@ -448,14 +451,60 @@ export function buildDailyAttendanceDocDef(
   const periodName = input.period?.name ?? firstSession.periodName;
   const periodTime =
     input.period?.time_label || firstSession.periodTimeLabel || "";
+  const distinctPeriods = Array.from(
+    new Set(
+      input.sessions
+        .map((s) => s.session.period_id || s.periodName.trim())
+        .filter(Boolean)
+    )
+  );
   const periodMeta =
     input.mode === "date-wise"
-      ? `${input.sessions.length} Periods`
+      ? `${distinctPeriods.length} ${distinctPeriods.length === 1 ? "Period" : "Periods"}`
       : periodTime
         ? `${periodName} (${periodTime})`
         : periodName;
 
-  const facultyMeta = firstSession.session.faculty_name || "Faculty";
+  const distinctSemesters = Array.from(
+    new Set(input.sessions.map((s) => s.semesterName.trim()).filter(Boolean))
+  );
+  const semesterMeta =
+    input.mode === "period-wise" && distinctSemesters.length > 1
+      ? distinctSemesters.length <= 3
+        ? distinctSemesters.join(", ")
+        : `${distinctSemesters.length} Semesters`
+      : distinctSemesters[0] ?? input.semester?.name ?? firstSession.semesterName;
+
+  const distinctClasses = Array.from(
+    new Set(
+      input.sessions
+        .map((s) => s.session.class_id || s.className.trim())
+        .filter(Boolean)
+    )
+  );
+  const classMeta =
+    input.mode === "period-wise"
+      ? distinctClasses.length === 1
+        ? firstSession.className
+        : `${distinctClasses.length} Classes`
+      : input.classItem?.name ?? firstSession.className;
+
+  const distinctFaculties = Array.from(
+    new Set(
+      input.sessions
+        .map((s) => s.session.faculty_name.trim())
+        .filter(Boolean)
+    )
+  );
+  const fallbackFaculty = input.settings.faculty_name.trim() || "Faculty";
+  const facultyMeta =
+    distinctFaculties.length === 0
+      ? fallbackFaculty
+      : distinctFaculties.length === 1
+        ? distinctFaculties[0]!
+        : distinctFaculties.length <= 3
+          ? distinctFaculties.join(", ")
+          : `${distinctFaculties.length} Faculty (${distinctFaculties.slice(0, 2).join(", ")})`;
 
   const content: Content[] = [
     ...buildInstitutionHeader({
@@ -465,11 +514,9 @@ export function buildDailyAttendanceDocDef(
       metaRows: [
         [
           "Semester",
-          input.semester?.name ?? firstSession.semesterName,
+          semesterMeta,
           "Class",
-          input.mode === "period-wise"
-            ? `${input.sessions.length} Classes`
-            : input.classItem?.name ?? firstSession.className,
+          classMeta,
           "Date",
           formattedDate,
         ],
@@ -490,10 +537,12 @@ export function buildDailyAttendanceDocDef(
     const perLabel = block.periodTimeLabel
       ? `${block.periodName} (${block.periodTimeLabel})`
       : block.periodName;
+    const blockFaculty =
+      block.session.faculty_name.trim() || fallbackFaculty;
 
     if (input.sessions.length > 1) {
       content.push({
-        text: `${block.className}  •  ${block.subjectName}${block.subjectCode ? ` (${block.subjectCode})` : ""}  •  ${perLabel}  •  Faculty: ${block.session.faculty_name}`,
+        text: `${block.className}  •  ${block.subjectName}${block.subjectCode ? ` (${block.subjectCode})` : ""}  •  ${perLabel}  •  Faculty: ${blockFaculty}`,
         fontSize: 9,
         bold: true,
         color: COLOR_NAVY,
@@ -519,13 +568,17 @@ export function buildDailyAttendanceDocDef(
               ? "A (Absent)"
               : "L (Leave)";
         const trimmedNote = row.note?.trim();
-        const remarkText = row.student.is_archived
-          ? "Archived student"
-          : row.status === "L"
+        const leaveRemark =
+          row.status === "L"
             ? trimmedNote
               ? `${trimmedNote} (Counted Present)`
               : "Counted Present"
             : "";
+        const remarkText = row.student.is_archived
+          ? leaveRemark
+            ? `Archived student • ${leaveRemark}`
+            : "Archived student"
+          : leaveRemark;
 
         return [
           { text: String(idx + 1), fontSize: 8.5, color: COLOR_MUTED, alignment: "center", fillColor: zebra },
@@ -561,7 +614,7 @@ export function buildDailyAttendanceDocDef(
         body: [
           [
             {
-              text: `Session Tally: Total ${summary.held}  |  Present (P): ${summary.present}  |  Leave (L): ${summary.leave}  |  Absent (A): ${summary.absent}  |  Attendance: ${formatPercentage(summary)}`,
+              text: `Session Tally: Total ${summary.held}  |  Present (P): ${summary.present}  |  Leave (L): ${summary.leave}  |  Absent (A): ${summary.absent}  |  Attendance: ${formatPercentageOrDash(summary)}`,
               fontSize: 8.5,
               bold: true,
               color: COLOR_NAVY,
@@ -719,6 +772,15 @@ export function buildDailyAbsenteesDocDef(
     return bodyRows;
   };
 
+  const uniqueAbsentCount = new Set(
+    input.absentItems.map((item) => item.student.id)
+  ).size;
+  const uniqueLeaveCount = new Set(
+    input.leaveItems.map((item) => item.student.id)
+  ).size;
+  const formatUniqueCount = (unique: number, entries: number): string =>
+    entries > unique ? `${unique} (${entries} entries)` : String(unique);
+
   const content: Content[] = [
     ...buildInstitutionHeader({
       settings: input.settings,
@@ -731,20 +793,20 @@ export function buildDailyAbsenteesDocDef(
           "Grouping",
           input.mode === "class" ? "Class-wise" : "Period-wise",
           "Faculty",
-          input.settings.faculty_name || "Faculty",
+          input.settings.faculty_name.trim() || "Faculty",
         ],
         [
           "Scope",
           input.scopeLabel,
-          "Absent (A)",
-          String(input.absentItems.length),
-          "On Leave (L)",
-          String(input.leaveItems.length),
+          ["Absent", " (A)"],
+          formatUniqueCount(uniqueAbsentCount, input.absentItems.length),
+          ["On ", "Leave (L)"],
+          formatUniqueCount(uniqueLeaveCount, input.leaveItems.length),
         ],
       ],
     }),
     {
-      text: `ABSENT (A) — ${input.absentItems.length}`,
+      text: `ABSENT (A) — ${formatUniqueCount(uniqueAbsentCount, input.absentItems.length)}`,
       fontSize: 9.5,
       bold: true,
       color: "#C93636",
@@ -761,7 +823,7 @@ export function buildDailyAbsenteesDocDef(
       margin: [0, 0, 0, 14],
     },
     {
-      text: `ON LEAVE (L, COUNTED PRESENT) — ${input.leaveItems.length}`,
+      text: `ON LEAVE (L, COUNTED PRESENT) — ${formatUniqueCount(uniqueLeaveCount, input.leaveItems.length)}`,
       fontSize: 9.5,
       bold: true,
       color: "#B45309",
@@ -935,7 +997,7 @@ export function buildMonthlyStatementDocDef(
             bold: stStyle.bold,
             color: stStyle.color,
             alignment: "center",
-            fillColor: st === "A" ? COLOR_ABSENT_CELL_BG : rowBg,
+            fillColor: st === "A" ? COLOR_SHORTAGE_BG : rowBg,
           };
         });
 
@@ -1259,6 +1321,207 @@ function isIosBrowser(): boolean {
   );
 }
 
+function isStandalonePwa(): boolean {
+  if (typeof window === "undefined") return false;
+  const nav = typeof navigator !== "undefined" ? (navigator as { standalone?: boolean }) : null;
+  if (nav?.standalone) return true;
+  if (typeof window.matchMedia === "function") {
+    return window.matchMedia("(display-mode: standalone)").matches;
+  }
+  return false;
+}
+
+const PDF_SHEET_ID = "mtc-pdf-fallback-sheet";
+let activeSheetBlobUrl: string | null = null;
+let activeSheetEscListener: ((e: KeyboardEvent) => void) | null = null;
+
+function removeExistingPdfSheet(): void {
+  if (typeof document === "undefined") return;
+  if (activeSheetEscListener) {
+    document.removeEventListener("keydown", activeSheetEscListener);
+    activeSheetEscListener = null;
+  }
+  const existing = document.getElementById(PDF_SHEET_ID);
+  if (existing) {
+    if (document.body.contains(existing)) {
+      document.body.removeChild(existing);
+    } else {
+      existing.remove();
+    }
+  }
+  if (activeSheetBlobUrl) {
+    try {
+      URL.revokeObjectURL(activeSheetBlobUrl);
+    } catch {
+      // Ignore revoke errors
+    }
+    activeSheetBlobUrl = null;
+  }
+}
+
+function mountIosPdfFallbackSheet(
+  blob: Blob,
+  url: string,
+  filename: string
+): void {
+  if (typeof document === "undefined" || !document.body) return;
+  removeExistingPdfSheet();
+  activeSheetBlobUrl = url;
+
+  const backdrop = document.createElement("div");
+  backdrop.id = PDF_SHEET_ID;
+  backdrop.setAttribute("role", "dialog");
+  backdrop.setAttribute("aria-modal", "true");
+  backdrop.setAttribute("aria-labelledby", "mtc-pdf-sheet-title");
+  Object.assign(backdrop.style, {
+    position: "fixed",
+    inset: "0",
+    zIndex: "9999",
+    backgroundColor: "rgba(15, 23, 42, 0.45)",
+    display: "flex",
+    alignItems: "flex-end",
+    justifyContent: "center",
+    padding: "16px",
+  });
+
+  const panel = document.createElement("div");
+  Object.assign(panel.style, {
+    width: "100%",
+    maxWidth: "420px",
+    backgroundColor: "#FFFFFF",
+    borderRadius: "8px",
+    border: "1px solid #CBD5E1",
+    padding: "16px",
+    boxShadow: "0 10px 25px rgba(15, 23, 42, 0.18)",
+    fontFamily: "system-ui, -apple-system, sans-serif",
+  });
+
+  const titleEl = document.createElement("h2");
+  titleEl.id = "mtc-pdf-sheet-title";
+  titleEl.textContent = "PDF Ready";
+  Object.assign(titleEl.style, {
+    margin: "0 0 4px 0",
+    fontSize: "15px",
+    fontWeight: "700",
+    color: "#103778",
+  });
+
+  const fileEl = document.createElement("p");
+  fileEl.textContent = filename;
+  Object.assign(fileEl.style, {
+    margin: "0 0 12px 0",
+    fontSize: "12px",
+    color: "#475569",
+    wordBreak: "break-all",
+  });
+
+  const actions = document.createElement("div");
+  Object.assign(actions.style, {
+    display: "flex",
+    flexDirection: "column",
+    gap: "8px",
+  });
+
+  const closeSheet = () => {
+    removeExistingPdfSheet();
+  };
+
+  if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+    const shareBtn = document.createElement("button");
+    shareBtn.type = "button";
+    shareBtn.textContent = "Share / Save to Files";
+    Object.assign(shareBtn.style, {
+      height: "42px",
+      borderRadius: "4px",
+      border: "none",
+      backgroundColor: "#103778",
+      color: "#FFFFFF",
+      fontSize: "13px",
+      fontWeight: "700",
+      cursor: "pointer",
+    });
+    shareBtn.addEventListener("click", () => {
+      const file = new File([blob], filename, { type: "application/pdf" });
+      void navigator
+        .share({ files: [file], title: filename })
+        .catch(() => undefined);
+    });
+    actions.appendChild(shareBtn);
+  }
+
+  const downloadLink = document.createElement("a");
+  downloadLink.href = url;
+  downloadLink.download = filename;
+  downloadLink.rel = "noopener";
+  downloadLink.textContent = "Download PDF";
+  Object.assign(downloadLink.style, {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    height: "42px",
+    borderRadius: "4px",
+    border: "1px solid #CBD5E1",
+    backgroundColor: "#F8FAFC",
+    color: "#103778",
+    fontSize: "13px",
+    fontWeight: "600",
+    textDecoration: "none",
+  });
+  actions.appendChild(downloadLink);
+
+  const openLink = document.createElement("a");
+  openLink.href = url;
+  openLink.target = "_blank";
+  openLink.rel = "noopener noreferrer";
+  openLink.textContent = "Open in New Tab";
+  Object.assign(openLink.style, {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    height: "40px",
+    borderRadius: "4px",
+    border: "1px solid #E5E9F0",
+    backgroundColor: "#FFFFFF",
+    color: "#475569",
+    fontSize: "13px",
+    fontWeight: "600",
+    textDecoration: "none",
+  });
+  actions.appendChild(openLink);
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.textContent = "Close";
+  Object.assign(closeBtn.style, {
+    height: "40px",
+    borderRadius: "4px",
+    border: "none",
+    backgroundColor: "transparent",
+    color: "#475569",
+    fontSize: "13px",
+    fontWeight: "600",
+    cursor: "pointer",
+  });
+  closeBtn.addEventListener("click", closeSheet);
+  actions.appendChild(closeBtn);
+
+  panel.appendChild(titleEl);
+  panel.appendChild(fileEl);
+  panel.appendChild(actions);
+  backdrop.appendChild(panel);
+
+  backdrop.addEventListener("click", (ev) => {
+    if (ev.target === backdrop) closeSheet();
+  });
+
+  activeSheetEscListener = (ev: KeyboardEvent) => {
+    if (ev.key === "Escape") closeSheet();
+  };
+  document.addEventListener("keydown", activeSheetEscListener);
+  document.body.appendChild(backdrop);
+  closeBtn.focus();
+}
+
 async function deliverPdf(
   docDefinition: TDocumentDefinitions,
   filename: string
@@ -1300,15 +1563,18 @@ async function deliverPdf(
         if (err instanceof DOMException && err.name === "AbortError") {
           return;
         }
-        // Share unavailable or blocked; fall back to opening Blob URL
+        // Expired activation (NotAllowedError) or share block -> safe fallback sheet/window
       }
     }
     const url = URL.createObjectURL(blob);
-    const opened = window.open(url, "_blank");
-    if (!opened) {
-      window.location.assign(url);
+    if (!isStandalonePwa()) {
+      const opened = window.open(url, "_blank");
+      if (opened) {
+        setTimeout(() => URL.revokeObjectURL(url), 300_000);
+        return;
+      }
     }
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    mountIosPdfFallbackSheet(blob, url, filename);
     return;
   }
 
@@ -1324,13 +1590,16 @@ async function deliverPdf(
   setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }
 
-function sanitizeFilenameSegment(str: string): string {
-  return str
+function sanitizeFilenameSegment(str: string, fallback = "report"): string {
+  const cleaned = str
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
     .trim()
     .replace(/[^a-zA-Z0-9_-]+/g, "-")
     .replace(/-+/g, "-")
     .replace(/^-|-$/g, "")
     .toLowerCase();
+  return cleaned || fallback;
 }
 
 export async function generateDailyAttendancePdf(
@@ -1338,7 +1607,8 @@ export async function generateDailyAttendancePdf(
 ): Promise<void> {
   const docDef = buildDailyAttendanceDocDef(input);
   const tag = sanitizeFilenameSegment(
-    input.classItem?.name ?? input.period?.name ?? input.mode
+    input.classItem?.name ?? input.period?.name ?? input.mode,
+    sanitizeFilenameSegment(input.mode, "register")
   );
   await deliverPdf(docDef, `daily-register-${tag}-${input.date}.pdf`);
 }
@@ -1354,6 +1624,6 @@ export async function generateMonthlyStatementPdf(
   input: MonthlyStatementPdfInput
 ): Promise<void> {
   const docDef = buildMonthlyStatementDocDef(input);
-  const clsTag = sanitizeFilenameSegment(input.className);
+  const clsTag = sanitizeFilenameSegment(input.className, "class");
   await deliverPdf(docDef, `monthly-attendance-${clsTag}-${input.month}.pdf`);
 }

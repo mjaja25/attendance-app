@@ -16,8 +16,8 @@ Calm, airy, and scannable — a **Minimalist Academic Register (Navy & White)**.
 - **Surfaces & Borders:** `#FFFFFF` page canvas, `#F6F8FB` subtle outer backdrop & utility chips, `#F8FAFC` desktop hover, `#E5E9F0` hairlines, `#CBD5E1` control outlines.
 - **Brand & Ink:** `#103778` deep navy primary/theme color (`#0B2859` hover), `#1A2233` primary ink, `#475569` secondary ink, `#64748B` muted ink, `#94A3B8` subtle ink.
 - **Semantic Status:**
-  - `P` (Present): fill `#3CB381`, daylight AA text `#1E7E57`, tint `#ECF8F2`
-  - `A` (Absent / `< 75%` shortage): fill `#E14C4C`, daylight AA text `#C93636`, tint `#FDECEC`
+  - `P` (Present): fill & daylight AA text `#1E7E57`, tint `#ECF8F2`
+  - `A` (Absent / `< 75%` shortage): fill & daylight AA text `#C93636`, tint `#FDECEC`
   - `L` (Leave, counted as Present): fill & daylight AA text `#B45309`, tint `#FEF5E7`
 
 ---

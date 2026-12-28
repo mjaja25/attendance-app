@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { ChevronDown, ChevronRight, X } from "lucide-react";
 import {
@@ -42,6 +42,7 @@ import { useInstitutionSettings } from "./FacultyModal";
 import { LockMonthIcon, PdfExportIcon, UnlockMonthIcon } from "./Icons";
 import { InlineFilterStrip, InlineSelectSlot } from "./InlineFilterStrip";
 import { useAppBootstrap } from "./useAppBootstrap";
+import { useModalA11y } from "./useModalA11y";
 
 type MonthlyViewOption = "class-all" | "class-core" | "class-custom" | "subject";
 
@@ -78,6 +79,14 @@ export function MonthlyView() {
   const [lockScope, setLockScope] = useState<"class" | "all">("class");
   const [lockError, setLockError] = useState<string | null>(null);
   const [lockBusy, setLockBusy] = useState(false);
+  const lockModalRef = useRef<HTMLDivElement>(null);
+
+  useModalA11y({
+    open: lockConfirmOpen,
+    onClose: () => setLockConfirmOpen(false),
+    containerRef: lockModalRef,
+    disabled: lockBusy,
+  });
 
   const viewMode: "class" | "subject" =
     viewOption === "subject" ? "subject" : "class";
@@ -526,6 +535,9 @@ export function MonthlyView() {
     if (authState.user.role === "admin" || authState.user.role === "hod") {
       return true;
     }
+    if (monthLockRecord.locked_by_user_id) {
+      return monthLockRecord.locked_by_user_id === authState.user.id;
+    }
     return (
       monthLockRecord.locked_by.trim().toLowerCase() ===
       actorName.trim().toLowerCase()
@@ -550,6 +562,7 @@ export function MonthlyView() {
           : activeClassId;
       await toggleMonthLock(selectedMonth, targetClassId, actorName, db, {
         actorRole: authState.user?.role,
+        actorUserId: authState.user?.id,
         enforceUnlockPermission: Boolean(authState.configured && authState.user),
       });
       setLockConfirmOpen(false);
@@ -736,7 +749,7 @@ export function MonthlyView() {
               </div>
             )}
           {isLocked && !isGlobalLock && !hostClassLockRecord && (
-            <div className="text-[#64748B]">
+            <div className="text-[#475569]">
               Lock shown below applies to {activeClass?.name ?? "this class"}; host class is unlocked in Roll Call.
             </div>
           )}
@@ -783,11 +796,16 @@ export function MonthlyView() {
         </div>
 
         {viewMode === "subject" && (
-          <div className="inline-flex border border-[#E5E9F0] rounded-[4px] overflow-hidden shrink-0">
+          <div
+            role="group"
+            aria-label="Subject display mode"
+            className="inline-flex border border-[#E5E9F0] rounded-[4px] overflow-hidden shrink-0"
+          >
             <button
               type="button"
+              aria-pressed={subjectDisplayMode === "summary"}
               onClick={() => setSubjectDisplayMode("summary")}
-              className={`px-2 py-0.5 text-[11.5px] font-semibold cursor-pointer ${
+              className={`min-h-[38px] px-3 py-1 text-[11.5px] font-semibold cursor-pointer ${
                 subjectDisplayMode === "summary"
                   ? "bg-[#103778] text-white"
                   : "bg-[#F6F8FB] text-[#475569]"
@@ -797,8 +815,9 @@ export function MonthlyView() {
             </button>
             <button
               type="button"
+              aria-pressed={subjectDisplayMode === "grid"}
               onClick={() => setSubjectDisplayMode("grid")}
-              className={`px-2 py-0.5 text-[11.5px] font-semibold cursor-pointer ${
+              className={`min-h-[38px] px-3 py-1 text-[11.5px] font-semibold cursor-pointer ${
                 subjectDisplayMode === "grid"
                   ? "bg-[#103778] text-white"
                   : "bg-[#F6F8FB] text-[#475569]"
@@ -837,9 +856,9 @@ export function MonthlyView() {
             type="button"
             onClick={() => setExportError(null)}
             aria-label="Dismiss error"
-            className="text-[#C93636] cursor-pointer"
+            className="w-10 h-10 -my-2 -mr-2 inline-flex items-center justify-center text-[#C93636] cursor-pointer"
           >
-            <X className="w-3.5 h-3.5" />
+            <X className="w-4 h-4" />
           </button>
         </div>
       )}
@@ -875,7 +894,7 @@ export function MonthlyView() {
                       className="px-2 py-1.5 text-center text-[10.5px] font-semibold text-[#475569] tabular-mono border-r border-[#E5E9F0] whitespace-nowrap"
                     >
                       <div>{formatShortDate(sess.date)}</div>
-                      <div className="text-[#64748B]">
+                      <div className="text-[#475569]">
                         {periodMap.get(sess.period_id)?.name ?? "P"}
                       </div>
                     </th>
@@ -943,14 +962,22 @@ export function MonthlyView() {
                       </td>
                       <td
                         className={`px-2.5 py-2 text-right text-[12px] font-semibold tabular-mono border-r border-[#E5E9F0] whitespace-nowrap ${
-                          row.leave > 0 ? "text-[#B45309]" : "text-[#CBD5E1]"
+                          row.leave > 0
+                            ? "text-[#B45309]"
+                            : row.isShortage
+                              ? "text-[#475569]"
+                              : "text-[#64748B]"
                         }`}
                       >
                         {row.leave}
                       </td>
                       <td
                         className={`px-2.5 py-2 text-right text-[12px] font-semibold tabular-mono border-r border-[#E5E9F0] whitespace-nowrap ${
-                          row.absent > 0 ? "text-[#C93636]" : "text-[#CBD5E1]"
+                          row.absent > 0
+                            ? "text-[#C93636]"
+                            : row.isShortage
+                              ? "text-[#475569]"
+                              : "text-[#64748B]"
                         }`}
                       >
                         {row.absent}
@@ -1035,15 +1062,15 @@ export function MonthlyView() {
                             {row.student.name}
                           </span>
                           {row.student.is_archived && (
-                            <span className="px-1 py-0.5 rounded-[4px] bg-[#F6F8FB] border border-[#E5E9F0] text-[10px] font-semibold text-[#64748B] shrink-0">
+                            <span className="px-1 py-0.5 rounded-[4px] bg-[#F6F8FB] border border-[#E5E9F0] text-[10px] font-semibold text-[#475569] shrink-0">
                               Archived
                             </span>
                           )}
                           {canExpand &&
                             (isExpanded ? (
-                              <ChevronDown className="w-3.5 h-3.5 text-[#64748B] shrink-0" />
+                              <ChevronDown className="w-3.5 h-3.5 text-[#475569] shrink-0" />
                             ) : (
-                              <ChevronRight className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
+                              <ChevronRight className="w-3.5 h-3.5 text-[#64748B] shrink-0" />
                             ))}
                         </div>
                         <div className="text-[12px] text-[#64748B] tabular-mono mt-0.5 truncate">
@@ -1057,14 +1084,22 @@ export function MonthlyView() {
                       <span className="text-[#1A2233] font-semibold">{row.present}</span>
                       <span
                         className={`font-semibold ${
-                          row.leave > 0 ? "text-[#B45309]" : "text-[#CBD5E1]"
+                          row.leave > 0
+                            ? "text-[#B45309]"
+                            : row.isShortage
+                              ? "text-[#475569]"
+                              : "text-[#64748B]"
                         }`}
                       >
                         {row.leave}
                       </span>
                       <span
                         className={`font-semibold ${
-                          row.absent > 0 ? "text-[#C93636]" : "text-[#CBD5E1]"
+                          row.absent > 0
+                            ? "text-[#C93636]"
+                            : row.isShortage
+                              ? "text-[#475569]"
+                              : "text-[#64748B]"
                         }`}
                       >
                         {row.absent}
@@ -1086,7 +1121,7 @@ export function MonthlyView() {
                             <div className="font-semibold text-[#1A2233] truncate">
                               {sub.subjectName}
                             </div>
-                            <div className="text-[11px] text-[#64748B] truncate">
+                            <div className="text-[11px] text-[#475569] truncate">
                               {[
                                 sub.subjectCode || null,
                                 PAPER_TYPE_SHORT_LABELS[sub.paperType],
@@ -1100,14 +1135,14 @@ export function MonthlyView() {
                             <span className="text-[#1A2233]">{sub.present}</span>
                             <span
                               className={
-                                sub.leave > 0 ? "text-[#B45309]" : "text-[#CBD5E1]"
+                                sub.leave > 0 ? "text-[#B45309]" : "text-[#475569]"
                               }
                             >
                               {sub.leave}
                             </span>
                             <span
                               className={
-                                sub.absent > 0 ? "text-[#C93636]" : "text-[#CBD5E1]"
+                                sub.absent > 0 ? "text-[#C93636]" : "text-[#475569]"
                               }
                             >
                               {sub.absent}
@@ -1115,7 +1150,12 @@ export function MonthlyView() {
                             <span
                               className="font-bold"
                               style={{
-                                color: sub.isShortage ? "#C93636" : "#1E7E57",
+                                color:
+                                  sub.held === 0
+                                    ? "#94A3B8"
+                                    : sub.isShortage
+                                      ? "#C93636"
+                                      : "#1E7E57",
                               }}
                             >
                               {formatPercentageOrDash(sub)}
@@ -1139,7 +1179,7 @@ export function MonthlyView() {
               <strong>Core / Whole-Class</strong> for uniform class-wide counts or tap a student row for paper-wise totals.
             </p>
           )}
-          <p className="text-[#94A3B8] italic">
+          <p className="text-[#64748B] italic">
             Note: Leave (L) is counted as Present in % calculation.
           </p>
         </div>
@@ -1170,9 +1210,12 @@ export function MonthlyView() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="lock-confirm-title"
-          onClick={() => setLockConfirmOpen(false)}
+          onClick={() => {
+            if (!lockBusy) setLockConfirmOpen(false);
+          }}
         >
           <div
+            ref={lockModalRef}
             className="modal-panel w-full sm:max-w-[400px] p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
             onClick={(e) => e.stopPropagation()}
           >

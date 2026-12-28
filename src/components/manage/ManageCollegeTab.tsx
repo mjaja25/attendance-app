@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { useLiveQuery } from "dexie-react-hooks";
@@ -36,6 +36,7 @@ import {
 import { useInstitutionSettings } from "../FacultyModal";
 import { SettingsIcon, SyncCloudIcon } from "../Icons";
 import { useAppBootstrap } from "../useAppBootstrap";
+import { useModalA11y } from "../useModalA11y";
 
 interface ManageCollegeTabProps {
   onFeedback: (msg: string, isError?: boolean) => void;
@@ -62,6 +63,13 @@ export function ManageCollegeTab({
     "College Name" | "Department" | "Faculty Name" | null
   >(null);
   const [sharedDepartments, setSharedDepartments] = useState<SharedDepartment[]>([]);
+  const lockedDialogRef = useRef<HTMLDivElement>(null);
+
+  useModalA11y({
+    open: Boolean(lockedDialogField),
+    onClose: () => setLockedDialogField(null),
+    containerRef: lockedDialogRef,
+  });
 
   const isSignedIn = Boolean(authState.user);
   const isAdmin = authState.user?.role === "admin";
@@ -91,16 +99,23 @@ export function ManageCollegeTab({
   ]);
 
   useEffect(() => {
-    if (authState.user) {
-      void fetchSharedDepartments().then((list) => {
+    if (!authState.user) {
+      setSharedDepartments([]);
+      return;
+    }
+    let active = true;
+    void fetchSharedDepartments()
+      .then((list) => {
+        if (!active) return;
         setSharedDepartments(list);
         if (list.length > 0) {
           cacheSharedDepartmentNames(list.map((d) => d.name));
         }
-      });
-    } else {
-      setSharedDepartments([]);
-    }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
   }, [authState.user, settings.supabase_url, settings.supabase_anon_key]);
 
   const departmentOptions = buildDepartmentOptions(
@@ -139,23 +154,38 @@ export function ManageCollegeTab({
       const res = await syncBidirectional();
       await refreshAuthState({ force: true });
       onFeedback(res.message, res.failedCount > 0);
+    } catch (err) {
+      onFeedback(
+        err instanceof Error ? err.message : "Could not complete cloud sync.",
+        true
+      );
     } finally {
       setSyncing(false);
     }
   };
 
   const handleExportJson = async () => {
-    const payload = await exportFullBackupJson();
-    const blob = new Blob([JSON.stringify(payload, null, 2)], {
-      type: "application/json",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `attendance-backup-${getTodayLocalDate()}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    onFeedback("Full JSON backup downloaded.");
+    try {
+      const payload = await exportFullBackupJson();
+      const blob = new Blob([JSON.stringify(payload, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `attendance-backup-${getTodayLocalDate()}.json`;
+      a.rel = "noopener";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 30_000);
+      onFeedback("Full JSON backup downloaded.");
+    } catch (err) {
+      onFeedback(
+        err instanceof Error ? err.message : "Could not export JSON backup.",
+        true
+      );
+    }
   };
 
   const handleImportJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -176,16 +206,30 @@ export function ManageCollegeTab({
   };
 
   const handleRestoreStarterLists = async () => {
-    await seedStarterMasterData(db, { enqueueForSync: false });
-    onFeedback(
-      "Starter lists restored (Sem I–VIII, B.A General + 6 Honours per semester, Periods P1–P5)."
-    );
+    try {
+      await seedStarterMasterData(db, { enqueueForSync: false });
+      onFeedback(
+        "Starter lists restored (Sem I–VIII, B.A General + 6 Honours per semester, Periods P1–P5)."
+      );
+    } catch (err) {
+      onFeedback(
+        err instanceof Error ? err.message : "Could not restore starter lists.",
+        true
+      );
+    }
   };
 
   const handleClearAll = async () => {
-    await clearAllDatabaseData(db);
-    setConfirmClear(false);
-    onFeedback("All local data cleared. Ready for fresh roster setup.");
+    try {
+      await clearAllDatabaseData(db);
+      setConfirmClear(false);
+      onFeedback("All local data cleared. Ready for fresh roster setup.");
+    } catch (err) {
+      onFeedback(
+        err instanceof Error ? err.message : "Could not clear local data.",
+        true
+      );
+    }
   };
 
   const cloudConfigured = isSupabaseConfigured();
@@ -362,7 +406,7 @@ export function ManageCollegeTab({
               <div className="mb-2.5 px-3 py-2 rounded-[4px] bg-[#F6F8FB] border border-[#E5E9F0] flex items-center justify-between gap-2 text-[12px]">
                 {authState.user ? (
                   <span className="inline-flex items-center gap-1.5 text-[#1A2233] font-medium truncate">
-                    <ShieldCheck className="w-4 h-4 text-[#3CB381] shrink-0" />
+                    <ShieldCheck className="w-4 h-4 text-[#1E7E57] shrink-0" />
                     <span className="truncate">
                       Signed in as <strong>{authState.user.email}</strong> (
                       {authState.user.role})
@@ -401,24 +445,40 @@ export function ManageCollegeTab({
             )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <input
-                id="supabase-url-input"
-                name="supabase_url"
-                type="url"
-                value={supabaseUrl}
-                onChange={(e) => setSupabaseUrl(e.target.value)}
-                placeholder="Supabase Project URL (optional)"
-                className="w-full h-10 px-2.5 text-[16px] md:text-[12.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
-              />
-              <input
-                id="supabase-anon-key-input"
-                name="supabase_anon_key"
-                type="password"
-                value={supabaseAnonKey}
-                onChange={(e) => setSupabaseAnonKey(e.target.value)}
-                placeholder="Supabase Anon Key (optional)"
-                className="w-full h-10 px-2.5 text-[16px] md:text-[12.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
-              />
+              <div>
+                <label
+                  htmlFor="supabase-url-input"
+                  className="block text-[11.5px] font-semibold text-[#475569] mb-1"
+                >
+                  Supabase Project URL
+                </label>
+                <input
+                  id="supabase-url-input"
+                  name="supabase_url"
+                  type="url"
+                  value={supabaseUrl}
+                  onChange={(e) => setSupabaseUrl(e.target.value)}
+                  placeholder="Supabase Project URL (optional)"
+                  className="w-full h-10 px-2.5 text-[16px] md:text-[12.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="supabase-anon-key-input"
+                  className="block text-[11.5px] font-semibold text-[#475569] mb-1"
+                >
+                  Supabase Anon Key
+                </label>
+                <input
+                  id="supabase-anon-key-input"
+                  name="supabase_anon_key"
+                  type="password"
+                  value={supabaseAnonKey}
+                  onChange={(e) => setSupabaseAnonKey(e.target.value)}
+                  placeholder="Supabase Anon Key (optional)"
+                  className="w-full h-10 px-2.5 text-[16px] md:text-[12.5px] border border-[#CBD5E1] rounded-[4px] bg-white text-[#1A2233] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#103778]"
+                />
+              </div>
             </div>
           </div>
         )}
@@ -470,20 +530,24 @@ export function ManageCollegeTab({
           <button
             type="button"
             onClick={handleExportJson}
-            className="h-9 px-3 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[12.5px] font-semibold text-[#1A2233] inline-flex items-center gap-1.5 cursor-pointer"
+            className="h-10 px-3 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[12.5px] font-semibold text-[#1A2233] inline-flex items-center gap-1.5 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5 text-[#103778]" />
             <span>Export JSON Backup</span>
           </button>
 
-          <label className="h-9 px-3 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[12.5px] font-semibold text-[#1A2233] inline-flex items-center gap-1.5 cursor-pointer">
+          <label
+            htmlFor="import-json-backup-input"
+            className="relative h-10 px-3 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[12.5px] font-semibold text-[#1A2233] inline-flex items-center gap-1.5 cursor-pointer focus-within:ring-2 focus-within:ring-[#103778] focus-within:ring-offset-1"
+          >
             <Upload className="w-3.5 h-3.5 text-[#103778]" />
             <span>Import JSON Backup</span>
             <input
+              id="import-json-backup-input"
               type="file"
               accept=".json,application/json"
               onChange={handleImportJson}
-              className="hidden"
+              className="sr-only"
             />
           </label>
         </div>
@@ -501,7 +565,7 @@ export function ManageCollegeTab({
           <button
             type="button"
             onClick={handleRestoreStarterLists}
-            className="h-9 px-3 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[12.5px] font-semibold text-[#103778] inline-flex items-center gap-1.5 cursor-pointer"
+            className="h-10 px-3 rounded-[4px] border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[12.5px] font-semibold text-[#103778] inline-flex items-center gap-1.5 cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Load Starter Lists</span>
@@ -511,7 +575,7 @@ export function ManageCollegeTab({
             <button
               type="button"
               onClick={() => setConfirmClear(true)}
-              className="h-9 px-3 rounded-[4px] border border-[#F5C2C2] bg-[#FDECEC] text-[12.5px] font-semibold text-[#E14C4C] inline-flex items-center gap-1.5 cursor-pointer"
+              className="h-10 px-3 rounded-[4px] border border-[#F5C2C2] bg-[#FDECEC] text-[12.5px] font-semibold text-[#C93636] inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
               <span>Clear All Local Data</span>
@@ -521,14 +585,14 @@ export function ManageCollegeTab({
               <button
                 type="button"
                 onClick={handleClearAll}
-                className="h-9 px-3 rounded-[4px] bg-[#E14C4C] text-white text-[12.5px] font-bold cursor-pointer"
+                className="h-10 px-3 rounded-[4px] bg-[#C93636] text-white text-[12.5px] font-bold cursor-pointer"
               >
                 Confirm Clear All
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmClear(false)}
-                className="h-9 px-3 rounded-[4px] border border-[#CBD5E1] bg-white text-[12.5px] font-semibold text-[#475569] cursor-pointer"
+                className="h-10 px-3 rounded-[4px] border border-[#CBD5E1] bg-white text-[12.5px] font-semibold text-[#475569] cursor-pointer"
               >
                 Cancel
               </button>
@@ -547,6 +611,7 @@ export function ManageCollegeTab({
           onClick={() => setLockedDialogField(null)}
         >
           <div
+            ref={lockedDialogRef}
             className="modal-panel w-full sm:max-w-[360px] p-4 pb-[calc(16px+env(safe-area-inset-bottom,0px))] sm:pb-4"
             onClick={(e) => e.stopPropagation()}
           >
@@ -561,7 +626,7 @@ export function ManageCollegeTab({
                 type="button"
                 onClick={() => setLockedDialogField(null)}
                 aria-label="Close dialog"
-                className="w-9 h-9 inline-flex items-center justify-center text-[#475569] hover:text-[#1A2233] cursor-pointer"
+                className="w-10 h-10 inline-flex items-center justify-center text-[#475569] hover:text-[#1A2233] cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>

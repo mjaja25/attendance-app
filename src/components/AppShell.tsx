@@ -1,6 +1,6 @@
 "use client";
 
-import type { CSSProperties, ReactNode } from "react";
+import type { CSSProperties, MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { useEffect, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
@@ -28,6 +28,11 @@ interface AppShellProps {
   facultyModalOpen?: boolean;
   onFacultyModalOpenChange?: (open: boolean) => void;
   onAuthChanged?: () => void;
+  onNavigate?: (
+    e: ReactMouseEvent<HTMLAnchorElement>,
+    href: string,
+    label: string
+  ) => void;
   children: ReactNode;
 }
 
@@ -66,6 +71,7 @@ export function AppShell({
   facultyModalOpen: controlledOpen,
   onFacultyModalOpenChange,
   onAuthChanged,
+  onNavigate,
   children,
 }: AppShellProps) {
   const settings = useInstitutionSettings();
@@ -74,22 +80,30 @@ export function AppShell({
   const pendingAdminCount =
     authState.user?.role === "admin" ? authState.pendingRequestCount ?? 0 : 0;
 
-  const activeTabIdx = Math.max(
-    0,
-    MOBILE_BOTTOM_TABS.findIndex((tab) => tab.id === activeRoute)
+  const activeTabIdx = MOBILE_BOTTOM_TABS.findIndex(
+    (tab) => tab.id === activeRoute
   );
+  const hasActiveMobileTab = activeTabIdx >= 0;
   const [indicatorIdx, setIndicatorIdx] = useState<number>(() =>
-    lastMobileTabIdx !== null ? lastMobileTabIdx : activeTabIdx
+    hasActiveMobileTab
+      ? lastMobileTabIdx !== null
+        ? lastMobileTabIdx
+        : activeTabIdx
+      : 0
   );
 
   useEffect(() => {
+    if (!hasActiveMobileTab) {
+      lastMobileTabIdx = null;
+      return;
+    }
     lastMobileTabIdx = activeTabIdx;
     if (indicatorIdx === activeTabIdx) return;
     const raf = requestAnimationFrame(() => {
       setIndicatorIdx(activeTabIdx);
     });
     return () => cancelAnimationFrame(raf);
-  }, [activeTabIdx, indicatorIdx]);
+  }, [activeTabIdx, hasActiveMobileTab, indicatorIdx]);
 
   const showActivityBar = isBusy || isSyncing;
   const isModalOpen = controlledOpen ?? internalOpen;
@@ -109,9 +123,9 @@ export function AppShell({
           <button
             type="button"
             onClick={onApplySwUpdate}
-            className="h-7 px-2.5 rounded-[4px] bg-white text-[#103778] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+            className="min-h-[40px] px-3 rounded-[4px] bg-white text-[#103778] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer"
           >
-            <RefreshCw className="w-3 h-3" />
+            <RefreshCw className="w-3.5 h-3.5" />
             <span>Reload</span>
           </button>
         </div>
@@ -187,6 +201,7 @@ export function AppShell({
                 key={tab.id}
                 href={tab.href}
                 prefetch
+                onClick={(e) => onNavigate?.(e, tab.href, tab.label)}
                 className="py-2.5 text-[13px] font-semibold text-[#64748B] hover:text-[#103778] whitespace-nowrap"
               >
                 {tab.label}
@@ -196,6 +211,7 @@ export function AppShell({
               <Link
                 href="/manage"
                 prefetch
+                onClick={(e) => onNavigate?.(e, "/manage", "Manage")}
                 className="py-2.5 text-[13px] font-semibold text-[#64748B] hover:text-[#103778] whitespace-nowrap"
               >
                 Manage
@@ -216,6 +232,8 @@ export function AppShell({
                   key={tab.id}
                   href={tab.href}
                   prefetch
+                  aria-current={isActive ? "page" : undefined}
+                  onClick={(e) => onNavigate?.(e, tab.href, tab.label)}
                   className={`relative py-2.5 text-[14px] font-semibold whitespace-nowrap transition-colors duration-100 ${
                     isActive
                       ? "text-[#103778]"
@@ -237,6 +255,7 @@ export function AppShell({
           <Link
             href="/manage"
             prefetch
+            onClick={(e) => onNavigate?.(e, "/manage", "Manage")}
             className="hidden md:inline-flex items-center gap-1.5 py-2.5 text-[13.5px] font-semibold text-[#64748B] hover:text-[#103778]"
           >
             <ManageIcon duotone={false} className="w-[16px] h-[16px]" />
@@ -258,11 +277,15 @@ export function AppShell({
           {
             height: "calc(60px + env(safe-area-inset-bottom, 0px))",
             paddingBottom: "env(safe-area-inset-bottom, 0px)",
-            "--active-tab-idx": String(indicatorIdx),
+            ...(hasActiveMobileTab
+              ? { "--active-tab-idx": String(indicatorIdx) }
+              : {}),
           } as CSSProperties
         }
       >
-        <span aria-hidden="true" className="mobile-tab-indicator" />
+        {hasActiveMobileTab && (
+          <span aria-hidden="true" className="mobile-tab-indicator" />
+        )}
         {MOBILE_BOTTOM_TABS.map((tab) => {
           const isActive = tab.id === activeRoute;
           const Icon = tab.icon;
@@ -272,6 +295,7 @@ export function AppShell({
               href={tab.href}
               prefetch
               aria-current={isActive ? "page" : undefined}
+              onClick={(e) => onNavigate?.(e, tab.href, tab.label)}
               className={`relative flex flex-col items-center justify-center gap-1 text-[11px] transition-colors duration-100 ${
                 isActive
                   ? "text-[#103778] font-bold"
@@ -292,6 +316,7 @@ export function AppShell({
         open={isModalOpen}
         onClose={() => setModalOpen(false)}
         onAuthChanged={onAuthChanged}
+        onNavigate={onNavigate}
       />
     </div>
   );
