@@ -51,5 +51,5 @@ This repository exports a static PWA bundle (`out/`) with native security and Se
    - Run anytime manually from **GitHub → Actions → Deploy Supabase Migrations & Functions → Run workflow**.
 
 ## Install on Faculty Phones
-- **Android Chrome:** Open the HTTPS `*.pages.dev` URL → tap **Install app** (or **⋮ → Add to Home screen**).
-- **iPhone / iPad Safari:** Open the HTTPS `*.pages.dev` URL → tap **Share → Add to Home Screen**.
+- **Android Chrome:** Open the HTTPS `*.pages.dev` URL → tap **⋮ → Add to Home screen** (or **Install and create shortcut** / **Install app**) → choose **Install** (not *Create shortcut*) so it opens as a standalone app.
+- **iPhone / iPad Safari:** Open the HTTPS `*.pages.dev` URL in Safari → tap **Share → Add to Home Screen** → leave **Open as Web App** turned **ON** (if shown) → tap **Add**.
